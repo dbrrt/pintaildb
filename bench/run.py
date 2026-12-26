@@ -6,6 +6,7 @@
 
     uv run bench/run.py [--sf 1] [--threads 1 8] [--rounds 3] [--runs 5]
     uv run bench/run.py --suite tpch                       (the 22 queries, all tables)
+    uv run bench/run.py --suite operators                  (windows, text and sorting, on orders)
     uv run bench/run.py --against <older pintaildb binary>
     uv run bench/run.py --record bench/results/<name>.json     (idle machine only)
     uv run bench/run.py --ratchet bench/results/<name>.json
@@ -49,6 +50,35 @@ QUERIES = {
     "Group by l_partkey, l_shipdate": """
         SELECT l_partkey, l_shipdate, count(*) AS n, sum(l_extendedprice) AS s FROM lineitem
         GROUP BY l_partkey, l_shipdate ORDER BY s DESC, l_partkey, l_shipdate LIMIT 10""",
+}
+
+OPERATORS = {
+    "Window: row_number of each customer": """
+        SELECT max(n) AS m FROM (SELECT row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate, o_orderkey) AS n FROM orders) x""",
+    "Window: running sum": """
+        SELECT max(n) AS m FROM (SELECT sum(o_totalprice) OVER (PARTITION BY o_custkey ORDER BY o_orderkey) AS n FROM orders) x""",
+    "Window: rank of all rows": """
+        SELECT max(n) AS m FROM (SELECT rank() OVER (ORDER BY o_totalprice) AS n FROM orders) x""",
+    "Window: max of 101 rows": """
+        SELECT sum(n) AS s FROM (SELECT max(o_totalprice) OVER (PARTITION BY o_orderstatus ORDER BY o_orderkey
+          ROWS BETWEEN 50 PRECEDING AND 50 FOLLOWING) AS n FROM orders) x""",
+    "Window: QUALIFY, first of each customer": """
+        SELECT count(*) AS n, sum(o_orderkey) AS s FROM (SELECT o_orderkey FROM orders
+          QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_totalprice DESC, o_orderkey) = 1) x""",
+    "Text: join three columns": """
+        SELECT max(length(o_orderpriority || o_clerk || o_orderkey)) AS m FROM orders""",
+    "Text: number to text": """
+        SELECT max(o_orderkey::VARCHAR) AS m FROM orders""",
+    "Text: text to number": """
+        SELECT sum(right(o_clerk, 9)::INTEGER) AS s FROM orders""",
+    "Text: replace and LIKE": """
+        SELECT count(*) AS n FROM orders WHERE replace(o_comment, 'special', 'x') LIKE '%x%requests%'""",
+    "Text: group by joined text": """
+        SELECT o_orderpriority || o_orderstatus AS k, count(*) AS n FROM orders GROUP BY k ORDER BY k""",
+    "Text: group by first letters": """
+        SELECT left(o_comment, 3) AS k, count(*) AS n FROM orders GROUP BY k ORDER BY n DESC, k LIMIT 5""",
+    "Sort: all orders by price, 10 from the middle": """
+        SELECT o_orderkey, o_totalprice FROM orders ORDER BY o_totalprice, o_orderkey LIMIT 10 OFFSET 700000""",
 }
 
 
@@ -145,6 +175,8 @@ def duckdb_worker(suite, script, threads, runs, only):
 
 
 def queries_of(suite):
+    if suite == "operators":
+        return OPERATORS
     return QUERIES if suite == "lineitem" else {f"TPC-H {name}": q for name, q in tpch.queries().items()}
 
 
@@ -176,7 +208,7 @@ def lineitem(sf):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--suite", choices=["lineitem", "tpch"], default="lineitem")
+    p.add_argument("--suite", choices=["lineitem", "tpch", "operators"], default="lineitem")
     p.add_argument("--sf", type=float, default=1)
     p.add_argument("--threads", type=int, nargs="+", default=[1, 8])
     p.add_argument("--rounds", type=int, default=3)
@@ -194,6 +226,8 @@ def main():
     binary = ROOT / "zig-out/bin/pintaildb"
     queries = {n: q for n, q in queries_of(a.suite).items() if not a.only or n.endswith(tuple(a.only))}
     prepare = lineitem(a.sf) if a.suite == "lineitem" else (tpch.generate(a.sf) / "load.sql").read_text()
+    if a.suite == "operators":
+        prepare = "".join(s + ";\n" for s in prepare.split(";\n") if " orders " in s)
     for path in re.findall(r"FROM '([^']+)'", prepare):
         with open(path, "rb") as f:  # both programs read it from the page cache
             while f.read(1 << 24):
