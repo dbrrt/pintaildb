@@ -1,5 +1,5 @@
 import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm";
-import { wasiImports } from "./wasi.js";
+import { registerFile, wasiImports } from "./wasi.js";
 
 const BUNDLE = "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm";
 const ROW_CAP = 200;
@@ -345,6 +345,7 @@ fileEl.onchange = async () => {
   const file = fileEl.files && fileEl.files[0];
   if (!file || !db) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
+  registerFile(file.name, bytes);
   await db.registerFileBuffer(file.name, bytes);
   fileNote.replaceChildren();
   fileNote.append("Registered ");
