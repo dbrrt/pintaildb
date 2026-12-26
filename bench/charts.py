@@ -1,10 +1,10 @@
-"""Writes the numbers of docs/project/benchmark.mdx to the README, the home page and docs/benchmark.svg.
+"""Writes the numbers of docs/project/benchmark.mdx to the README, the home page, docs/benchmark.svg and docs/metrics.svg.
 
     python3 bench/charts.py
 
 Run it after every change of the two TPC-H tables on that page.
 """
-import html, pathlib, re
+import html, math, pathlib, re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SUITES = {"tpch": "## All 22 TPC-H queries", "lineitem": "## Six queries on lineitem"}
@@ -21,10 +21,10 @@ def is_query(row):
     return not row[0].startswith(("Load", "Peak"))
 
 
-def replace(path, text):
+def replace(path, text, marker="numbers"):
     old = path.read_text()
-    new, n = re.subn(r"(<!-- numbers -->\n).*?([ ]*<!-- /numbers -->)", lambda m: m[1] + text + m[2], old, flags=re.S)
-    assert n == 1, f"{path} needs one pair of markers"
+    new, n = re.subn(rf"(<!-- {marker} -->\n).*?([ ]*<!-- /{marker} -->)", lambda m: m[1] + text + m[2], old, flags=re.S)
+    assert n == 1, f"{path} needs one pair of {marker} markers"
     path.write_text(new)
 
 
@@ -89,9 +89,45 @@ def svg(rows):
     return out + f'  <g clip-path="url(#c)">{bars}</g>\n</svg>\n'
 
 
+def metrics(rows):
+    """(number, what it says) of the results to show large, all on 8 threads."""
+    ratio = {r[0]: float(r[2]) / float(r[3]) for r in rows if r[1] == 8}
+    queries = [ratio[r[0]] for r in rows if is_query(r) and r[1] == 8]
+    mean = math.exp(sum(map(math.log, queries)) / len(queries))
+    return [(f"{1 / mean:.1f}×", "faster on average"),
+            (f"{sum(q < 1 for q in queries)} of {len(queries)}", "queries faster"),
+            (f"{1 / ratio['Load the CSV']:.1f}×", "faster CSV load"),
+            (f"{1 - ratio['Peak memory, MB']:.0%}", "less peak memory")]
+
+
+def metrics_svg(items, note):
+    width, height = 760, 148
+    out = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" font-family="system-ui, sans-serif" text-anchor="middle">
+  <title>{note}</title>
+  <style>
+    .bg {{ fill: #fff }} text {{ fill: #57524e; font-size: 15px }} .n {{ fill: #9a4a1f; font-size: 44px; font-weight: 700 }} .s {{ font-size: 12px }}
+    @media (prefers-color-scheme: dark) {{ .bg {{ fill: #1e2224 }} text {{ fill: #aab0b2 }} .n {{ fill: #cf7a45 }} }}
+  </style>
+  <rect class="bg" width="{width}" height="{height}" rx="10"/>
+'''
+    for i, (number, label) in enumerate(items):
+        x = width * (2 * i + 1) / (2 * len(items))
+        out += f'  <text class="n" x="{x:g}" y="60">{number}</text><text x="{x:g}" y="86">{label}</text>\n'
+    return out + f'  <text class="s" x="{width // 2}" y="126">{note}</text>\n</svg>\n'
+
+
+def readme_metrics(items, note):
+    alt = f"{note}: " + ", ".join(f"{number} {label}" for number, label in items)
+    return f'<p align="center"><a href="#benchmark"><img src="docs/metrics.svg" alt="{alt}" width="760" /></a></p>\n'
+
+
 if __name__ == "__main__":
     page = (ROOT / "docs/project/benchmark.mdx").read_text()
     suites = {name: read(page, heading) for name, heading in SUITES.items()}
     replace(ROOT / "site/index.html", site_rows(suites))
     replace(ROOT / "README.md", readme_table(suites["tpch"]))
     (ROOT / "docs/benchmark.svg").write_text(svg(suites["tpch"]))
+    note = f"TPC-H against {re.search(r'DuckDB [0-9.]+[0-9]', page)[0]}, in memory, scale factor 1, 8 threads. Provisional"
+    big = metrics(suites["tpch"])
+    replace(ROOT / "README.md", readme_metrics(big, note), "metrics")
+    (ROOT / "docs/metrics.svg").write_text(metrics_svg(big, note))

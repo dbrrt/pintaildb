@@ -4,6 +4,10 @@
 
 An alternative to DuckDB that runs inside your program or from the command line, with no dependency but the Zig standard library.
 
+<!-- metrics -->
+<p align="center"><a href="#benchmark"><img src="docs/metrics.svg" alt="TPC-H against DuckDB 2.0.1, in memory, scale factor 1, 8 threads. Provisional: 2.3× faster on average, 22 of 22 queries faster, 2.6× faster CSV load, 26% less peak memory" width="760" /></a></p>
+<!-- /metrics -->
+
 It is young. It answers all 22 queries of TPC-H and all 99 of TPC-DS, over tables in memory or in a database file. The columns that a query reads have to fit in memory.
 
 ## Try it
@@ -33,7 +37,7 @@ It is a module that you add to your build. [The guide](docs/zig.mdx) shows how, 
 
 <a href="docs/project/benchmark.mdx"><img src="docs/benchmark.svg" alt="Bars with the time of each of the 22 TPC-H queries, next to that of DuckDB" width="760" /></a>
 
-On TPC-H in memory (scale factor 1), each of the 22 queries takes 0.16 to 0.80 of the time of DuckDB 2.0.1, on 1 and on 8 threads. These numbers are provisional, from a laptop in use. On TPC-DS, 3 of the 99 queries were slower than DuckDB and 12 were too close to call.
+On TPC-H in memory (scale factor 1), each of the 22 queries takes 0.16 to 0.80 of the time of DuckDB 2.0.1, on 1 and on 8 threads. The average above is the geometric mean of the 22 ratios. These numbers are provisional, from a laptop in use. On TPC-DS, 3 of the 99 queries were slower than DuckDB and 12 were too close to call.
 
 <details>
 <summary>TPC-H in numbers</summary>

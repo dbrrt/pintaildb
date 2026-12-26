@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 148" font-family="system-ui, sans-serif" text-anchor="middle">
+  <title>TPC-H against DuckDB 2.0.1, in memory, scale factor 1, 8 threads. Provisional</title>
+  <style>
+    .bg { fill: #fff } text { fill: #57524e; font-size: 15px } .n { fill: #9a4a1f; font-size: 44px; font-weight: 700 } .s { font-size: 12px }
+    @media (prefers-color-scheme: dark) { .bg { fill: #1e2224 } text { fill: #aab0b2 } .n { fill: #cf7a45 } }
+  </style>
+  <rect class="bg" width="760" height="148" rx="10"/>
+  <text class="n" x="95" y="60">2.3×</text><text x="95" y="86">faster on average</text>
+  <text class="n" x="285" y="60">22 of 22</text><text x="285" y="86">queries faster</text>
+  <text class="n" x="475" y="60">2.6×</text><text x="475" y="86">faster CSV load</text>
+  <text class="n" x="665" y="60">26%</text><text x="665" y="86">less peak memory</text>
+  <text class="s" x="380" y="126">TPC-H against DuckDB 2.0.1, in memory, scale factor 1, 8 threads. Provisional</text>
+</svg>
