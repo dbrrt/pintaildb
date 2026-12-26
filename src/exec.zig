@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 const Type = table.Type;
 
 const vector_size = 2048;
+/// One bit per row of a vector. Bits after the last row are not zero everywhere.
+const Mask = [vector_size / 64]u64;
 const morsel_size = 32 * vector_size;
 
 const NodeIndex = u32;
@@ -27,7 +29,12 @@ const Node = struct {
     can_fail: bool = false,
 };
 
-const Aggregate = struct { func: sql.AggregateFn, state: usize };
+const Aggregate = struct {
+    func: sql.AggregateFn,
+    state: usize,
+    /// The answer, if it needs no scan.
+    known: ?i64 = null,
+};
 
 pub const Cell = union(enum) { null, integer: i128, double: f64 };
 pub const OutputColumn = struct {
@@ -290,8 +297,7 @@ const State = struct {
 const Plan = struct {
     nodes: []const Node,
     columns: []const table.Column,
-    /// Conditions that all must hold.
-    filters: []const NodeIndex,
+    filter: ?NodeIndex,
     keys: []const usize,
     states: []const State,
     layout: Layout,
@@ -299,8 +305,10 @@ const Plan = struct {
     next_row: std.atomic.Value(usize) = .init(0),
 };
 
-/// Groups are rows of 64-bit words: hash, keys, count, states.
+/// Groups are rows of 64-bit words: hash, keys, count, states. Without a hash table, the hash
+/// is left out.
 const Layout = struct {
+    /// Position of the first key.
     keys: usize,
     count: usize,
     stride: usize,
@@ -309,10 +317,14 @@ const Layout = struct {
     direct: ?[]const u64,
     /// How many groups are possible, if `direct`.
     range: usize = 0,
+    /// The rows are in pages that exist once a key needs them. For many possible keys in data
+    /// that is roughly sorted, so that each thread needs few pages.
+    paged: bool = false,
 };
 
 const max_keys = 16;
 const max_direct_words = 1 << 21; // 16 MB for each thread
+const page_rows = 4096;
 
 fn sum128(row: [*]u64, at: usize) *align(8) i128 {
     return @ptrCast(row + at);
@@ -330,8 +342,11 @@ const Groups = struct {
     count: usize = 0,
     /// The upper half of the hash, and the position of the group plus one. 0 is free.
     slots: []u64 = &.{},
+    /// Only if the layout is paged. The pages belong to the arena of a scanner.
+    pages: []?[*]u64 = &.{},
 
     fn deinit(g: *Groups) void {
+        g.gpa.free(g.pages);
         g.rows.deinit(g.gpa);
         g.gpa.free(g.slots);
     }
@@ -339,20 +354,37 @@ const Groups = struct {
     fn init(gpa: Allocator, plan: *const Plan, expected: usize) Allocator.Error!Groups {
         var g: Groups = .{ .gpa = gpa, .plan = plan };
         errdefer g.deinit();
-        if (plan.layout.direct != null) {
+        if (plan.layout.paged) {
+            g.count = plan.layout.range;
+            g.pages = try gpa.alloc(?[*]u64, std.math.divCeil(usize, g.count, page_rows) catch unreachable);
+            @memset(g.pages, null);
+        } else if (plan.layout.direct != null) {
             g.count = plan.layout.range;
             const words = try g.rows.addManyAsSlice(gpa, g.count * plan.layout.stride);
             @memset(words, 0);
-            const limits = for (plan.states) |state| {
-                if (state.kind == .min or state.kind == .max) break true;
-            } else false;
-            if (limits) for (0..g.count) |i| g.initStates(g.row(i));
+            if (g.hasLimits()) for (0..g.count) |i| g.initStates(g.row(i));
         } else {
             g.slots = try gpa.alloc(u64, std.math.ceilPowerOfTwoAssert(usize, @max(expected * 2, 1024)));
             @memset(g.slots, 0);
             try g.rows.ensureTotalCapacity(gpa, expected * plan.layout.stride);
         }
         return g;
+    }
+
+    /// Whether zero is not the right start for some state.
+    fn hasLimits(g: *const Groups) bool {
+        for (g.plan.states) |state| if (state.kind == .min or state.kind == .max) return true;
+        return false;
+    }
+
+    fn page(g: *Groups, arena: Allocator, index: usize) Allocator.Error![*]u64 {
+        if (g.pages[index]) |p| return p;
+        const stride = g.plan.layout.stride;
+        const words = try arena.alloc(u64, page_rows * stride);
+        @memset(words, 0);
+        if (g.hasLimits()) for (0..page_rows) |i| g.initStates(words.ptr + i * stride);
+        g.pages[index] = words.ptr;
+        return words.ptr;
     }
 
     fn initStates(g: *const Groups, to: [*]u64) void {
@@ -452,7 +484,7 @@ const Scanner = struct {
     registers: [][vector_size]i64 = &.{},
     /// Which nodes hold the values of the current rows.
     ready: []?Operand = &.{},
-    masks: [][vector_size]bool = &.{},
+    masks: []Mask = &.{},
     key_registers: [][vector_size]i64 = &.{},
     overflow: bool = false,
     err: ?Allocator.Error = null,
@@ -473,7 +505,7 @@ const Scanner = struct {
         const plan = w.plan;
         w.registers = try arena.alloc([vector_size]i64, plan.nodes.len);
         w.ready = try arena.alloc(?Operand, plan.nodes.len);
-        w.masks = try arena.alloc([vector_size]bool, plan.nodes.len);
+        w.masks = try arena.alloc(Mask, plan.nodes.len);
         w.key_registers = try arena.alloc([vector_size]i64, plan.keys.len);
         w.groups = try .init(w.arena.child_allocator, plan, 0);
         const selection = try arena.create([vector_size]u32);
@@ -485,13 +517,10 @@ const Scanner = struct {
             while (base < end) : (base += vector_size) {
                 const n = @min(vector_size, end - base);
                 var selected: ?[]const u32 = null;
-                if (plan.filters.len > 0) {
+                if (plan.filter) |filter| {
                     @memset(w.ready, null);
-                    const mask = w.evalMask(plan.filters[0], base, n);
-                    for (plan.filters[1..]) |f| {
-                        for (mask, w.evalMask(f, base, n)) |*m, other| m.* = m.* and other;
-                    }
-                    const k = select32(mask, selection);
+                    const mask = w.evalMask(filter, base, n);
+                    const k = positions(mask, n, selection);
                     if (k == 0) continue;
                     if (k < n) selected = selection[0..k];
                 }
@@ -503,21 +532,16 @@ const Scanner = struct {
     }
 
     /// Positions of the rows to keep.
-    fn select32(mask: []const bool, selection: *[vector_size]u32) usize {
+    fn positions(mask: *const Mask, n: usize, selection: *[vector_size]u32) usize {
         var k: usize = 0;
-        var i: usize = 0;
-        while (i + 32 <= mask.len) : (i += 32) {
-            const part: @Vector(32, u8) = @as(*const [32]u8, @ptrCast(mask[i..][0..32])).*;
-            var bits: u32 = @bitCast(part != @as(@Vector(32, u8), @splat(0)));
+        for (mask[0 .. (n + 63) / 64], 0..) |word, i| {
+            var bits = word;
+            if (n - i * 64 < 64) bits &= (@as(u64, 1) << @intCast(n - i * 64)) - 1;
             while (bits != 0) : (bits &= bits - 1) {
-                selection[k] = @intCast(i + @ctz(bits));
+                selection[k] = @intCast(i * 64 + @ctz(bits));
                 k += 1;
             }
         }
-        for (mask[i..], i..) |keep, at| if (keep) {
-            selection[k] = @intCast(at);
-            k += 1;
-        };
         return k;
     }
 
@@ -543,8 +567,14 @@ const Scanner = struct {
             const row = g.row(0);
             row[layout.count] += count;
             for (plan.states) |state| {
-                const operand = w.eval(state.arg, base, n, selected);
                 const word = &row[state.at];
+                if (selected == null and state.kind == .sum64 and plan.nodes[state.arg].op == .column) {
+                    switch (plan.columns[plan.nodes[state.arg].op.column].values) {
+                        inline else => |items| word.* +%= @bitCast(sumColumn(items[base..][0..n])),
+                    }
+                    continue;
+                }
+                const operand = w.eval(state.arg, base, n, selected);
                 switch (operand) {
                     inline else => |_, tag| switch (state.kind) {
                         .sum64 => {
@@ -601,21 +631,39 @@ const Scanner = struct {
             }
             var key: [max_keys]i64 = undefined;
             for (ids[0..count], hashes[0..count], 0..) |*id, h, i| {
+                // Sorted data repeats its keys.
+                if (i > 0 and h == hashes[i - 1]) {
+                    for (w.key_registers) |*register| {
+                        if (register[i] != register[i - 1]) break;
+                    } else {
+                        id.* = ids[i - 1];
+                        continue;
+                    }
+                }
                 for (key[0..plan.keys.len], w.key_registers) |*k, *register| k.* = register[i];
                 id.* = try g.find(h, key[0..plan.keys.len]);
             }
         }
 
-        const rows = g.rows.items.ptr;
         const stride = layout.stride;
-        for (ids[0..count]) |id| rows[id * stride + layout.count] += 1;
+        var rows: [vector_size][*]u64 = undefined;
+        if (layout.paged) {
+            const arena = w.arena.allocator();
+            for (ids[0..count], rows[0..count]) |id, *row| {
+                const page = g.pages[id / page_rows] orelse try g.page(arena, id / page_rows);
+                row.* = page + id % page_rows * stride;
+            }
+        } else {
+            const first = g.rows.items.ptr;
+            for (ids[0..count], rows[0..count]) |id, *row| row.* = first + id * stride;
+        }
+        for (rows[0..count]) |row| row[layout.count] += 1;
         for (plan.states) |state| {
             const operand = w.eval(state.arg, base, n, selected);
             switch (operand) {
                 inline else => |_, tag| switch (state.kind) {
-                    inline else => |kind| for (ids[0..count], 0..) |id, i| {
+                    inline else => |kind| for (rows[0..count], 0..) |row, i| {
                         const v = operand.at(tag, i);
-                        const row = rows + id * stride;
                         const word = signed(&row[state.at]);
                         switch (kind) {
                             .sum64 => word.* +%= v,
@@ -627,6 +675,15 @@ const Scanner = struct {
                 },
             }
         }
+    }
+
+    fn sumColumn(items: anytype) i64 {
+        const T = std.meta.Elem(@TypeOf(items));
+        // Up to 16 bits, a whole vector of rows cannot overflow 32 bits.
+        const Sum = if (@bitSizeOf(T) <= 16) i32 else i64;
+        var sum: Sum = 0;
+        for (items) |v| sum +%= v;
+        return sum;
     }
 
     /// Copies the selected rows of a column, without gaps.
@@ -688,57 +745,69 @@ const Scanner = struct {
         return result;
     }
 
-    inline fn holds(comptime op: CompareOp, a: anytype, b: @TypeOf(a)) bool {
-        return switch (op) {
-            .eq => a == b,
-            .ne => a != b,
-            .lt => a < b,
-            .le => a <= b,
-            .gt => a > b,
-            .ge => a >= b,
-        };
+    /// Compares 64 values at a time. `b` is a slice or one value.
+    fn compareInto(comptime T: type, op: CompareOp, a: []const T, b: anytype, out: *Mask) void {
+        switch (op) {
+            inline else => |o| {
+                const V = @Vector(64, T);
+                var i: usize = 0;
+                while (i < a.len) : (i += 64) {
+                    const whole = a.len - i >= 64;
+                    const x: V = if (whole) a[i..][0..64].* else padded(T, a[i..]);
+                    const y: V = if (@TypeOf(b) == T) @splat(b) else if (whole) b[i..][0..64].* else padded(T, b[i..]);
+                    out[i / 64] = @bitCast(switch (o) {
+                        .eq => x == y,
+                        .ne => x != y,
+                        .lt => x < y,
+                        .le => x <= y,
+                        .gt => x > y,
+                        .ge => x >= y,
+                    });
+                }
+            },
+        }
     }
 
-    fn evalMask(w: *Scanner, index: NodeIndex, base: usize, n: usize) []bool {
-        const out = w.masks[index][0..n];
+    fn padded(comptime T: type, items: []const T) [64]T {
+        var block: [64]T = @splat(0);
+        @memcpy(block[0..items.len], items);
+        return block;
+    }
+
+    fn evalMask(w: *Scanner, index: NodeIndex, base: usize, n: usize) *const Mask {
+        const out = &w.masks[index];
         switch (w.plan.nodes[index].op) {
-            .constant => |v| @memset(out, v != 0),
+            .constant => |v| @memset(out, if (v != 0) std.math.maxInt(u64) else 0),
             .compare => |x| {
                 const nodes = w.plan.nodes;
                 if (nodes[x.left].op == .column and nodes[x.right].op == .constant) {
                     // The binder has decided all comparisons with constants outside the column's
                     // range, so the constant fits the width of the column.
-                    const constant = nodes[x.right].op.constant;
                     switch (w.plan.columns[nodes[x.left].op.column].values) {
                         inline else => |items| {
-                            const c: @TypeOf(items[0]) = @intCast(constant);
-                            switch (x.op) {
-                                inline else => |op| for (out, items[base..][0..n]) |*o, v| {
-                                    o.* = holds(op, v, c);
-                                },
-                            }
+                            const T = std.meta.Elem(@TypeOf(items));
+                            compareInto(T, x.op, items[base..][0..n], @as(T, @intCast(nodes[x.right].op.constant)), out);
                         },
                     }
                     return out;
                 }
                 const left = w.eval(x.left, base, n, null);
                 const right = w.eval(x.right, base, n, null);
-                switch (x.op) {
-                    inline else => |op| switch (left) {
-                        inline else => |_, l| switch (right) {
-                            inline else => |_, r| for (out, 0..) |*o, i| {
-                                o.* = holds(op, left.at(l, i), right.at(r, i));
-                            },
-                        },
+                switch (left) {
+                    .values => |l| switch (right) {
+                        .values => |r| compareInto(i64, x.op, l, r, out),
+                        .constant => |c| compareInto(i64, x.op, l, c, out),
                     },
+                    // The binder moves a constant to the right, and decides between two of them.
+                    .constant => unreachable,
                 }
             },
             .logic => |x| {
                 const left = w.evalMask(x.left, base, n);
                 const right = w.evalMask(x.right, base, n);
                 if (x.is_and) {
-                    for (out, left, right) |*o, a, b| o.* = a and b;
-                } else for (out, left, right) |*o, a, b| o.* = a or b;
+                    for (out, left, right) |*o, a, b| o.* = a & b;
+                } else for (out, left, right) |*o, a, b| o.* = a | b;
             },
             else => unreachable, // the binder checked that this is a condition
         }
@@ -771,10 +840,33 @@ const Merger = struct {
     fn work(m: *Merger) Allocator.Error!void {
         const s = m.shared;
         const direct = s.plan.layout.direct != null;
+        const stride = s.plan.layout.stride;
         while (true) {
             const p = s.next.fetchAdd(1, .monotonic);
             if (p >= partition_count) return;
             const first = &s.scanners[0].groups.?;
+            if (s.plan.layout.paged) {
+                const start = first.pages.len * p / partition_count;
+                const end = first.pages.len * (p + 1) / partition_count;
+                for (start..end) |i| {
+                    var page: ?[*]u64 = null;
+                    for (s.scanners) |*w| if (w.groups.?.pages[i]) |other| {
+                        const to = page orelse {
+                            page = other;
+                            continue;
+                        };
+                        for (0..page_rows) |k| first.combine(to + k * stride, other + k * stride);
+                    };
+                    const rows = page orelse continue;
+                    for (0..page_rows) |k| {
+                        const row = rows + k * stride;
+                        if (row[s.plan.layout.count] == 0) continue;
+                        m.writeKeys(row, i * page_rows + k);
+                        try m.best.add(row);
+                    }
+                }
+                continue;
+            }
             if (direct) {
                 const start = first.count * p / partition_count;
                 const end = first.count * (p + 1) / partition_count;
@@ -814,7 +906,7 @@ const Merger = struct {
         const plan = m.shared.plan;
         var rest = position;
         for (plan.keys, plan.layout.direct.?, 0..) |c, factor, k| {
-            row[1 + k] = @bitCast(plan.columns[c].min + @as(i64, @intCast(rest / factor)));
+            row[plan.layout.keys + k] = @bitCast(plan.columns[c].min + @as(i64, @intCast(rest / factor)));
             rest %= factor;
         }
     }
@@ -855,9 +947,10 @@ const Output = struct {
     fn cell(o: *const Output, row: [*]const u64, column: usize) Cell {
         const c = o.columns[column];
         const a = switch (c.source) {
-            .key => |k| return .{ .integer = @as(i64, @bitCast(row[1 + k])) },
+            .key => |k| return .{ .integer = @as(i64, @bitCast(row[o.plan.layout.keys + k])) },
             .aggregate => |i| o.aggregates[i],
         };
+        if (a.known) |v| return .{ .integer = v };
         const count = row[o.plan.layout.count];
         if (a.func == .count) return .{ .integer = count };
         if (count == 0) return .null;
@@ -919,6 +1012,12 @@ pub fn select(gpa: Allocator, arena: Allocator, t: *const table.Table, q: sql.Se
                     return diag.fail("{s} of {s} is not supported", .{ @tagName(a.func), @tagName(result.kind) });
                 if (a.func == .avg) result.kind = .double;
                 const node = b.nodes.items[arg.?];
+                if (ordered and node.op == .column and q.where == null and keys.len == 0 and t.rows > 0) {
+                    aggregate.known = if (a.func == .min) node.min else node.max;
+                    out.* = .{ .name = item.name, .type = result, .source = .{ .aggregate = aggregates.items.len } };
+                    try aggregates.append(arena, aggregate);
+                    continue;
+                }
                 const largest: u128 = @max(@abs(node.min), @abs(node.max));
                 const state: State = .{ .arg = arg.?, .kind = switch (a.func) {
                     .count => unreachable,
@@ -938,11 +1037,11 @@ pub fn select(gpa: Allocator, arena: Allocator, t: *const table.Table, q: sql.Se
         else => return diag.fail("only GROUP BY columns and aggregates can be selected", .{}),
     };
 
-    var filters: std.ArrayList(NodeIndex) = .empty;
+    var where: ?NodeIndex = null;
     if (q.where) |e| {
         const filter = try b.bind(e);
         if (b.typeOf(filter).kind != .boolean) return diag.fail("WHERE needs a condition", .{});
-        if (b.constant(filter) != 1) try filters.append(arena, filter);
+        if (b.constant(filter) != 1) where = filter;
     }
 
     const order = try arena.alloc(OrderKey, q.order_by.len);
@@ -956,21 +1055,28 @@ pub fn select(gpa: Allocator, arena: Allocator, t: *const table.Table, q: sql.Se
         key.* = .{ .column = position, .descending = item.descending };
     }
 
-    var layout: Layout = .{ .keys = keys.len, .count = 1 + keys.len, .stride = 2 + keys.len, .direct = null };
-    for (states.items) |*state| {
-        state.at = layout.stride;
-        layout.stride += if (state.kind == .sum128) 2 else 1;
-    }
+    var layout: Layout = .{ .keys = 0, .count = keys.len, .stride = 1 + keys.len, .direct = null };
+    for (states.items) |state| layout.stride += if (state.kind == .sum128) 2 else 1;
     try chooseDirect(arena, t, keys, &layout);
+    if (layout.direct == null) {
+        layout.keys += 1;
+        layout.count += 1;
+        layout.stride += 1;
+    }
+    var at = layout.count + 1;
+    for (states.items) |*state| {
+        state.at = at;
+        at += if (state.kind == .sum128) 2 else 1;
+    }
 
     var plan: Plan = .{
         .nodes = b.nodes.items,
         .columns = t.columns,
-        .filters = filters.items,
+        .filter = where,
         .keys = keys,
         .states = states.items,
         .layout = layout,
-        .rows = if (filters.items.len == 1 and b.constant(filters.items[0]) == 0) 0 else t.rows,
+        .rows = if (where != null and b.constant(where.?) == 0) 0 else t.rows,
     };
     const morsels = std.math.divCeil(usize, plan.rows, morsel_size) catch unreachable;
     const scanners = try arena.alloc(Scanner, std.math.clamp(morsels, 1, @max(threads, 1)));
@@ -1019,10 +1125,30 @@ fn chooseDirect(arena: Allocator, t: *const table.Table, keys: []const usize, la
         factors[k] = range;
         const values = @as(u64, @bitCast(c.max -% c.min)) +| 1;
         range *|= values;
-        if (range *| layout.stride > max_direct_words) return;
+        if (range > std.math.maxInt(u32)) return;
     }
-    // More groups than rows would only cost memory.
-    if (range > 4096 and range > t.rows / 4) return;
     layout.direct = factors;
     layout.range = range;
+    // More groups than rows would only cost memory.
+    if (range <= 4096 or (range * layout.stride <= max_direct_words and range <= t.rows / 4)) return;
+    if (range <= t.rows *| 2 and isClustered(t.columns[keys[0]], t.rows)) {
+        layout.paged = true;
+    } else layout.direct = null;
+}
+
+/// Whether rows that are close to each other have close values, judged by some samples.
+fn isClustered(c: table.Column, rows: usize) bool {
+    const samples = 16;
+    if (rows < samples * vector_size) return false;
+    var clustered: usize = 0;
+    for (0..samples) |i| {
+        const base = (rows - vector_size) / (samples - 1) * i;
+        switch (c.values) {
+            inline else => |items| {
+                const min, const max = std.mem.minMax(std.meta.Elem(@TypeOf(items)), items[base..][0..vector_size]);
+                clustered += @intFromBool((@as(i128, max) - min) * 64 <= @as(i128, c.max) - c.min);
+            },
+        }
+    }
+    return clustered >= samples - 2;
 }

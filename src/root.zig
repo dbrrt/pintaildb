@@ -94,7 +94,7 @@ fn run(gpa: Allocator, threads: usize, data: []const u8, query: []const u8, out:
     defer arena.deinit();
     var p = try db.parser(arena.allocator(), people);
     _ = try db.execute(arena.allocator(), (try p.next()).?);
-    try db.load(&db.tables.items[0], .{ .text = data }, .{ .header = true, .delimiter = ',', .threads = threads, .block_size = if (threads == 1) 7 else 1 << 16 });
+    try db.load(&db.tables.items[0], .{ .text = data }, .{ .header = true, .delimiter = ',', .threads = threads, .block_size = if (data.len < 1000) 7 else 1 << 16 });
     p = db.parser(arena.allocator(), query) catch |e| return explain(&db, e, out);
     const statement = p.next() catch |e| return explain(&db, e, out);
     const result = db.execute(arena.allocator(), statement.?) catch |e| return explain(&db, e, out);
@@ -229,6 +229,29 @@ test "sparse keys, negative keys and several keys" {
             try testing.expectEqual(3001, std.mem.count(u8, out.written(), "\n"));
             try testing.expectEqual(3000, std.mem.count(u8, out.written(), ",100\n"));
         }
+    }
+}
+
+test "sorted keys with gaps" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var data: std.Io.Writer.Allocating = .init(a);
+    try data.writer.writeAll("k,n,price,day\n");
+    // Neighbouring morsels share groups, and one group is far from its place.
+    const rows = 200_000;
+    for (0..rows) |i| try data.writer.print("x,{d},{d},2020-01-01\n", .{ if (i == 7) 199_998 else i / 3 * 3, i % 3 });
+    for ([_]usize{ 1, 4 }) |threads| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        const query = "SELECT n, count(*) AS c, sum(price) AS s, min(price) AS l, max(price) AS m FROM t GROUP BY n ORDER BY ";
+        try run(testing.allocator, threads, data.written(), query ++ "c DESC, n LIMIT 2", &out.writer);
+        try testing.expectEqualStrings("n,c,s,l,m\n0,3,3.00,0.00,2.00\n3,3,3.00,0.00,2.00\n", out.written());
+        out.clearRetainingCapacity();
+        try run(testing.allocator, threads, data.written(), query ++ "c, n LIMIT 2", &out.writer);
+        try testing.expectEqualStrings("n,c,s,l,m\n6,2,2.00,0.00,2.00\n0,3,3.00,0.00,2.00\n", out.written());
+        out.clearRetainingCapacity();
+        try run(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c FROM t GROUP BY n", &out.writer);
+        try testing.expectEqual(1 + (rows + 2) / 3, std.mem.count(u8, out.written(), "\n"));
     }
 }
 

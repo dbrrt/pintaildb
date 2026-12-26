@@ -44,6 +44,9 @@ QUERIES = {
     "Group by l_orderkey": """
         SELECT l_orderkey, sum(l_quantity) AS q FROM lineitem
         GROUP BY l_orderkey ORDER BY q DESC, l_orderkey LIMIT 10""",
+    "Group by l_partkey, l_shipdate": """
+        SELECT l_partkey, l_shipdate, count(*) AS n, sum(l_extendedprice) AS s FROM lineitem
+        GROUP BY l_partkey, l_shipdate ORDER BY s DESC, l_partkey, l_shipdate LIMIT 10""",
 }
 
 
