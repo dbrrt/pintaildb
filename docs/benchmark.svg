@@ -1,51 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 580" font-family="system-ui, sans-serif" font-size="12">
-  <title>Times of the 22 TPC-H queries on 8 threads, next to those of DuckDB</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 172" font-family="system-ui, sans-serif" font-size="15">
+  <title>All 22 TPC-H queries added up: 299 ms, and 632 ms for DuckDB 2.0.1</title>
   <style>
-    .bg { fill: #fff } text { fill: #57524e } .h { fill: #211915; font-size: 16px; font-weight: 650 }
-    .g { stroke: #e3e6e7 } .us { fill: #9a4a1f } .duck { fill: #0f70a2 }
+    .bg { fill: #fff } text { fill: #57524e } .h { fill: #211915; font-weight: 650 } .us { fill: #9a4a1f } .duck { fill: #0f70a2 }
     @media (prefers-color-scheme: dark) {
-      .bg { fill: #1e2224 } text { fill: #aab0b2 } .h { fill: #eef0f0 }
-      .g { stroke: #373d40 } .us { fill: #cf7a45 } .duck { fill: #3e93c0 }
-    }
-    @media (prefers-reduced-motion: no-preference) {
-      .run { animation: run 3.04s linear .6s backwards }
-      @keyframes run { from { transform: translateX(-607px) } }
+      .bg { fill: #1e2224 } text { fill: #aab0b2 } .h { fill: #eef0f0 } .us { fill: #cf7a45 } .duck { fill: #3e93c0 }
     }
   </style>
-  <rect class="bg" width="760" height="580" rx="10"/>
-  <text class="h" x="20" y="32">TPC-H, 22 queries on 8 threads</text>
-  <rect class="us" x="20" y="47" width="12" height="12" rx="3"/><text x="38" y="57">Ours</text>
-  <rect class="duck" x="84" y="47" width="12" height="12" rx="3"/><text x="102" y="57">DuckDB</text>
-  <text x="740" y="57" text-anchor="end">Milliseconds, shorter is better. Replayed 50 times slower.</text>
-  <path class="g" d="M56 78V546"/><text x="56" y="564" text-anchor="middle">0</text>
-  <path class="g" d="M156 78V546"/><text x="156" y="564" text-anchor="middle">10</text>
-  <path class="g" d="M256 78V546"/><text x="256" y="564" text-anchor="middle">20</text>
-  <path class="g" d="M356 78V546"/><text x="356" y="564" text-anchor="middle">30</text>
-  <path class="g" d="M456 78V546"/><text x="456" y="564" text-anchor="middle">40</text>
-  <path class="g" d="M556 78V546"/><text x="556" y="564" text-anchor="middle">50</text>
-  <path class="g" d="M656 78V546"/><text x="656" y="564" text-anchor="middle">60</text>
-  <text x="48" y="96" text-anchor="end">Q1</text>
-  <text x="48" y="117" text-anchor="end">Q2</text>
-  <text x="48" y="138" text-anchor="end">Q3</text>
-  <text x="48" y="159" text-anchor="end">Q4</text>
-  <text x="48" y="180" text-anchor="end">Q5</text>
-  <text x="48" y="201" text-anchor="end">Q6</text>
-  <text x="48" y="222" text-anchor="end">Q7</text>
-  <text x="48" y="243" text-anchor="end">Q8</text>
-  <text x="48" y="264" text-anchor="end">Q9</text>
-  <text x="48" y="285" text-anchor="end">Q10</text>
-  <text x="48" y="306" text-anchor="end">Q11</text>
-  <text x="48" y="327" text-anchor="end">Q12</text>
-  <text x="48" y="348" text-anchor="end">Q13</text>
-  <text x="48" y="369" text-anchor="end">Q14</text>
-  <text x="48" y="390" text-anchor="end">Q15</text>
-  <text x="48" y="411" text-anchor="end">Q16</text>
-  <text x="48" y="432" text-anchor="end">Q17</text>
-  <text x="48" y="453" text-anchor="end">Q18</text>
-  <text x="48" y="474" text-anchor="end">Q19</text>
-  <text x="48" y="495" text-anchor="end">Q20</text>
-  <text x="48" y="516" text-anchor="end">Q21</text>
-  <text x="48" y="537" text-anchor="end">Q22</text>
-  <clipPath id="c"><rect class="run" x="56" y="0" width="607" height="546"/></clipPath>
-  <g clip-path="url(#c)"><rect class="us" x="56" y="84" width="199" height="7" rx="2"/><rect class="duck" x="56" y="92" width="425" height="7" rx="2"/><rect class="us" x="56" y="105" width="54" height="7" rx="2"/><rect class="duck" x="56" y="113" width="119" height="7" rx="2"/><rect class="us" x="56" y="126" width="107" height="7" rx="2"/><rect class="duck" x="56" y="134" width="216" height="7" rx="2"/><rect class="us" x="56" y="147" width="93" height="7" rx="2"/><rect class="duck" x="56" y="155" width="153" height="7" rx="2"/><rect class="us" x="56" y="168" width="130" height="7" rx="2"/><rect class="duck" x="56" y="176" width="213" height="7" rx="2"/><rect class="us" x="56" y="189" width="16" height="7" rx="2"/><rect class="duck" x="56" y="197" width="68" height="7" rx="2"/><rect class="us" x="56" y="210" width="123" height="7" rx="2"/><rect class="duck" x="56" y="218" width="234" height="7" rx="2"/><rect class="us" x="56" y="231" width="91" height="7" rx="2"/><rect class="duck" x="56" y="239" width="200" height="7" rx="2"/><rect class="us" x="56" y="252" width="302" height="7" rx="2"/><rect class="duck" x="56" y="260" width="607" height="7" rx="2"/><rect class="us" x="56" y="273" width="138" height="7" rx="2"/><rect class="duck" x="56" y="281" width="510" height="7" rx="2"/><rect class="us" x="56" y="294" width="44" height="7" rx="2"/><rect class="duck" x="56" y="302" width="91" height="7" rx="2"/><rect class="us" x="56" y="315" width="88" height="7" rx="2"/><rect class="duck" x="56" y="323" width="191" height="7" rx="2"/><rect class="us" x="56" y="336" width="213" height="7" rx="2"/><rect class="duck" x="56" y="344" width="560" height="7" rx="2"/><rect class="us" x="56" y="357" width="57" height="7" rx="2"/><rect class="duck" x="56" y="365" width="182" height="7" rx="2"/><rect class="us" x="56" y="378" width="27" height="7" rx="2"/><rect class="duck" x="56" y="386" width="113" height="7" rx="2"/><rect class="us" x="56" y="399" width="142" height="7" rx="2"/><rect class="duck" x="56" y="407" width="380" height="7" rx="2"/><rect class="us" x="56" y="420" width="98" height="7" rx="2"/><rect class="duck" x="56" y="428" width="201" height="7" rx="2"/><rect class="us" x="56" y="441" width="394" height="7" rx="2"/><rect class="duck" x="56" y="449" width="489" height="7" rx="2"/><rect class="us" x="56" y="462" width="60" height="7" rx="2"/><rect class="duck" x="56" y="470" width="371" height="7" rx="2"/><rect class="us" x="56" y="483" width="85" height="7" rx="2"/><rect class="duck" x="56" y="491" width="209" height="7" rx="2"/><rect class="us" x="56" y="504" width="379" height="7" rx="2"/><rect class="duck" x="56" y="512" width="475" height="7" rx="2"/><rect class="us" x="56" y="525" width="150" height="7" rx="2"/><rect class="duck" x="56" y="533" width="312" height="7" rx="2"/></g>
+  <rect class="bg" width="760" height="172" rx="10"/>
+  <text class="h" x="24" y="38">All 22 TPC-H queries on 8 threads. Shorter is better.</text>
+  <text x="24" y="83">scaupdb</text><rect class="us" x="104" y="62" width="256" height="32" rx="4"/><text class="h" x="372" y="83">299 ms</text>
+  <text x="24" y="129">DuckDB</text><rect class="duck" x="104" y="108" width="540" height="32" rx="4"/><text class="h" x="656" y="129">632 ms</text>
 </svg>

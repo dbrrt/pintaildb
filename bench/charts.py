@@ -2,12 +2,11 @@
 
     python3 bench/charts.py
 
-Run it after every change of the two TPC-H tables on that page.
+Run it after every change of the table of all 22 queries on that page.
 """
 import html, math, pathlib, re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SUITES = {"tpch": "## All 22 TPC-H queries", "lineitem": "## Six queries on lineitem"}
 
 
 def read(page, heading):
@@ -28,15 +27,30 @@ def replace(path, text, marker="numbers"):
     path.write_text(new)
 
 
-def site_rows(suites):
+def total(rows):
+    """Milliseconds of all queries on 8 threads, ours and those of DuckDB."""
+    rows = [r for r in rows if is_query(r) and r[1] == 8]
+    return sum(float(r[2]) for r in rows), sum(float(r[3]) for r in rows)
+
+
+def site_rows(rows):
     out = ""
-    for suite, rows in suites.items():
-        for row in rows:
-            name, threads, ours, duck, ratio = row
-            kind = "query" if is_query(row) else "other"
-            out += (f'            <tr data-suite="{suite}" data-threads="{threads}" data-kind="{kind}"><th scope="row">{html.escape(name)}</th>'
-                    f"<td>{threads}</td><td>{ours}</td><td>{duck}</td><td>{ratio}</td></tr>\n")
+    for name, threads, ours, duck, _ in rows:
+        if threads == 8 and not name.startswith("Peak"):
+            out += (f'          <tr><th scope="row">{html.escape(name.removeprefix("TPC-H "))}</th>'
+                    f"<td>{ours}</td><td>{duck}</td><td>{float(duck) / float(ours):.1f}×</td></tr>\n")
     return out
+
+
+def site_race(rows, facts):
+    times = total(rows)
+    out = '    <dl class="race">\n'
+    for css, name, ms in zip(("us", "duck"), ("scaupdb", "DuckDB"), times):
+        out += (f'      <div class="{css}"><dt>{name}</dt><dd>{ms:.0f} ms</dd><dd class="bar" aria-hidden="true" style="--size: {ms / max(times):.1%}; --time: {ms:.0f}ms"></dd></div>\n')
+    out += '    </dl>\n    <dl class="facts">\n'
+    for number, label in facts:
+        out += f"      <div><dt>{label}</dt><dd>{number}</dd></div>\n"
+    return out + "    </dl>\n"
 
 
 def readme_table(rows):
@@ -49,44 +63,25 @@ def readme_table(rows):
     return out
 
 
-def svg(rows):
-    """A chart whose bars all start together and grow at the speed of the queries, slowed down."""
-    rows = [r for r in rows if is_query(r) and r[1] == 8]
-    slow, left, top, step, scale = 50, 56, 84, 21, 10.0  # scale: pixels per millisecond
-    longest = max(float(r[3]) for r in rows)
-    width, bottom = 760, top + step * len(rows)
-    out = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {bottom + 34}" font-family="system-ui, sans-serif" font-size="12">
-  <title>Times of the 22 TPC-H queries on 8 threads, next to those of DuckDB</title>
+def svg(rows, duckdb):
+    """Two bars: all queries added up, ours and those of DuckDB."""
+    times, width, left, full = total(rows), 760, 104, 540
+    out = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 172" font-family="system-ui, sans-serif" font-size="15">
+  <title>All 22 TPC-H queries added up: {times[0]:.0f} ms, and {times[1]:.0f} ms for {duckdb}</title>
   <style>
-    .bg {{ fill: #fff }} text {{ fill: #57524e }} .h {{ fill: #211915; font-size: 16px; font-weight: 650 }}
-    .g {{ stroke: #e3e6e7 }} .us {{ fill: #9a4a1f }} .duck {{ fill: #0f70a2 }}
+    .bg {{ fill: #fff }} text {{ fill: #57524e }} .h {{ fill: #211915; font-weight: 650 }} .us {{ fill: #9a4a1f }} .duck {{ fill: #0f70a2 }}
     @media (prefers-color-scheme: dark) {{
-      .bg {{ fill: #1e2224 }} text {{ fill: #aab0b2 }} .h {{ fill: #eef0f0 }}
-      .g {{ stroke: #373d40 }} .us {{ fill: #cf7a45 }} .duck {{ fill: #3e93c0 }}
-    }}
-    @media (prefers-reduced-motion: no-preference) {{
-      .run {{ animation: run {longest * slow / 1000:.2f}s linear .6s backwards }}
-      @keyframes run {{ from {{ transform: translateX(-{longest * scale:.0f}px) }} }}
+      .bg {{ fill: #1e2224 }} text {{ fill: #aab0b2 }} .h {{ fill: #eef0f0 }} .us {{ fill: #cf7a45 }} .duck {{ fill: #3e93c0 }}
     }}
   </style>
-  <rect class="bg" width="{width}" height="{bottom + 34}" rx="10"/>
-  <text class="h" x="20" y="32">TPC-H, 22 queries on 8 threads</text>
-  <rect class="us" x="20" y="47" width="12" height="12" rx="3"/><text x="38" y="57">Ours</text>
-  <rect class="duck" x="84" y="47" width="12" height="12" rx="3"/><text x="102" y="57">DuckDB</text>
-  <text x="{width - 20}" y="57" text-anchor="end">Milliseconds, shorter is better. Replayed {slow} times slower.</text>
+  <rect class="bg" width="{width}" height="172" rx="10"/>
+  <text class="h" x="24" y="38">All 22 TPC-H queries on 8 threads. Shorter is better.</text>
 '''
-    for ms in range(0, int(longest) + 1, 10):
-        x = left + ms * scale
-        out += f'  <path class="g" d="M{x:g} {top - 6}V{bottom}"/><text x="{x:g}" y="{bottom + 18}" text-anchor="middle">{ms}</text>\n'
-    bars = ""
-    for i, (name, _, ours, duck, _) in enumerate(rows):
-        y = top + i * step
-        out += f'  <text x="{left - 8}" y="{y + 12}" text-anchor="end">{name.removeprefix("TPC-H ")}</text>\n'
-        for css, ms, dy in (("us", ours, 0), ("duck", duck, 8)):
-            bars += f'<rect class="{css}" x="{left}" y="{y + dy}" width="{float(ms) * scale:.0f}" height="7" rx="2"/>'
-    # One edge moves over all bars, so that each stops when its query is done.
-    out += f'  <clipPath id="c"><rect class="run" x="{left}" y="0" width="{longest * scale:.0f}" height="{bottom}"/></clipPath>\n'
-    return out + f'  <g clip-path="url(#c)">{bars}</g>\n</svg>\n'
+    for css, name, ms, y in zip(("us", "duck"), ("scaupdb", "DuckDB"), times, (62, 108)):
+        bar = full * ms / max(times)
+        out += (f'  <text x="24" y="{y + 21}">{name}</text><rect class="{css}" x="{left}" y="{y}" width="{bar:.0f}" height="32" rx="4"/>'
+                f'<text class="h" x="{left + bar + 12:.0f}" y="{y + 21}">{ms:.0f} ms</text>\n')
+    return out + "</svg>\n"
 
 
 def metrics(rows):
@@ -123,11 +118,13 @@ def readme_metrics(items, note):
 
 if __name__ == "__main__":
     page = (ROOT / "docs/project/benchmark.mdx").read_text()
-    suites = {name: read(page, heading) for name, heading in SUITES.items()}
-    replace(ROOT / "site/index.html", site_rows(suites))
-    replace(ROOT / "README.md", readme_table(suites["tpch"]))
-    (ROOT / "docs/benchmark.svg").write_text(svg(suites["tpch"]))
-    note = f"TPC-H against {re.search(r'DuckDB [0-9.]+[0-9]', page)[0]}, in memory, scale factor 1, 8 threads. Provisional"
-    big = metrics(suites["tpch"])
+    rows = read(page, "## All 22 TPC-H queries")
+    duckdb = re.search(r"DuckDB [0-9.]+[0-9]", page)[0]
+    big = metrics(rows)
+    replace(ROOT / "site/index.html", site_rows(rows))
+    replace(ROOT / "site/index.html", site_race(rows, big[1:]), "race")  # the bars stand for the first
+    replace(ROOT / "README.md", readme_table(rows))
+    (ROOT / "docs/benchmark.svg").write_text(svg(rows, duckdb))
+    note = f"TPC-H against {duckdb}, in memory, scale factor 1, 8 threads. Provisional"
     replace(ROOT / "README.md", readme_metrics(big, note), "metrics")
     (ROOT / "docs/metrics.svg").write_text(metrics_svg(big, note))

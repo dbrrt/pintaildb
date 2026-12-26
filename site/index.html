@@ -3,231 +3,117 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>scaupdb: an analytical SQL database in pure Zig</title>
-<meta name="description" content="scaupdb loads CSV files into memory and answers analytical SQL on all threads, inside your Zig program or from the command line.">
-<meta property="og:title" content="scaupdb">
-<meta property="og:description" content="An analytical SQL database in pure Zig.">
+<title>scaupdb: analytical SQL in pure Zig</title>
+<meta name="description" content="An alternative to DuckDB in pure Zig, faster on every TPC-H query. It runs inside your program or from the command line.">
+<meta property="og:title" content="scaupdb: analytical SQL in pure Zig">
+<meta property="og:description" content="An alternative to DuckDB, faster on every TPC-H query. No dependencies.">
 <meta property="og:url" content="https://dbrrt.github.io/scaupdb/">
 <link rel="canonical" href="https://dbrrt.github.io/scaupdb/">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
-<script src="race.js" type="module"></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<header class="wrap top">
-  <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">scaupdb</a>
+<header>
+  <a class="brand" href="./"><img src="logo.svg" alt="" width="32" height="32">scaupdb</a>
   <nav aria-label="Main">
     <a href="docs/">Docs</a>
-    <a href="#benchmark">Benchmark</a>
     <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
   </nav>
 </header>
 
 <main id="main">
-  <section class="wrap hero">
-    <div class="pitch">
-      <h1>Analytical SQL, in pure Zig</h1>
-      <p>scaupdb loads CSV files into memory and answers queries on all threads. It runs inside your program or from the command line, with no dependency but the Zig standard library.</p>
-      <p class="actions"><a class="button" href="docs/quickstart/">Run a first query</a> <a href="docs/">Read the docs</a></p>
-    </div>
-    <svg class="tail" viewBox="0 0 300 330" aria-hidden="true">
-      <g class="c1"><path d="M0 330V210h54v120z"/></g>
-      <g class="c2"><path d="M66 330V160h54v170z"/></g>
-      <g class="c3"><path d="M132 330V110h54v220z"/></g>
-      <g class="c4"><path d="M198 330V150L252 0v330z"/></g>
-      <path class="cuts" d="M0 240h252M0 270h252M0 300h252M66 210h186M66 180h186M132 150h120M132 120h120"/>
-    </svg>
-    <div class="demo">
-      <figure class="query">
-        <figcaption>sales.sql</figcaption>
-<pre><code><b>CREATE TABLE</b> sales (
-  city <b>VARCHAR</b>, day <b>DATE</b>,
-  sold <b>BIGINT</b>, price <b>DECIMAL</b>(10,2)
-);
-<b>COPY</b> sales <b>FROM</b> 'sales.csv' (<b>HEADER</b>);
+  <h1>Analytical SQL in pure Zig</h1>
+  <p class="lead">An alternative to DuckDB, faster on every TPC-H query. It runs inside your program or from the command line, with no dependencies.</p>
+  <p class="actions"><a class="button" href="#try">Try it</a> <a href="https://github.com/dbrrt/scaupdb">View on GitHub</a></p>
 
-<b>SELECT</b> city, count(*) <b>AS</b> n,
-       sum(sold * price) <b>AS</b> revenue
-<b>FROM</b> sales
-<b>GROUP BY</b> city
-<b>ORDER BY</b> revenue <b>DESC</b>;</code></pre>
-      </figure>
-      <figure class="answer">
-        <figcaption>scaupdb sales.sql</figcaption>
-        <table>
-          <thead><tr><th scope="col">city</th><th scope="col">n</th><th scope="col">revenue</th></tr></thead>
-          <tbody>
-            <tr><td>Bern</td><td>2</td><td>6.10</td></tr>
-            <tr><td>Zug</td><td>1</td><td>5.60</td></tr>
-            <tr><td>Basel</td><td>1</td><td>2.25</td></tr>
-          </tbody>
-        </table>
-        <p>The program prints this as CSV. Decimals stay exact.</p>
-      </figure>
+  <section id="benchmark" aria-labelledby="benchmark-title">
+    <div class="title">
+      <h2 id="benchmark-title">All 22 TPC-H queries, at real speed</h2>
+      <button type="button" hidden>Replay</button>
     </div>
+    <!-- race -->
+    <dl class="race">
+      <div class="us"><dt>scaupdb</dt><dd>299 ms</dd><dd class="bar" aria-hidden="true" style="--size: 47.3%; --time: 299ms"></dd></div>
+      <div class="duck"><dt>DuckDB</dt><dd>632 ms</dd><dd class="bar" aria-hidden="true" style="--size: 100.0%; --time: 632ms"></dd></div>
+    </dl>
+    <dl class="facts">
+      <div><dt>queries faster</dt><dd>22 of 22</dd></div>
+      <div><dt>faster CSV load</dt><dd>2.6×</dd></div>
+      <div><dt>less peak memory</dt><dd>26%</dd></div>
+    </dl>
+    <!-- /race -->
+    <details>
+      <summary>Every query</summary>
+      <table>
+        <caption>Milliseconds on 8 threads</caption>
+        <thead><tr><th scope="col">Query</th><th scope="col">scaupdb</th><th scope="col">DuckDB</th><th scope="col">Faster</th></tr></thead>
+        <tbody>
+          <!-- numbers -->
+          <tr><th scope="row">Q1</th><td>19.9</td><td>42.5</td><td>2.1×</td></tr>
+          <tr><th scope="row">Q2</th><td>5.4</td><td>11.9</td><td>2.2×</td></tr>
+          <tr><th scope="row">Q3</th><td>10.7</td><td>21.6</td><td>2.0×</td></tr>
+          <tr><th scope="row">Q4</th><td>9.3</td><td>15.3</td><td>1.6×</td></tr>
+          <tr><th scope="row">Q5</th><td>13.0</td><td>21.3</td><td>1.6×</td></tr>
+          <tr><th scope="row">Q6</th><td>1.6</td><td>6.8</td><td>4.2×</td></tr>
+          <tr><th scope="row">Q7</th><td>12.3</td><td>23.4</td><td>1.9×</td></tr>
+          <tr><th scope="row">Q8</th><td>9.1</td><td>20.0</td><td>2.2×</td></tr>
+          <tr><th scope="row">Q9</th><td>30.2</td><td>60.7</td><td>2.0×</td></tr>
+          <tr><th scope="row">Q10</th><td>13.8</td><td>51.0</td><td>3.7×</td></tr>
+          <tr><th scope="row">Q11</th><td>4.4</td><td>9.1</td><td>2.1×</td></tr>
+          <tr><th scope="row">Q12</th><td>8.8</td><td>19.1</td><td>2.2×</td></tr>
+          <tr><th scope="row">Q13</th><td>21.3</td><td>56.0</td><td>2.6×</td></tr>
+          <tr><th scope="row">Q14</th><td>5.7</td><td>18.2</td><td>3.2×</td></tr>
+          <tr><th scope="row">Q15</th><td>2.7</td><td>11.3</td><td>4.2×</td></tr>
+          <tr><th scope="row">Q16</th><td>14.2</td><td>38.0</td><td>2.7×</td></tr>
+          <tr><th scope="row">Q17</th><td>9.8</td><td>20.1</td><td>2.1×</td></tr>
+          <tr><th scope="row">Q18</th><td>39.4</td><td>48.9</td><td>1.2×</td></tr>
+          <tr><th scope="row">Q19</th><td>6.0</td><td>37.1</td><td>6.2×</td></tr>
+          <tr><th scope="row">Q20</th><td>8.5</td><td>20.9</td><td>2.5×</td></tr>
+          <tr><th scope="row">Q21</th><td>37.9</td><td>47.5</td><td>1.3×</td></tr>
+          <tr><th scope="row">Q22</th><td>15.0</td><td>31.2</td><td>2.1×</td></tr>
+          <tr><th scope="row">Load the CSV</th><td>983.8</td><td>2575.6</td><td>2.6×</td></tr>
+          <!-- /numbers -->
+        </tbody>
+      </table>
+    </details>
+    <p class="note">In memory, scale factor 1, 8 threads. Provisional, from a laptop in use. On the 99 queries of TPC-DS, 84 were faster, 12 too close to call and 3 slower. <a href="docs/project/benchmark/">All results and the method</a></p>
   </section>
 
-  <section class="wrap state" aria-labelledby="state">
-    <h2 id="state">Young, and clear about it</h2>
-    <p class="lead">Version 0.0.1 answers all 22 queries of TPC-H and all 99 of TPC-DS with the same results as DuckDB. What it cannot do gives an error that names it, never a guess.</p>
-    <div class="two">
-      <div>
-        <h3>Works today</h3>
-        <ul>
-          <li>Joins of all kinds, on several tables</li>
-          <li>Subqueries, also correlated, <code>WITH</code> and <code>WITH RECURSIVE</code></li>
-          <li><code>GROUP BY</code>, <code>HAVING</code>, <code>DISTINCT</code>, <code>ORDER BY</code>, <code>LIMIT</code>, <code>UNION</code></li>
-          <li>Window functions and <code>QUALIFY</code></li>
-          <li><code>ROLLUP</code>, <code>CUBE</code> and <code>GROUPING SETS</code></li>
-          <li><code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code></li>
-          <li>Integers, decimals, doubles, booleans, dates, timestamps, text and <code>NULL</code></li>
-          <li>CSV files, read and written on all threads, also straight from <code>FROM 'file.csv'</code></li>
-          <li>Tables in memory, or in a database file that survives a crash</li>
-        </ul>
-        <p><a href="docs/reference/select/">SQL reference</a></p>
-      </div>
-      <div class="missing">
-        <h3>Not yet</h3>
-        <ul>
-          <li>Compression of texts in database files</li>
-          <li>Transactions</li>
-          <li>Parquet and JSON files</li>
-        </ul>
-        <p><a href="docs/reference/limits/">All limits, and differences from DuckDB</a></p>
-      </div>
-    </div>
+  <section id="try" aria-labelledby="try-title">
+    <h2 id="try-title">Query a CSV file</h2>
+    <p>You need <a href="https://ziglang.org/download/">Zig 0.16.0</a>.</p>
+<pre tabindex="0" aria-label="Commands to build scaupdb and run a query"><code>git clone https://github.com/dbrrt/scaupdb
+cd scaupdb
+printf 'city,sold,price\nBern,3,1.50\nBasel,1,2.25\n' &gt; sales.csv
+
+zig build run -Doptimize=ReleaseFast -- -c "
+  SELECT city, sold * price AS revenue
+  FROM 'sales.csv' ORDER BY revenue DESC"</code></pre>
+    <p>Or <a href="docs/zig/">add it to your Zig program</a> as a module.</p>
   </section>
 
-  <section class="wrap bench" id="benchmark" aria-labelledby="bench-title">
-    <h2 id="bench-title">Measured against DuckDB</h2>
-    <p class="lead">Both databases start each query at the same moment. The bars grow at the speed that was measured, slowed down so that you can see it.</p>
-    <div class="panel" id="race">
-      <div class="controls" hidden>
-        <fieldset><legend>Queries</legend><label><input type="radio" name="suite" value="tpch" checked><span>All of TPC-H</span></label><label><input type="radio" name="suite" value="lineitem"><span>One table</span></label></fieldset>
-        <fieldset><legend>Threads</legend><label><input type="radio" name="threads" value="8" checked><span>8</span></label><label><input type="radio" name="threads" value="1"><span>1</span></label></fieldset>
-        <fieldset><legend>Show as</legend><label><input type="radio" name="view" value="chart" checked><span>Chart</span></label><label><input type="radio" name="view" value="table"><span>Table</span></label></fieldset>
-        <button class="replay" type="button">Replay</button>
-      </div>
-      <div class="chart" hidden>
-        <p class="legend"><span class="us">scaupdb</span><span class="duck">DuckDB 2.0.1</span><span class="clock" aria-hidden="true"></span></p>
-        <p class="speed"></p>
-        <div class="plot" role="img" aria-label="Bars with the time of each query. The table has the same numbers."></div>
-        <p class="sum"></p>
-      </div>
-      <div class="numbers">
-        <div class="scroll"><table>
-          <thead><tr><th scope="col">Measured</th><th scope="col">Threads</th><th scope="col">scaupdb</th><th scope="col">DuckDB</th><th scope="col">Ratio (95% interval)</th></tr></thead>
-          <tbody>
-            <!-- numbers -->
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q1</th><td>1</td><td>72.8</td><td>209.0</td><td>0.35 (0.32 to 0.43)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q1</th><td>8</td><td>19.9</td><td>42.5</td><td>0.47 (0.44 to 0.48)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q2</th><td>1</td><td>6.9</td><td>12.5</td><td>0.55 (0.46 to 0.61)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q2</th><td>8</td><td>5.4</td><td>11.9</td><td>0.45 (0.40 to 0.50)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q3</th><td>1</td><td>25.0</td><td>43.9</td><td>0.57 (0.53 to 0.69)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q3</th><td>8</td><td>10.7</td><td>21.6</td><td>0.49 (0.43 to 0.54)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q4</th><td>1</td><td>16.7</td><td>40.6</td><td>0.41 (0.39 to 0.49)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q4</th><td>8</td><td>9.3</td><td>15.3</td><td>0.61 (0.54 to 0.63)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q5</th><td>1</td><td>34.8</td><td>46.1</td><td>0.75 (0.67 to 0.86)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q5</th><td>8</td><td>13.0</td><td>21.3</td><td>0.61 (0.58 to 0.66)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q6</th><td>1</td><td>5.1</td><td>22.3</td><td>0.23 (0.22 to 0.25)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q6</th><td>8</td><td>1.6</td><td>6.8</td><td>0.23 (0.21 to 0.24)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q7</th><td>1</td><td>34.9</td><td>49.0</td><td>0.71 (0.68 to 0.80)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q7</th><td>8</td><td>12.3</td><td>23.4</td><td>0.52 (0.49 to 0.55)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q8</th><td>1</td><td>22.3</td><td>40.4</td><td>0.55 (0.54 to 0.64)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q8</th><td>8</td><td>9.1</td><td>20.0</td><td>0.46 (0.42 to 0.48)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q9</th><td>1</td><td>75.1</td><td>148.9</td><td>0.50 (0.48 to 0.55)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q9</th><td>8</td><td>30.2</td><td>60.7</td><td>0.50 (0.47 to 0.53)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q10</th><td>1</td><td>34.2</td><td>120.2</td><td>0.28 (0.27 to 0.35)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q10</th><td>8</td><td>13.8</td><td>51.0</td><td>0.27 (0.25 to 0.37)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q11</th><td>1</td><td>7.3</td><td>9.5</td><td>0.76 (0.70 to 0.81)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q11</th><td>8</td><td>4.4</td><td>9.1</td><td>0.48 (0.45 to 0.54)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q12</th><td>1</td><td>27.1</td><td>52.0</td><td>0.52 (0.51 to 0.56)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q12</th><td>8</td><td>8.8</td><td>19.1</td><td>0.46 (0.43 to 0.50)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q13</th><td>1</td><td>48.4</td><td>116.5</td><td>0.42 (0.40 to 0.43)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q13</th><td>8</td><td>21.3</td><td>56.0</td><td>0.38 (0.35 to 0.39)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q14</th><td>1</td><td>8.5</td><td>27.8</td><td>0.30 (0.30 to 0.31)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q14</th><td>8</td><td>5.7</td><td>18.2</td><td>0.31 (0.28 to 0.34)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q15</th><td>1</td><td>6.3</td><td>23.6</td><td>0.27 (0.26 to 0.27)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q15</th><td>8</td><td>2.7</td><td>11.3</td><td>0.24 (0.22 to 0.25)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q16</th><td>1</td><td>18.4</td><td>41.4</td><td>0.44 (0.41 to 0.47)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q16</th><td>8</td><td>14.2</td><td>38.0</td><td>0.38 (0.35 to 0.40)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q17</th><td>1</td><td>22.2</td><td>45.1</td><td>0.49 (0.45 to 0.53)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q17</th><td>8</td><td>9.8</td><td>20.1</td><td>0.49 (0.45 to 0.53)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q18</th><td>1</td><td>90.7</td><td>172.8</td><td>0.52 (0.50 to 0.57)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q18</th><td>8</td><td>39.4</td><td>48.9</td><td>0.80 (0.73 to 0.89)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q19</th><td>1</td><td>20.8</td><td>92.2</td><td>0.23 (0.21 to 0.25)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q19</th><td>8</td><td>6.0</td><td>37.1</td><td>0.16 (0.15 to 0.17)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q20</th><td>1</td><td>18.1</td><td>44.5</td><td>0.41 (0.39 to 0.45)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q20</th><td>8</td><td>8.5</td><td>20.9</td><td>0.41 (0.38 to 0.43)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q21</th><td>1</td><td>81.4</td><td>121.3</td><td>0.67 (0.66 to 0.72)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q21</th><td>8</td><td>37.9</td><td>47.5</td><td>0.80 (0.76 to 0.85)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q22</th><td>1</td><td>12.0</td><td>26.7</td><td>0.45 (0.44 to 0.48)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="query"><th scope="row">TPC-H Q22</th><td>8</td><td>15.0</td><td>31.2</td><td>0.48 (0.44 to 0.56)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="other"><th scope="row">Load the CSV</th><td>1</td><td>3883.3</td><td>5993.5</td><td>0.65 (0.60 to 0.74)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="other"><th scope="row">Load the CSV</th><td>8</td><td>983.8</td><td>2575.6</td><td>0.38 (0.29 to 0.51)</td></tr>
-            <tr data-suite="tpch" data-threads="1" data-kind="other"><th scope="row">Peak memory, MB</th><td>1</td><td>1206.3</td><td>1720.3</td><td>0.70 (0.69 to 0.79)</td></tr>
-            <tr data-suite="tpch" data-threads="8" data-kind="other"><th scope="row">Peak memory, MB</th><td>8</td><td>1343.9</td><td>1811.7</td><td>0.74 (0.73 to 0.78)</td></tr>
-            <tr data-suite="lineitem" data-threads="1" data-kind="query"><th scope="row">TPC-H Q1: 8 aggregates, 4 groups</th><td>1</td><td>68.3</td><td>185.9</td><td>0.37 (0.36 to 0.39)</td></tr>
-            <tr data-suite="lineitem" data-threads="8" data-kind="query"><th scope="row">TPC-H Q1: 8 aggregates, 4 groups</th><td>8</td><td>16.4</td><td>48.8</td><td>0.34 (0.30 to 0.45)</td></tr>
-            <tr data-suite="lineitem" data-threads="1" data-kind="query"><th scope="row">TPC-H Q6: selective filter, 1 sum</th><td>1</td><td>4.9</td><td>21.4</td><td>0.23 (0.22 to 0.23)</td></tr>
-            <tr data-suite="lineitem" data-threads="8" data-kind="query"><th scope="row">TPC-H Q6: selective filter, 1 sum</th><td>8</td><td>1.6</td><td>7.4</td><td>0.21 (0.18 to 0.25)</td></tr>
-            <tr data-suite="lineitem" data-threads="1" data-kind="query"><th scope="row">Full scan: count, sum, min, max</th><td>1</td><td>1.0</td><td>7.8</td><td>0.14 (0.13 to 0.15)</td></tr>
-            <tr data-suite="lineitem" data-threads="8" data-kind="query"><th scope="row">Full scan: count, sum, min, max</th><td>8</td><td>0.5</td><td>3.2</td><td>0.15 (0.13 to 0.18)</td></tr>
-            <tr data-suite="lineitem" data-threads="1" data-kind="query"><th scope="row">Group by l_partkey</th><td>1</td><td>39.9</td><td>126.8</td><td>0.32 (0.29 to 0.33)</td></tr>
-            <tr data-suite="lineitem" data-threads="8" data-kind="query"><th scope="row">Group by l_partkey</th><td>8</td><td>16.9</td><td>84.1</td><td>0.20 (0.17 to 0.23)</td></tr>
-            <tr data-suite="lineitem" data-threads="1" data-kind="query"><th scope="row">Group by l_orderkey</th><td>1</td><td>72.7</td><td>145.1</td><td>0.50 (0.49 to 0.56)</td></tr>
-            <tr data-suite="lineitem" data-threads="8" data-kind="query"><th scope="row">Group by l_orderkey</th><td>8</td><td>28.3</td><td>40.2</td><td>0.70 (0.64 to 0.76)</td></tr>
-            <tr data-suite="lineitem" data-threads="1" data-kind="query"><th scope="row">Group by l_partkey, l_shipdate</th><td>1</td><td>278.1</td><td>562.7</td><td>0.49 (0.48 to 0.52)</td></tr>
-            <tr data-suite="lineitem" data-threads="8" data-kind="query"><th scope="row">Group by l_partkey, l_shipdate</th><td>8</td><td>100.5</td><td>143.2</td><td>0.70 (0.65 to 0.73)</td></tr>
-            <tr data-suite="lineitem" data-threads="1" data-kind="other"><th scope="row">Load the CSV</th><td>1</td><td>1208.7</td><td>2099.6</td><td>0.58 (0.56 to 0.59)</td></tr>
-            <tr data-suite="lineitem" data-threads="8" data-kind="other"><th scope="row">Load the CSV</th><td>8</td><td>299.1</td><td>606.3</td><td>0.49 (0.39 to 0.78)</td></tr>
-            <tr data-suite="lineitem" data-threads="1" data-kind="other"><th scope="row">Peak memory, MB</th><td>1</td><td>405.7</td><td>1097.8</td><td>0.37 (0.30 to 0.38)</td></tr>
-            <tr data-suite="lineitem" data-threads="8" data-kind="other"><th scope="row">Peak memory, MB</th><td>8</td><td>434.8</td><td>1129.3</td><td>0.39 (0.32 to 0.43)</td></tr>
-            <!-- /numbers -->
-          </tbody>
-        </table></div>
-        <p>Milliseconds, and megabytes for peak memory.</p>
-      </div>
-    </div>
-
-    <div class="whole">
-      <h3>Faster on all 22 queries of TPC-H</h3>
-      <p>On the 22 queries of TPC-H, each on 1 and on 8 threads, scaupdb took from 0.16 to 0.80 of the time of DuckDB. TPC-H is one benchmark: other data and queries can give other results.</p>
-      <p class="note">Provisional: measured on 2026-12-26 on a laptop on which other programs used up to 10% of the processor. The script checks that both give the same results before it prints a time. <a href="docs/project/benchmark/">Method, and how to run it yourself</a></p>
-    </div>
-  </section>
-
-  <section class="wrap zig" aria-labelledby="zig">
-    <div>
-      <h2 id="zig">A module in your build</h2>
-      <p>There is no server to start and no C library to link. Add the dependency, import the module, and run statements one by one.</p>
-      <pre class="line"><code>zig fetch --save git+https://github.com/dbrrt/scaupdb</code></pre>
-      <p><a href="docs/zig/">The guide has a complete program</a></p>
-    </div>
-<pre class="code"><code><b>var</b> db: scaupdb.Database = .{
-    .gpa = gpa, .io = io, .threads = 4,
-};
-<b>defer</b> db.deinit();
-
-<b>var</b> parser = <b>try</b> db.parser(arena, script);
-<b>while</b> (<b>try</b> parser.next()) |statement| {
-    <b>const</b> result = <b>try</b> db.execute(arena, statement)
-        <b>orelse continue</b>;
-    <b>try</b> result.writeCsv(writer);
-}</code></pre>
+  <section aria-labelledby="get-title">
+    <h2 id="get-title">What works today</h2>
+    <ul>
+      <li><b>Full analytical SQL.</b> Joins, subqueries, window functions, <code>ROLLUP</code> and recursive <code>WITH</code>.</li>
+      <li><b>Files are tables.</b> Query CSV and Parquet with <code>FROM 'sales.parquet'</code>.</li>
+      <li><b>One file on disk.</b> Each statement is written completely or not at all.</li>
+      <li><b>Errors, not guesses.</b> SQL that is not supported is refused.</li>
+    </ul>
+    <p>It is version 0.0.1. It reads Parquet files, but does not write them. There are no transactions yet, and the columns that a query reads have to fit in memory. <a href="docs/reference/limits/">All limits</a></p>
   </section>
 </main>
 
-<footer class="wrap">
-  <p>scaupdb 0.0.1</p>
-  <nav aria-label="Footer">
-    <a href="docs/quickstart/">Quickstart</a>
-    <a href="docs/project/internals/">How it works</a>
-    <a href="docs/project/development/">Development</a>
-    <a href="https://github.com/dbrrt/scaupdb/issues">Issues</a>
-  </nav>
+<footer>
+  <p>Tried it? <a href="https://github.com/dbrrt/scaupdb/issues">Tell us what broke, or what was slow.</a></p>
 </footer>
+<script>
+  // The bars grow in CSS. This only starts them again.
+  const button = document.querySelector("button");
+  button.hidden = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  button.onclick = () => document.getAnimations().forEach((a) => { a.cancel(); a.play(); });
+</script>
 </body>
 </html>
