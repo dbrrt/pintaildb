@@ -34,32 +34,88 @@ Not yet: right and full joins, window functions, `UNION`, `INSERT`, Parquet, and
 
 ## Benchmark
 
-pintaildb 0d6f393 against DuckDB 2.0.1, on 6 million rows of TPC-H `lineitem` (scale factor 1) in memory. Lower is better. "Won" means that the whole 95% confidence interval is below 1, "open" that it is above.
+pintaildb a7c7a29 against DuckDB 2.0.1, on TPC-H data (scale factor 1) in memory. Lower is better. "Won" means that the whole 95% confidence interval is below 1, "open" that it is above, and "tie" that the measurement cannot tell.
 
-| Measured | Threads | pintaildb, ms | DuckDB, ms | pintaildb / DuckDB (95% interval) | Result |
+All 22 TPC-H queries, unchanged, on all 8 tables:
+
+| Measured | Threads | pintaildb | DuckDB | pintaildb / DuckDB (95% interval) | |
 | --- | ---: | ---: | ---: | ---: | --- |
-| TPC-H Q1: 8 aggregates, 4 groups | 1 | 77.0 | 231.9 | 0.33 (0.25 to 0.35) | won |
-| TPC-H Q1: 8 aggregates, 4 groups | 8 | 32.4 | 96.9 | 0.33 (0.31 to 0.38) | won |
-| TPC-H Q6: selective filter, 1 sum | 1 | 4.6 | 24.4 | 0.19 (0.16 to 0.20) | won |
-| TPC-H Q6: selective filter, 1 sum | 8 | 4.6 | 13.3 | 0.35 (0.34 to 0.36) | won |
-| Full scan: count, sum, min, max | 1 | 1.1 | 10.0 | 0.11 (0.09 to 0.13) | won |
-| Full scan: count, sum, min, max | 8 | 3.7 | 6.3 | 0.59 (0.51 to 0.63) | won |
-| Group by l_partkey | 1 | 39.3 | 171.5 | 0.23 (0.22 to 0.28) | won |
-| Group by l_partkey | 8 | 44.2 | 179.9 | 0.25 (0.23 to 0.28) | won |
-| Group by l_orderkey | 1 | 126.2 | 200.2 | 0.63 (0.56 to 0.70) | won |
-| Group by l_orderkey | 8 | 76.6 | 78.0 | 0.98 (0.88 to 1.17) | tie |
-| Group by l_partkey, l_shipdate | 1 | 367.0 | 771.1 | 0.48 (0.38 to 0.56) | won |
-| Group by l_partkey, l_shipdate | 8 | 228.4 | 286.7 | 0.80 (0.75 to 0.85) | won |
-| Load the CSV | 1 | 1003.9 | 2916.2 | 0.34 (0.28 to 0.37) | won |
-| Load the CSV | 8 | 463.6 | 1256.9 | 0.37 (0.34 to 0.43) | won |
-| Peak memory, MB | 1 | 373.5 | 1183.5 | 0.32 (0.27 to 0.33) | won |
-| Peak memory, MB | 8 | 399.2 | 983.5 | 0.41 (0.32 to 0.41) | won |
+| TPC-H Q1 | 1 | 132.7 | 580.4 | 0.23 (0.18 to 0.32) | won |
+| TPC-H Q1 | 8 | 49.6 | 134.0 | 0.37 (0.30 to 0.50) | won |
+| TPC-H Q2 | 1 | 9.2 | 37.2 | 0.25 (0.18 to 0.33) | won |
+| TPC-H Q2 | 8 | 28.2 | 40.9 | 0.69 (0.50 to 0.87) | won |
+| TPC-H Q3 | 1 | 47.1 | 144.0 | 0.33 (0.24 to 0.72) | won |
+| TPC-H Q3 | 8 | 27.6 | 69.2 | 0.40 (0.27 to 0.57) | won |
+| TPC-H Q4 | 1 | 43.5 | 126.8 | 0.34 (0.17 to 0.56) | won |
+| TPC-H Q4 | 8 | 20.1 | 65.0 | 0.31 (0.21 to 0.38) | won |
+| TPC-H Q5 | 1 | 94.4 | 157.3 | 0.60 (0.27 to 1.12) | tie |
+| TPC-H Q5 | 8 | 31.5 | 64.5 | 0.49 (0.21 to 0.59) | won |
+| TPC-H Q6 | 1 | 12.3 | 63.9 | 0.19 (0.09 to 0.44) | won |
+| TPC-H Q6 | 8 | 4.6 | 19.8 | 0.23 (0.16 to 0.35) | won |
+| TPC-H Q7 | 1 | 97.0 | 148.5 | 0.65 (0.26 to 1.55) | tie |
+| TPC-H Q7 | 8 | 38.6 | 75.9 | 0.51 (0.28 to 0.69) | won |
+| TPC-H Q8 | 1 | 62.6 | 116.0 | 0.54 (0.19 to 1.44) | tie |
+| TPC-H Q8 | 8 | 28.9 | 71.5 | 0.40 (0.23 to 0.64) | won |
+| TPC-H Q9 | 1 | 209.7 | 409.8 | 0.51 (0.20 to 1.05) | tie |
+| TPC-H Q9 | 8 | 101.9 | 141.5 | 0.72 (0.41 to 1.25) | tie |
+| TPC-H Q10 | 1 | 109.1 | 298.1 | 0.37 (0.15 to 0.57) | won |
+| TPC-H Q10 | 8 | 74.0 | 121.9 | 0.61 (0.22 to 0.79) | won |
+| TPC-H Q11 | 1 | 20.7 | 25.3 | 0.82 (0.40 to 1.22) | tie |
+| TPC-H Q11 | 8 | 34.2 | 29.5 | 1.16 (0.61 to 2.46) | tie |
+| TPC-H Q12 | 1 | 77.0 | 128.8 | 0.60 (0.27 to 1.04) | tie |
+| TPC-H Q12 | 8 | 31.2 | 52.3 | 0.60 (0.33 to 1.02) | tie |
+| TPC-H Q13 | 1 | 378.5 | 243.4 | 1.56 (0.56 to 2.42) | tie |
+| TPC-H Q13 | 8 | 181.7 | 142.3 | 1.28 (0.86 to 2.05) | tie |
+| TPC-H Q14 | 1 | 23.3 | 50.9 | 0.46 (0.15 to 0.82) | won |
+| TPC-H Q14 | 8 | 17.6 | 58.2 | 0.30 (0.21 to 0.64) | won |
+| TPC-H Q15 | 1 | 15.9 | 41.6 | 0.38 (0.16 to 0.66) | won |
+| TPC-H Q15 | 8 | 9.9 | 33.6 | 0.29 (0.17 to 0.48) | won |
+| TPC-H Q16 | 1 | 73.2 | 75.1 | 0.98 (0.29 to 2.02) | tie |
+| TPC-H Q16 | 8 | 104.5 | 103.5 | 1.01 (0.59 to 1.50) | tie |
+| TPC-H Q17 | 1 | 59.9 | 71.5 | 0.84 (0.36 to 1.53) | tie |
+| TPC-H Q17 | 8 | 35.3 | 57.0 | 0.62 (0.29 to 1.14) | tie |
+| TPC-H Q18 | 1 | 301.5 | 372.3 | 0.81 (0.46 to 1.37) | tie |
+| TPC-H Q18 | 8 | 161.6 | 130.6 | 1.24 (0.55 to 2.03) | tie |
+| TPC-H Q19 | 1 | 60.6 | 258.2 | 0.23 (0.06 to 0.59) | won |
+| TPC-H Q19 | 8 | 21.4 | 92.1 | 0.23 (0.10 to 0.56) | won |
+| TPC-H Q20 | 1 | 53.5 | 145.1 | 0.37 (0.12 to 1.17) | tie |
+| TPC-H Q20 | 8 | 30.5 | 49.2 | 0.62 (0.26 to 1.03) | tie |
+| TPC-H Q21 | 1 | 246.5 | 305.0 | 0.81 (0.29 to 1.72) | tie |
+| TPC-H Q21 | 8 | 145.0 | 106.3 | 1.36 (0.63 to 2.47) | tie |
+| TPC-H Q22 | 1 | 33.5 | 75.6 | 0.44 (0.17 to 1.03) | tie |
+| TPC-H Q22 | 8 | 41.4 | 62.4 | 0.66 (0.41 to 0.94) | won |
+| Load the CSV | 1 | 7102.5 | 14133.0 | 0.50 (0.38 to 0.74) | too few runs |
+| Load the CSV | 8 | 3449.5 | 7883.2 | 0.44 (0.28 to 0.62) | too few runs |
+| Peak memory, MB | 1 | 1250.7 | 1836.0 | 0.68 (0.68 to 0.68) | too few runs |
+| Peak memory, MB | 8 | 1380.6 | 2019.1 | 0.68 (0.67 to 0.70) | too few runs |
+
+Six smaller queries on `lineitem` alone:
+
+| Measured | Threads | pintaildb | DuckDB | pintaildb / DuckDB (95% interval) | |
+| --- | ---: | ---: | ---: | ---: | --- |
+| TPC-H Q1: 8 aggregates, 4 groups | 1 | 83.4 | 313.6 | 0.27 (0.25 to 0.90) | won |
+| TPC-H Q1: 8 aggregates, 4 groups | 8 | 26.7 | 84.2 | 0.32 (0.30 to 0.36) | won |
+| TPC-H Q6: selective filter, 1 sum | 1 | 5.8 | 32.5 | 0.18 (0.10 to 0.54) | won |
+| TPC-H Q6: selective filter, 1 sum | 8 | 2.4 | 11.0 | 0.22 (0.20 to 0.24) | won |
+| Full scan: count, sum, min, max | 1 | 1.3 | 11.6 | 0.11 (0.05 to 0.45) | won |
+| Full scan: count, sum, min, max | 8 | 0.9 | 4.9 | 0.19 (0.16 to 0.20) | won |
+| Group by l_partkey | 1 | 40.9 | 213.0 | 0.19 (0.16 to 0.76) | won |
+| Group by l_partkey | 8 | 28.8 | 136.4 | 0.21 (0.18 to 0.23) | won |
+| Group by l_orderkey | 1 | 92.1 | 201.7 | 0.46 (0.36 to 1.43) | tie |
+| Group by l_orderkey | 8 | 40.2 | 65.5 | 0.61 (0.55 to 0.77) | won |
+| Group by l_partkey, l_shipdate | 1 | 425.7 | 702.2 | 0.61 (0.47 to 2.11) | tie |
+| Group by l_partkey, l_shipdate | 8 | 180.7 | 231.6 | 0.78 (0.70 to 0.81) | won |
+| Load the CSV | 1 | 1866.1 | 4295.8 | 0.43 (0.22 to 1.34) | tie |
+| Load the CSV | 8 | 498.9 | 1009.7 | 0.49 (0.45 to 0.67) | won |
+| Peak memory, MB | 1 | 509.2 | 1272.8 | 0.40 (0.40 to 0.41) | won |
+| Peak memory, MB | 8 | 532.5 | 1024.0 | 0.52 (0.51 to 0.56) | won |
 
 How to read these numbers:
 
 - They are provisional. They were measured on 2026-12-26 on a laptop (Intel Core Ultra 7 165H, Linux) that was busy with other programs.
-- These are six queries on one table, which suit pintaildb well. **On all 22 TPC-H queries, DuckDB is still faster more often than not**: of 44 cells (1 and 8 threads), pintaildb won 12, 5 were too close to call, and DuckDB won 27. Joins and loading long strings are where most of the work is left.
-- Both programs load the same CSV file, with 9 of the 16 `lineitem` columns, and run the same SQL. The script stops if any result differs. Memory is the peak of the whole script.
+- The machine was so busy that half of the TPC-H cells cannot be decided. In some of them, such as Q13, Q18 and Q21 on 8 threads, DuckDB had the better median.
+- TPC-H is one benchmark, with short strings and evenly spread data. Nothing here measures storage on disk, or data that does not fit in memory.
+- Both programs load the same CSV file, (for the smaller queries only 9 of the 16 `lineitem` columns), and run the same SQL. The script stops if any result differs. Memory is the peak of the whole script.
 
 To run it yourself, with [uv](https://docs.astral.sh/uv/) installed:
 
