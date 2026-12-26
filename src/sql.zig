@@ -65,6 +65,18 @@ pub const Expr = union(enum) {
     pub const Branch = struct { condition: *const Expr, value: *const Expr };
 };
 
+pub const Format = enum {
+    csv,
+    parquet,
+
+    /// Null if the name does not tell.
+    fn of(path: []const u8) ?Format {
+        for ([_]struct { []const u8, Format }{ .{ ".csv", .csv }, .{ ".tsv", .csv }, .{ ".parquet", .parquet } }) |x|
+            if (std.ascii.endsWithIgnoreCase(path, x[0])) return x[1];
+        return null;
+    }
+};
+
 /// The rows that a window function sees.
 pub const Over = struct {
     partition: []const *const Expr = &.{},
@@ -147,7 +159,7 @@ pub const From = union(enum) {
     table: struct { name: []const u8, alias: []const u8, columns: []const []const u8 },
     query: struct { select: *const Select, alias: []const u8, columns: []const []const u8 },
     /// Null is what the file itself tells.
-    file: struct { path: []const u8, header: ?bool = null, delimiter: ?u8 = null, all_varchar: bool = false, alias: []const u8, columns: []const []const u8 },
+    file: struct { path: []const u8, format: Format = .csv, header: ?bool = null, delimiter: ?u8 = null, all_varchar: bool = false, alias: []const u8, columns: []const []const u8 },
     values: struct { rows: []const []const *const Expr, alias: []const u8, columns: []const []const u8 },
     /// `last` tells whether `end` belongs to it.
     series: struct { start: i64, end: i64, step: i64, last: bool, name: []const u8, alias: []const u8, columns: []const []const u8 },
@@ -421,10 +433,13 @@ pub const Parser = struct {
         const path = try p.string();
         // Files are written with a header, unless somebody says no.
         var header = to;
-        var delimiter: u8 = ',';
+        var delimiter: ?u8 = null;
+        var format = Format.of(path) orelse .csv;
+        var given = false;
         if (try p.accept("(")) {
             while (true) {
                 if (try p.accept("header")) {
+                    given = true;
                     header = true;
                     if (try p.accept("false") or p.at("0")) {
                         if (p.token.tag == .number) try p.advance();
@@ -435,19 +450,26 @@ pub const Parser = struct {
                     if (text.len != 1) return p.diag.fail("the delimiter must be one byte", .{});
                     delimiter = text[0];
                 } else if (try p.accept("format")) {
-                    const format = if (p.token.tag == .string) try p.string() else try p.identifier();
-                    if (!std.ascii.eqlIgnoreCase(format, "csv")) return p.diag.fail("the format {s} is not supported yet", .{format});
+                    const name_ = if (p.token.tag == .string) try p.string() else try p.identifier();
+                    format = for (std.enums.values(Format)) |f| {
+                        if (std.ascii.eqlIgnoreCase(name_, @tagName(f))) break f;
+                    } else return p.diag.fail("the format {s} is not supported yet", .{name_});
                 } else return p.unexpected("HEADER, DELIMITER or FORMAT");
                 if (!try p.accept(",")) break;
             }
             try p.expect(")");
         }
-        if (!to) return .{ .copy = .{ .name = name, .path = path, .header = header, .delimiter = delimiter } };
+        if (format == .parquet) {
+            if (to) return p.diag.fail("writing Parquet files is not supported yet", .{});
+            if (given or delimiter != null) return p.diag.fail("HEADER and DELIMITER are for CSV files", .{});
+            return .{ .insert = .{ .name = name, .columns = &.{}, .select = try p.all(.{ .file = .{ .path = path, .format = .parquet, .alias = "", .columns = &.{} } }) } };
+        }
+        if (!to) return .{ .copy = .{ .name = name, .path = path, .header = header, .delimiter = delimiter orelse ',' } };
         return .{ .copy_to = .{
             .select = query orelse try p.all(.{ .table = .{ .name = name, .alias = "", .columns = &.{} } }),
             .path = path,
             .header = header,
-            .delimiter = delimiter,
+            .delimiter = delimiter orelse ',',
         } };
     }
 
@@ -776,15 +798,21 @@ pub const Parser = struct {
             item.* = .{ .query = .{ .select = query, .alias = as, .columns = try p.columnNames() } };
         } else if (p.token.tag == .string) {
             const path = try p.string();
-            for ([_][]const u8{ ".csv", ".tsv" }) |end| {
-                if (std.ascii.endsWithIgnoreCase(path, end)) break;
-            } else return p.diag.fail("only files that end in .csv or .tsv can be read by name. read_csv('{s}') reads others", .{path});
+            const format = Format.of(path) orelse return p.diag.fail("only files that end in .csv, .tsv or .parquet can be read by name. read_csv('{s}') and read_parquet('{s}') read others", .{ path, path });
             const as = try p.alias() orelse std.fs.path.stem(path);
-            item.* = .{ .file = .{ .path = path, .alias = as, .columns = try p.columnNames() } };
+            item.* = .{ .file = .{ .path = path, .format = format, .alias = as, .columns = try p.columnNames() } };
         } else {
             const name = try p.identifier();
             const is = std.ascii.eqlIgnoreCase;
             if (p.at("(") and (is(name, "read_csv") or is(name, "read_csv_auto"))) return p.readCsv(name, item);
+            if (p.at("(") and (is(name, "read_parquet") or is(name, "parquet_scan"))) {
+                try p.expect("(");
+                const path = try p.string();
+                if (p.at(",")) return p.diag.fail("{s} does not support options yet", .{name});
+                try p.expect(")");
+                item.* = .{ .file = .{ .path = path, .format = .parquet, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
+                return item;
+            }
             if (p.at("(") and (is(name, "range") or is(name, "generate_series"))) return p.series(name, item);
             const full = try p.restOfName(name);
             // Without an alias, columns are found by the last part.

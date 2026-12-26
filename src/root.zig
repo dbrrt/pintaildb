@@ -67,7 +67,7 @@ pub const Database = struct {
     }
 
     fn closeFiles(db: *Database) void {
-        for (db.files.items) |*f| f.table.deinit(db.allocator());
+        for (db.files.items) |*f| f.deinit(db.allocator());
         db.files.clearRetainingCapacity();
     }
 
@@ -660,6 +660,34 @@ test "reading files in FROM" {
     }
 }
 
+test "reading Parquet files" {
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(testing.io, .{ .sub_path = "a.parquet", .data = @embedFile("testdata/zstd.parquet") });
+    try dir.dir.writeFile(testing.io, .{ .sub_path = "a.data", .data = @embedFile("testdata/snappy.parquet") });
+    try dir.dir.writeFile(testing.io, .{ .sub_path = "bad.parquet", .data = "PAR1 but not really PAR1" });
+    var buffer: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    for ([_][3][]const u8{
+        .{ "SELECT count(*) AS n, sum(id) AS id, sum(small) AS small, sum(price) AS price, max(day) AS day, max(us) AS us, sum(x) AS x, count(s) AS s, max(s) AS last, count(DISTINCT text) AS texts FROM '", "/a.parquet'", "n,id,small,price,day,us,x,s,last,texts\n300,44850,514,74550.50,2024-10-26,2024-01-16 23:43:00,5606.25,276,Zürich,300\n" },
+        .{ "SELECT a.s, count(*) AS n FROM '", "/a.parquet' WHERE price < 0 GROUP BY a.s ORDER BY n, s", "s,n\nNULL,6\nBasel,21\nBern,22\nZürich,22\n" },
+        .{ "SELECT text FROM read_parquet('", "/a.data') p WHERE p.id = 7", "text\nrow number 49\n" },
+        .{ "SELECT count(*) AS n FROM '", "/a.parquet'", "n\n300\n" },
+        .{ "CREATE TABLE t (id INTEGER, small BIGINT, price DECIMAL(12,3), day DATE, us TIMESTAMP, x DOUBLE, ok BOOLEAN, s VARCHAR, text VARCHAR); COPY t FROM '", "/a.data' (FORMAT parquet); SELECT id, small, price, ok, s FROM t WHERE id IN (0, 299)", "id,small,price,ok,s\n0,NULL,-50.000,NULL,NULL\n299,4,844.010,false,NULL\n" },
+        .{ "SELECT * FROM read_parquet('", "/a.data', union_by_name = true)", "read_parquet does not support options yet" },
+        .{ "COPY (SELECT 1 AS a) TO '", "/b.parquet'", "writing Parquet files is not supported yet" },
+    }) |c| {
+        const script = try std.mem.concat(testing.allocator, u8, &.{ c[0], path, c[1] });
+        defer testing.allocator.free(script);
+        try expectScript(script, c[2]);
+    }
+    const script = try std.mem.concat(testing.allocator, u8, &.{ "SELECT * FROM '", path, "/bad.parquet'" });
+    defer testing.allocator.free(script);
+    const message = try std.mem.concat(testing.allocator, u8, &.{ path, "/bad.parquet is not a Parquet file, or is damaged: the footer cannot be read" });
+    defer testing.allocator.free(message);
+    try expectScript(script, message);
+}
+
 test "timestamps" {
     try expectScript("CREATE TABLE t (a TIMESTAMP); INSERT INTO t VALUES ('2024-02-29 23:59:59.25'), (TIMESTAMP '1969-12-31 12:00:00'), (DATE '2024-01-01'), (NULL); SELECT a, a + INTERVAL 12 MONTH AS b, date_trunc('week', a) AS c, a::DATE AS d, hour(a) AS h FROM t", "a,b,c,d,h\n2024-02-29 23:59:59.25,2025-02-28 23:59:59.25,2024-02-26 00:00:00,2024-02-29,23\n1969-12-31 12:00:00,1970-12-31 12:00:00,1969-12-29 00:00:00,1969-12-31,12\n2024-01-01 00:00:00,2025-01-01 00:00:00,2024-01-01 00:00:00,2024-01-01,0\nNULL,NULL,NULL,NULL,NULL\n");
     try expectScript("SELECT TIMESTAMP '2024-01-01 25:00:00' AS a", "'2024-01-01 25:00:00' is not a timestamp");
@@ -913,5 +941,7 @@ test {
     _ = @import("rewrite.zig");
     _ = @import("store.zig");
     _ = @import("pack.zig");
+    _ = @import("codec.zig");
+    _ = @import("parquet.zig");
     _ = sql;
 }

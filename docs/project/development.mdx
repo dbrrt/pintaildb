@@ -12,10 +12,11 @@ zig build test -Dtest-filter="groups"  # tests with this in their name
 
 The tests cover damaged SQL and CSV, running out of memory, and equal results on one and on several threads.
 
-Two scripts compare results with DuckDB. They need [uv](https://docs.astral.sh/uv/) and a release build in `zig-out/bin`:
+Three scripts compare results with DuckDB. They need [uv](https://docs.astral.sh/uv/) and a release build in `zig-out/bin`:
 
 ```sh
 uv run test/compare.py           # fixed and random queries over tables full of NULL
+uv run test/parquet.py           # random Parquet files, in all encodings that are supported
 uv run bench/tpch.py --sf 0.01   # all 22 TPC-H queries on 1 and 8 threads
 uv run bench/tpch.py --sf 0.01 --stored   # the same from a database file. compare.py has this too
 ```

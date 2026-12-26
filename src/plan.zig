@@ -12,6 +12,7 @@ const run = @import("run.zig");
 const window = @import("window.zig");
 const write = @import("write.zig");
 const csv = @import("csv.zig");
+const parquet = @import("parquet.zig");
 const rewrite = @import("rewrite.zig").rewrite;
 const Allocator = std.mem.Allocator;
 const Error = sql.Error;
@@ -29,7 +30,17 @@ fn single(relation: usize) Set {
 }
 
 /// A file that a statement reads. The table is on `gpa`.
-pub const File = struct { item: *const sql.From, table: Table };
+pub const File = struct {
+    item: *const sql.From,
+    table: Table,
+    /// Open as long as columns can be read from it.
+    parquet: ?*parquet.File = null,
+
+    pub fn deinit(f: *File, gpa: Allocator) void {
+        f.table.deinit(gpa);
+        if (f.parquet) |p| p.close();
+    }
+};
 
 pub const OpenFile = struct {
     file: std.Io.File,
@@ -162,6 +173,7 @@ pub const Engine = struct {
         const x = item.file;
         const since = e.start();
         const open_file = try OpenFile.open(e.io, e.diag, x.path);
+        if (x.format == .parquet) return e.openParquet(item, open_file);
         defer open_file.file.close(e.io);
         const source = open_file.source;
         const sample = try e.arena.alloc(u8, @min(source.size(), 1 << 20));
@@ -176,6 +188,20 @@ pub const Engine = struct {
         }
         e.files.appendAssumeCapacity(.{ .item = item, .table = t });
         e.note(since, "read {d} rows of {s}", .{ t.rows, x.path });
+        return e.viewOf(&e.files.items[e.files.items.len - 1].table);
+    }
+
+    /// Only the footer is read now, and each column once something needs it.
+    fn openParquet(e: *Engine, item: *const sql.From, open_file: OpenFile) Error!*const Table {
+        const since = e.start();
+        e.files.ensureUnusedCapacity(e.gpa, 1) catch |err| {
+            open_file.file.close(e.io);
+            return err;
+        };
+        const f = try parquet.File.open(e.gpa, open_file.source, item.file.path, e.diag);
+        errdefer f.close();
+        e.files.appendAssumeCapacity(.{ .item = item, .table = try f.makeTable(e.gpa), .parquet = f });
+        e.note(since, "opened {s} with {d} rows", .{ f.path, f.rows });
         return e.viewOf(&e.files.items[e.files.items.len - 1].table);
     }
 
@@ -486,7 +512,7 @@ pub const Engine = struct {
         view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
         for (view.columns, t.columns) |*c, *base| {
             c.type.bits = 64;
-            if (base.saved.from != null) c.base = base else if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
+            if (base.saved.from != null or base.parquet != null) c.base = base else if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
         }
         return view;
     }
@@ -497,7 +523,7 @@ pub const Engine = struct {
         return strings;
     }
 
-    /// Reads a column of a view from the database file, unless that was done before.
+    /// Reads a column of a view from its file, unless that was done before.
     fn fetch(e: *Engine, c: *table.Column, rows: usize) Error!void {
         const base = c.base orelse return;
         if (base.saved.from) |store| {
@@ -505,8 +531,15 @@ pub const Engine = struct {
             try store.load(base, rows, e.pool, e.diag);
             e.note(since, "read {d} rows of the column {s} from {s}", .{ rows, base.name, store.path });
         }
+        if (base.parquet) |p| {
+            const since = e.start();
+            try p.file.load(base, p.leaf, e.pool, e.diag);
+            e.note(since, "read {d} rows of the column {s} from {s}", .{ rows, base.name, p.file.path });
+        }
         c.values = base.values;
         c.valid = base.valid;
+        c.min = base.min;
+        c.max = base.max;
         if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
         c.base = null;
     }

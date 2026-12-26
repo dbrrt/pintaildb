@@ -18,7 +18,8 @@ Each of these gives an error.
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
 | Changing data | `UPDATE ... FROM`, `DELETE ... USING`, `RETURNING`, `ALTER TABLE`, transactions |
 | Types | `TIMESTAMPTZ`, `TIME`, `INTERVAL` as a column, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
-| Files | Parquet, JSON, options of `read_csv` other than `header`, `delim`, `sep` and `all_varchar`, several files at once |
+| Files | Writing Parquet, JSON, options of `read_csv` other than `header`, `delim`, `sep` and `all_varchar`, several files at once |
+| Columns of Parquet files | Lists, structs and maps, `TIME`, `BLOB`, `UUID`, `DECIMAL` above 18 digits, integers above 63 bits, times with nanoseconds that are not 0, and compression with Brotli. The other columns of such a file can be read |
 | Plans | `EXPLAIN` without `ANALYZE`, because the plan is made while the query runs |
 
 The columns that a query reads have to fit in memory, and so do its groups and join tables. Long texts in a database file are not compressed yet, and only one process can open it for writing. The parts of a name are not split at points inside of quotes, so the name of a new table cannot contain a point.
@@ -34,6 +35,8 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | `1e3` in CSV for an integer column | An error | Reads 1000 |
 | `read_csv` of times, of dates such as `25/01/2024`, of timestamps with a time zone, of integers above 64 bits, and of numbers after a space | The column is text | Finds a type for them |
 | `read_csv` of lines with different numbers of fields, or with comments | An error | One text column, or skips the comments |
+| `FLOAT` in a Parquet file | `DOUBLE`, with the same value | `FLOAT` |
+| A Parquet timestamp in UTC | `TIMESTAMP`, in UTC | `TIMESTAMPTZ`, shown in the time zone of the session |
 | `WITH RECURSIVE` that never ends, with a `LIMIT` that is not directly on its rows | Runs until memory is full | Can stop at the limit |
 | A string compared with a number, `sold = '2'` | An error | Converts the string |
 | Text such as `'2024-1-5'` cast to a date, or `'1_000'` to a number | An error, and `NULL` for `TRY_CAST` | Reads it |

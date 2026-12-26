@@ -23,7 +23,7 @@ Point it at a CSV file, ask a question in SQL, and get the answer in millisecond
 
 - ⚡ **Fast.** Ahead of DuckDB on all 22 TPC-H queries, on 1 and on 8 threads.
 - 🦎 **Zig all the way down.** One `zig build` makes the program and the library.
-- 📄 **CSV is a table.** Write `FROM 'sales.csv'`, with nothing to import first.
+- 📄 **Files are tables.** Write `FROM 'sales.csv'` or `FROM 'sales.parquet'`, with nothing to import first.
 - 🧠 **Real SQL.** Joins, subqueries, recursive `WITH`, `ROLLUP`, `CUBE`, set operations and window functions. It answers all 22 queries of TPC-H and all 99 of TPC-DS.
 - 💾 **One file, safe writes.** Each statement is written completely or not at all, and checksums find damage.
 - 🎯 **No guesses.** What is not supported gives an error instead of a wrong answer.
@@ -97,7 +97,7 @@ scaupdb is young, at version 0.0.1. Good to know before you start:
 
 - The columns that a query reads have to fit in memory
 - No transactions yet
-- No Parquet yet
+- Parquet files can be read, but not written, and reading them is still slower than in DuckDB
 - Texts in the database file are not compressed yet
 
 [Limits](docs/reference/limits.mdx) has the full list.

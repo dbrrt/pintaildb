@@ -2,6 +2,7 @@
 const std = @import("std");
 const Pool = @import("pool.zig").Pool;
 const storage = @import("store.zig");
+const parquet = @import("parquet.zig");
 const Allocator = std.mem.Allocator;
 
 /// A timestamp counts microseconds since 1970, and a date days.
@@ -111,6 +112,8 @@ pub const Column = struct {
     strings: ?*const Strings = null,
     /// What the database file has of this column.
     saved: storage.Saved = .{},
+    /// Set while the values are only in a Parquet file.
+    parquet: ?parquet.Lazy = null,
     /// In queries, the column of the table, if its values were not read from the file yet.
     base: ?*Column = null,
 

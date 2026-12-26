@@ -1,6 +1,6 @@
 ---
 title: Create and load tables
-sidebarTitle: Tables and CSV
+sidebarTitle: Tables and files
 description: CREATE TABLE, COPY, INSERT, UPDATE, DELETE and database files.
 icon: table
 ---
@@ -68,6 +68,18 @@ line 2: no valid value for price, or too many fields
 ```
 
 A file with quoted fields loads more slowly, because scaupdb first has to find out which line breaks are inside of quotes.
+
+## Parquet files
+
+```sql
+SELECT city, sum(sold) FROM 'sales.parquet' GROUP BY city;
+SELECT count(*) FROM read_parquet('part-0');
+COPY sales FROM 'sales.parquet';
+```
+
+A query reads only the columns that it needs. `read_parquet` is for files whose name does not end in `.parquet`. `COPY` matches columns by position, and converts them to the types of the table.
+
+Files can be uncompressed or use Snappy, gzip, zstd or LZ4. [Limits](/reference/limits#not-supported-yet) lists the columns that cannot be read yet. Writing Parquet files is not supported yet.
 
 ## COPY to a file
 

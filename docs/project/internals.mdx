@@ -24,6 +24,8 @@ flowchart LR
 | `src/store.zig` | Database files |
 | `src/pack.zig` | Integers in as few bits as possible, for those files |
 | `src/csv.zig` | The CSV loader |
+| `src/parquet.zig` | The Parquet reader |
+| `src/codec.zig` | Snappy, LZ4, zstd and gzip, for reading |
 | `src/pool.zig`, `src/memory.zig` | Threads and large blocks of memory, both used again |
 | `src/main.zig` | The command line |
 
@@ -45,6 +47,12 @@ A column uses the narrowest of 8, 16, 32 or 64 bits that holds all its values, a
 The loader cuts the file into blocks of 1 MiB, and threads take them in turn. A block owns the lines that start inside it, so threads do not have to agree on where lines begin. The rows are added to the table only when every block was read without an error.
 
 A quoted field can hold line breaks. When the first one appears, the load starts again: threads count the quotes of all blocks to learn which blocks begin inside of a quoted field.
+
+## Parquet files
+
+Opening a file reads only its footer. A column is decoded when a query first needs it, on all threads. The footer also says how large the values are, so that they can go straight into a column of the right width. If it is wrong, the column is read again without that help.
+
+The standard library can decompress zstd and gzip too, but needs a large buffer for the first, and stops the program on some damaged input. So these have decoders here, which check everything they read.
 
 ## Database files
 

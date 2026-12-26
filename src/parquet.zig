@@ -1,0 +1,1566 @@
+//! Parquet files into columns.
+//!
+//! Opening a file reads only its footer. A column is decoded when a query needs it: threads first
+//! read its chunks and find their pages, and then decode the pages, each into the narrowest
+//! integers that hold it. At the end the pages are put behind each other.
+//!
+//! What is in a file is not trusted: sizes and positions are checked before they are used.
+const std = @import("std");
+const Pool = @import("pool.zig").Pool;
+const Source = @import("csv.zig").Source;
+const Diagnostic = @import("sql.zig").Diagnostic;
+const codec = @import("codec.zig");
+const table = @import("table.zig");
+const Allocator = std.mem.Allocator;
+const Column = table.Column;
+const Values = table.Values;
+
+pub const Error = error{Sql} || Allocator.Error;
+/// `Unsupported` comes with a text that says what.
+const Failure = error{ Damaged, Unsupported, ReadFailed, WrongRange } || Allocator.Error;
+
+/// Where a column that was not read yet comes from.
+pub const Lazy = struct { file: *File, leaf: u32 };
+
+/// How values are stored, by the numbers of the format.
+const Physical = enum(u8) { boolean, int32, int64, int96, float, double, bytes, fixed };
+
+const Leaf = struct {
+    name: []const u8 = "",
+    type: table.Type = .{ .kind = .varchar },
+    physical: Physical = .int32,
+    /// Bytes of a `fixed` value.
+    width: usize = 0,
+    nullable: bool = false,
+    unsigned: bool = false,
+    /// Timestamps are multiplied by this, or divided if it is negative.
+    unit: i64 = 1,
+    /// Why this column cannot be read.
+    problem: ?[]const u8 = null,
+};
+
+const Chunk = struct {
+    codec: i64 = 0,
+    values: u64 = 0,
+    size: u64 = 0,
+    data: u64 = 0,
+    dictionary: u64 = 0,
+    /// The smallest and the largest value, as they are stored.
+    min: []const u8 = "",
+    max: []const u8 = "",
+    elsewhere: bool = false,
+};
+const Group = struct { rows: usize = 0, chunks: []Chunk = &.{} };
+
+/// An open file. It has to stay at its place.
+pub const File = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    source: Source,
+    path: []const u8,
+    leaves: []Leaf = &.{},
+    /// The columns that a table of this file has. A nested one stands for all of its leaves.
+    columns: []const u32 = &.{},
+    groups: []Group = &.{},
+    rows: usize = 0,
+
+    pub fn open(gpa: Allocator, source: Source, path: []const u8, diag: *Diagnostic) Error!*File {
+        const f = try gpa.create(File);
+        f.* = .{ .gpa = gpa, .arena = .init(gpa), .source = source, .path = undefined };
+        errdefer f.close();
+        f.path = try f.arena.allocator().dupe(u8, path);
+        var problem: []const u8 = "";
+        f.readFooter(&problem) catch |e| return f.explain(e, "the footer", problem, diag);
+        return f;
+    }
+
+    pub fn close(f: *File) void {
+        switch (f.source) {
+            .file => |x| x.file.close(x.io),
+            .text => {},
+        }
+        f.arena.deinit();
+        f.gpa.destroy(f);
+    }
+
+    fn explain(f: *const File, e: Failure, what: []const u8, problem: []const u8, diag: *Diagnostic) Error {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed => diag.fail("{s} could not be read to its end", .{f.path}),
+            error.Damaged, error.WrongRange => diag.fail("{s} is not a Parquet file, or is damaged: {s} cannot be read", .{ f.path, what }),
+            error.Unsupported => diag.fail("{s} of {s} cannot be read: {s} not supported yet", .{ what, f.path, problem }),
+        };
+    }
+
+    /// A table whose columns are read once they are needed.
+    pub fn makeTable(f: *File, gpa: Allocator) Allocator.Error!table.Table {
+        const columns = try gpa.alloc(Column, f.columns.len);
+        errdefer gpa.free(columns);
+        var done: usize = 0;
+        errdefer for (columns[0..done]) |c| gpa.free(c.name);
+        for (columns, f.columns) |*c, leaf| {
+            c.* = .{ .name = try gpa.dupe(u8, f.leaves[leaf].name), .type = f.leaves[leaf].type, .parquet = .{ .file = f, .leaf = leaf } };
+            done += 1;
+        }
+        return .{ .name = "", .columns = columns, .rows = f.rows };
+    }
+
+    fn readFooter(f: *File, problem: *[]const u8) Failure!void {
+        const arena = f.arena.allocator();
+        const size = f.source.size();
+        if (size < 12) return error.Damaged;
+        var end: [8]u8 = undefined;
+        try f.source.read(size - 8, &end);
+        if (std.mem.eql(u8, end[4..], "PARE")) {
+            problem.* = "encryption is";
+            return error.Unsupported;
+        }
+        if (!std.mem.eql(u8, end[4..], "PAR1")) return error.Damaged;
+        const length = std.mem.readInt(u32, end[0..4], .little);
+        if (length > size - 12) return error.Damaged;
+        const footer = try arena.alloc(u8, length);
+        try f.source.read(size - 8 - length, footer);
+
+        var t: Thrift = .{ .data = footer };
+        var elements: std.ArrayList(Element) = .empty;
+        var groups: std.ArrayList(Group) = .empty;
+        var rows: i64 = -1;
+        var last: i16 = 0;
+        while (try t.field(&last)) |x| switch (x.id) {
+            2 => for (0..try t.list(x, .structure)) |_| try elements.append(arena, try readElement(&t)),
+            3 => rows = try t.integer(x),
+            4 => for (0..try t.list(x, .structure)) |_| try groups.append(arena, try readGroup(&t, arena)),
+            8 => {
+                problem.* = "encryption is";
+                return error.Unsupported;
+            },
+            else => try t.skip(x.type, 0),
+        };
+        f.groups = groups.items;
+        try f.makeLeaves(elements.items);
+        var count: usize = 0;
+        for (f.groups) |g| {
+            if (g.chunks.len != f.leaves.len) return error.Damaged;
+            count = std.math.add(usize, count, g.rows) catch return error.Damaged;
+        }
+        if (rows != count) return error.Damaged;
+        if (count >= std.math.maxInt(u32)) {
+            problem.* = "more than 4 billion rows are";
+            return error.Unsupported;
+        }
+        f.rows = count;
+    }
+
+    /// Walks the tree of columns, which is stored as a list.
+    fn makeLeaves(f: *File, elements: []const Element) Failure!void {
+        const arena = f.arena.allocator();
+        if (elements.len == 0) return error.Damaged;
+        var leaves: std.ArrayList(Leaf) = .empty;
+        var columns: std.ArrayList(u32) = .empty;
+        var i: usize = 1;
+        for (0..elements[0].children) |_| {
+            if (i >= elements.len) return error.Damaged;
+            const top = &elements[i];
+            try columns.append(arena, @intCast(leaves.items.len));
+            const first = leaves.items.len;
+            var open_: usize = 1;
+            while (open_ > 0) : (open_ -= 1) {
+                if (i >= elements.len) return error.Damaged;
+                const e = &elements[i];
+                i += 1;
+                open_ = std.math.add(usize, open_, e.children) catch return error.Damaged;
+                if (e.children == 0) try leaves.append(arena, e.leaf());
+            }
+            // Something that has no columns at all cannot be there.
+            if (leaves.items.len == first) return error.Damaged;
+            const leaf = &leaves.items[first];
+            leaf.name = try f.freeName(top.name, columns.items[0 .. columns.items.len - 1], leaves.items);
+            if (top.children > 0 or top.repetition == 2) {
+                leaf.type = .{ .kind = .varchar };
+                leaf.problem = "lists, structs and maps are";
+            }
+        }
+        if (i != elements.len or columns.items.len == 0) return error.Damaged;
+        f.leaves = leaves.items;
+        f.columns = columns.items;
+    }
+
+    /// Names differ in more than case, as in DuckDB.
+    fn freeName(f: *File, name: []const u8, before: []const u32, leaves: []const Leaf) Allocator.Error![]const u8 {
+        var result = name;
+        var again: usize = 0;
+        while (for (before) |b| {
+            if (std.ascii.eqlIgnoreCase(leaves[b].name, result)) break true;
+        } else false) {
+            again += 1;
+            result = try std.fmt.allocPrint(f.arena.allocator(), "{s}_{d}", .{ name, again });
+        }
+        return result;
+    }
+
+    /// Reads all values of a column.
+    pub fn load(f: *File, c: *Column, index: u32, pool: *Pool, diag: *Diagnostic) Error!void {
+        const leaf = &f.leaves[index];
+        const what = try std.fmt.allocPrint(f.arena.allocator(), "the column {s}", .{leaf.name});
+        if (leaf.problem) |p| return f.explain(error.Unsupported, what, p, diag);
+        // If the range in the footer is wrong, the values are read again without it.
+        for ([_]?[2]i64{ f.rangeOfLeaf(index), null }) |range| {
+            var l: Load = .{ .file = f, .leaf = leaf, .arena = .init(f.gpa), .range = range };
+            defer l.deinit();
+            l.run(c, index, pool) catch |e| if (e == error.WrongRange) continue else return f.explain(e, what, l.problem, diag);
+            break;
+        } else unreachable;
+        c.parquet = null;
+    }
+
+    /// Between which values the footer says that all integers of a column are.
+    fn rangeOfLeaf(f: *const File, index: u32) ?[2]i64 {
+        const leaf = &f.leaves[index];
+        if (leaf.unsigned or leaf.unit != 1 or leaf.type.kind == .double or leaf.type.kind == .varchar) return null;
+        var range: ?[2]i64 = null;
+        for (f.groups) |g| {
+            const c = &g.chunks[index];
+            var ends: [2]i64 = undefined;
+            for (&ends, [_][]const u8{ c.min, c.max }) |*to, bytes| to.* = switch (leaf.physical) {
+                .int32 => if (bytes.len == 4) std.mem.readInt(i32, bytes[0..4], .little) else return null,
+                .int64 => if (bytes.len == 8) std.mem.readInt(i64, bytes[0..8], .little) else return null,
+                else => return null,
+            };
+            range = if (range) |r| .{ @min(r[0], ends[0]), @max(r[1], ends[1]) } else ends;
+        }
+        return if (range != null and range.?[0] <= range.?[1]) range else null;
+    }
+};
+
+const Element = struct {
+    name: []const u8 = "",
+    physical: i64 = -1,
+    width: i64 = 0,
+    repetition: i64 = 0,
+    children: usize = 0,
+    converted: i64 = -1,
+    scale: i64 = 0,
+    precision: i64 = 0,
+    logical: i16 = 0,
+    /// Of a logical type: digits, bits, or the unit of a time.
+    logical_scale: i64 = 0,
+    logical_size: i64 = 0,
+    signed: bool = true,
+
+    /// How the column is read.
+    fn leaf(e: *const Element) Leaf {
+        var l: Leaf = .{ .name = e.name, .nullable = e.repetition == 1 };
+        l.physical = std.enums.fromInt(Physical, e.physical) orelse {
+            l.problem = "its type is";
+            return l;
+        };
+        if (l.physical == .fixed) {
+            if (e.width < 1 or e.width > 1 << 20) l.problem = "its width is";
+            l.width = @intCast(std.math.clamp(e.width, 1, 1 << 20));
+        }
+        const number = l.physical == .int32 or l.physical == .int64;
+        // The old way to say it, if the new one is not there.
+        const logical: i16 = if (e.logical != 0) e.logical else switch (e.converted) {
+            0 => 1,
+            4 => 4,
+            5 => 5,
+            6 => 6,
+            7, 8 => 7,
+            9, 10 => 8,
+            11...18 => 10,
+            19 => 12,
+            20, 21 => 99,
+            else => 0,
+        };
+        switch (logical) {
+            1, 4, 12 => {
+                if (l.physical != .bytes) l.problem = "text of this kind is";
+            },
+            5 => {
+                const scale = if (e.logical != 0) e.logical_scale else e.scale;
+                const precision = if (e.logical != 0) e.logical_size else e.precision;
+                if (precision < 1 or precision > 18 or scale < 0 or scale > precision) {
+                    l.problem = "DECIMAL above 18 digits is";
+                } else l.type = .{ .kind = .decimal, .precision = @intCast(precision), .scale = @intCast(scale) };
+                if (!number and l.physical != .bytes and l.physical != .fixed) l.problem = "a decimal of this kind is";
+            },
+            6 => {
+                l.type = .{ .kind = .date };
+                if (l.physical != .int32) l.problem = "a date of this kind is";
+            },
+            7 => l.problem = "TIME is",
+            8 => {
+                l.type = .{ .kind = .timestamp };
+                const unit = if (e.logical != 0) e.logical_size else e.converted - 8;
+                l.unit = switch (unit) {
+                    1 => 1000,
+                    2 => 1,
+                    else => -1000,
+                };
+                if (l.physical != .int64) l.problem = "a timestamp of this kind is";
+            },
+            10 => {
+                const bits = if (e.logical != 0) e.logical_size else @as(i64, 8) << @intCast((e.converted - 11) & 3);
+                l.unsigned = if (e.logical != 0) !e.signed else e.converted < 15;
+                // Without a sign, the next larger type holds all of them.
+                l.type = .{ .kind = .bigint, .bits = switch (if (l.unsigned) bits * 2 else bits) {
+                    8 => 8,
+                    16 => 16,
+                    32 => 32,
+                    else => 64,
+                } };
+                if (!number) l.problem = "an integer of this kind is";
+            },
+            // A column of nothing but NULL.
+            11 => l.type = .{ .kind = .bigint },
+            0 => switch (l.physical) {
+                .boolean => l.type = .{ .kind = .boolean },
+                .int32 => l.type = .{ .kind = .bigint, .bits = 32 },
+                .int64 => l.type = .{ .kind = .bigint },
+                .int96 => {
+                    l.type = .{ .kind = .timestamp };
+                    l.unit = -1000;
+                },
+                .float, .double => l.type = .{ .kind = .double },
+                .bytes, .fixed => l.problem = "BLOB is",
+            },
+            else => l.problem = "its type is",
+        }
+        return l;
+    }
+};
+
+fn readElement(t: *Thrift) Failure!Element {
+    var e: Element = .{};
+    var last: i16 = 0;
+    while (try t.field(&last)) |x| switch (x.id) {
+        1 => e.physical = try t.integer(x),
+        2 => e.width = try t.integer(x),
+        3 => e.repetition = try t.integer(x),
+        4 => e.name = try t.text(x),
+        5 => e.children = std.math.cast(usize, try t.integer(x)) orelse return error.Damaged,
+        6 => e.converted = try t.integer(x),
+        7 => e.scale = try t.integer(x),
+        8 => e.precision = try t.integer(x),
+        10 => {
+            // A union: the number of the field is the type.
+            try t.expect(x, .structure);
+            var kind: i16 = 0;
+            while (try t.field(&kind)) |y| {
+                e.logical = y.id;
+                try t.expect(y, .structure);
+                var part: i16 = 0;
+                while (try t.field(&part)) |z| switch (y.id) {
+                    5 => if (z.id == 1) {
+                        e.logical_scale = try t.integer(z);
+                    } else if (z.id == 2) {
+                        e.logical_size = try t.integer(z);
+                    } else try t.skip(z.type, 0),
+                    8 => if (z.id == 2) {
+                        try t.expect(z, .structure);
+                        var unit: i16 = 0;
+                        while (try t.field(&unit)) |u| {
+                            e.logical_size = u.id;
+                            try t.skip(u.type, 0);
+                        }
+                    } else try t.skip(z.type, 0),
+                    10 => if (z.id == 1) {
+                        e.logical_size = try t.integer(z);
+                    } else if (z.id == 2) {
+                        e.signed = try t.truth(z);
+                    } else try t.skip(z.type, 0),
+                    else => try t.skip(z.type, 0),
+                };
+            }
+        },
+        else => try t.skip(x.type, 0),
+    };
+    return e;
+}
+
+fn readGroup(t: *Thrift, arena: Allocator) Failure!Group {
+    var g: Group = .{};
+    var chunks: std.ArrayList(Chunk) = .empty;
+    var last: i16 = 0;
+    while (try t.field(&last)) |x| switch (x.id) {
+        1 => for (0..try t.list(x, .structure)) |_| {
+            var c: Chunk = .{};
+            var in_chunk: i16 = 0;
+            while (try t.field(&in_chunk)) |y| switch (y.id) {
+                1 => {
+                    c.elsewhere = true;
+                    _ = try t.text(y);
+                },
+                3 => {
+                    try t.expect(y, .structure);
+                    var in_meta: i16 = 0;
+                    while (try t.field(&in_meta)) |z| switch (z.id) {
+                        4 => c.codec = try t.integer(z),
+                        5 => c.values = try t.size(z),
+                        7 => c.size = try t.size(z),
+                        9 => c.data = try t.size(z),
+                        11 => c.dictionary = try t.size(z),
+                        12 => {
+                            try t.expect(z, .structure);
+                            var in_range: i16 = 0;
+                            while (try t.field(&in_range)) |v| switch (v.id) {
+                                5 => c.max = try t.text(v),
+                                6 => c.min = try t.text(v),
+                                else => try t.skip(v.type, 0),
+                            };
+                        },
+                        else => try t.skip(z.type, 0),
+                    };
+                },
+                else => try t.skip(y.type, 0),
+            };
+            try chunks.append(arena, c);
+        },
+        3 => g.rows = @intCast(try t.size(x)),
+        else => try t.skip(x.type, 0),
+    };
+    g.chunks = chunks.items;
+    return g;
+}
+
+/// The compact protocol of Thrift, in which footers and the heads of pages are written.
+const Thrift = struct {
+    data: []const u8,
+    at: usize = 0,
+
+    const Kind = enum(u4) { stop, yes, no, byte, short, int, long, double, binary, list, set, map, structure, _ };
+    const Field = struct { id: i16, type: Kind };
+
+    fn byte(t: *Thrift) error{Damaged}!u8 {
+        if (t.at >= t.data.len) return error.Damaged;
+        t.at += 1;
+        return t.data[t.at - 1];
+    }
+
+    fn varint(t: *Thrift) error{Damaged}!u64 {
+        var v: u64 = 0;
+        for (0..10) |i| {
+            const b = try t.byte();
+            if (i == 9 and b > 1) return error.Damaged;
+            v |= @as(u64, b & 127) << @intCast(7 * i);
+            if (b < 128) return v;
+        }
+        return error.Damaged;
+    }
+
+    fn zigzag(t: *Thrift) error{Damaged}!i64 {
+        const v = try t.varint();
+        return @bitCast(v >> 1 ^ -%(v & 1));
+    }
+
+    fn bytes(t: *Thrift, n: u64) error{Damaged}![]const u8 {
+        if (n > t.data.len - t.at) return error.Damaged;
+        const result = t.data[t.at..][0..@intCast(n)];
+        t.at += result.len;
+        return result;
+    }
+
+    /// Null at the end of the struct.
+    fn field(t: *Thrift, last: *i16) error{Damaged}!?Field {
+        const b = try t.byte();
+        const kind: Kind = @enumFromInt(b & 15);
+        if (kind == .stop) return null;
+        last.* = if (b >> 4 == 0)
+            std.math.cast(i16, try t.zigzag()) orelse return error.Damaged
+        else
+            std.math.add(i16, last.*, b >> 4) catch return error.Damaged;
+        return .{ .id = last.*, .type = kind };
+    }
+
+    fn expect(_: *const Thrift, x: Field, kind: Kind) error{Damaged}!void {
+        if (x.type != kind) return error.Damaged;
+    }
+
+    fn integer(t: *Thrift, x: Field) error{Damaged}!i64 {
+        return switch (x.type) {
+            .byte => @as(i8, @bitCast(try t.byte())),
+            .short, .int, .long => t.zigzag(),
+            else => error.Damaged,
+        };
+    }
+
+    fn size(t: *Thrift, x: Field) error{Damaged}!u64 {
+        return std.math.cast(u64, try t.integer(x)) orelse error.Damaged;
+    }
+
+    fn truth(_: *const Thrift, x: Field) error{Damaged}!bool {
+        return switch (x.type) {
+            .yes => true,
+            .no => false,
+            else => error.Damaged,
+        };
+    }
+
+    fn text(t: *Thrift, x: Field) error{Damaged}![]const u8 {
+        try t.expect(x, .binary);
+        return t.bytes(try t.varint());
+    }
+
+    /// The length of a list with such elements.
+    fn list(t: *Thrift, x: Field, kind: Kind) error{Damaged}!usize {
+        try t.expect(x, .list);
+        const n, const found = try t.listHead();
+        if (n > 0 and found != kind) return error.Damaged;
+        return n;
+    }
+
+    fn listHead(t: *Thrift) error{Damaged}!struct { usize, Kind } {
+        const b = try t.byte();
+        const n = if (b >> 4 == 15) try t.varint() else b >> 4;
+        // Every element takes a byte or more.
+        if (n > t.data.len - t.at) return error.Damaged;
+        return .{ @intCast(n), @enumFromInt(b & 15) };
+    }
+
+    fn skip(t: *Thrift, kind: Kind, depth: usize) error{Damaged}!void {
+        if (depth > 32) return error.Damaged;
+        switch (kind) {
+            .yes, .no => {},
+            .byte => _ = try t.byte(),
+            .short, .int, .long => _ = try t.varint(),
+            .double => _ = try t.bytes(8),
+            .binary => _ = try t.bytes(try t.varint()),
+            .list, .set => {
+                const n, const inner = try t.listHead();
+                for (0..n) |_| try t.skipElement(inner, depth);
+            },
+            .map => {
+                const n = try t.varint();
+                if (n == 0) return;
+                if (n > t.data.len - t.at) return error.Damaged;
+                const kinds = try t.byte();
+                for (0..@intCast(n)) |_| {
+                    try t.skipElement(@enumFromInt(kinds >> 4), depth);
+                    try t.skipElement(@enumFromInt(kinds & 15), depth);
+                }
+            },
+            .structure => {
+                var last: i16 = 0;
+                while (try t.field(&last)) |x| try t.skip(x.type, depth + 1);
+            },
+            else => return error.Damaged,
+        }
+    }
+
+    /// Inside of lists, a boolean takes a byte.
+    fn skipElement(t: *Thrift, kind: Kind, depth: usize) error{Damaged}!void {
+        if (kind == .yes or kind == .no) _ = try t.byte() else try t.skip(kind, depth + 1);
+    }
+};
+
+const Encoding = enum(u8) { plain = 0, plain_dictionary = 2, rle = 3, bit_packed = 4, delta = 5, delta_length = 6, delta_bytes = 7, dictionary = 8, split = 9 };
+
+const PageHead = struct {
+    type: i64 = -1,
+    unpacked: usize = 0,
+    size: usize = 0,
+    values: usize = 0,
+    encoding: i64 = -1,
+    level_encoding: i64 = 3,
+    /// Of pages of version 2: the bytes of levels, which are never compressed.
+    repetition: usize = 0,
+    levels: usize = 0,
+    compressed: bool = true,
+
+    fn read(t: *Thrift) error{Damaged}!PageHead {
+        var h: PageHead = .{};
+        var last: i16 = 0;
+        while (try t.field(&last)) |x| switch (x.id) {
+            1 => h.type = try t.integer(x),
+            2 => h.unpacked = @intCast(try t.size(x)),
+            3 => h.size = @intCast(try t.size(x)),
+            5, 7, 8 => {
+                try t.expect(x, .structure);
+                var part: i16 = 0;
+                while (try t.field(&part)) |y| {
+                    if (y.id == 1) {
+                        h.values = @intCast(try t.size(y));
+                    } else if (y.id == @as(i16, if (x.id == 8) 4 else 2)) {
+                        h.encoding = try t.integer(y);
+                    } else if (x.id == 5 and y.id == 3) {
+                        h.level_encoding = try t.integer(y);
+                    } else if (x.id == 8 and y.id == 5) {
+                        h.levels = @intCast(try t.size(y));
+                    } else if (x.id == 8 and y.id == 6) {
+                        h.repetition = @intCast(try t.size(y));
+                    } else if (x.id == 8 and y.id == 7) {
+                        h.compressed = try t.truth(y);
+                    } else try t.skip(y.type, 0);
+                }
+            },
+            else => try t.skip(x.type, 0),
+        };
+        if (h.unpacked > std.math.maxInt(i32) or h.values > std.math.maxInt(i32)) return error.Damaged;
+        return h;
+    }
+};
+
+/// How codes of a page become codes of the column.
+const Map = union(enum) { first: usize, codes: []const i64 };
+
+const Part = struct {
+    chunk: *const Chunk,
+    rows: usize,
+    first_row: usize,
+    codec: codec.Codec = .none,
+    bytes: []u8 = &.{},
+    pages: std.ArrayList(Page) = .empty,
+    /// The dictionary: numbers, or strings with the text they point into.
+    numbers: []i64 = &.{},
+    narrow: Values = .empty,
+    texts: [][]const u8 = &.{},
+    text: []u8 = &.{},
+    map: Map = .{ .first = 0 },
+};
+
+const Page = struct {
+    part: *Part,
+    head: PageHead,
+    body: []const u8,
+    first_row: usize,
+    values: Values = .empty,
+    /// How many rows are not NULL.
+    count: usize = 0,
+    valid: ?[]u64 = null,
+    min: i64 = std.math.maxInt(i64),
+    max: i64 = std.math.minInt(i64),
+    /// Strings that did not come from the dictionary.
+    texts: [][]const u8 = &.{},
+    text: []u8 = &.{},
+    map: Map = .{ .first = 0 },
+};
+
+/// The loading of one column.
+const Load = struct {
+    file: *File,
+    leaf: *const Leaf,
+    arena: std.heap.ArenaAllocator,
+    parts: []Part = &.{},
+    pages: []*Page = &.{},
+    workers: []Worker = &.{},
+    problem: []const u8 = "",
+    whole: bool = false,
+    next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+    merged: Values = .empty,
+    min: i64 = 0,
+    /// If set, `merged` is there from the start, for values in this range.
+    range: ?[2]i64,
+
+    fn deinit(l: *Load) void {
+        const gpa = l.file.gpa;
+        for (l.parts) |*p| {
+            gpa.free(p.bytes);
+            gpa.free(p.numbers);
+            p.narrow.free(gpa);
+            gpa.free(p.texts);
+            gpa.free(p.text);
+            for (p.pages.items) |*page| {
+                page.values.free(gpa);
+                if (page.valid) |v| gpa.free(v);
+                gpa.free(page.texts);
+                gpa.free(page.text);
+            }
+            p.pages.deinit(gpa);
+        }
+        for (l.workers) |*w| w.deinit();
+        l.merged.free(gpa);
+        l.arena.deinit();
+    }
+
+    fn work(l: *Load, pool: *Pool, comptime f: fn (*Worker) void) Failure!void {
+        l.next.store(0, .monotonic);
+        pool.parallel(Worker, l.workers, f);
+        for (l.workers) |*w| if (w.err) |e| {
+            l.problem = w.problem;
+            return e;
+        };
+    }
+
+    fn run(l: *Load, c: *Column, index: u32, pool: *Pool) Failure!void {
+        const gpa = l.file.gpa;
+        const arena = l.arena.allocator();
+        const parts = try arena.alloc(Part, l.file.groups.len);
+        var row: usize = 0;
+        for (parts, l.file.groups) |*p, g| {
+            p.* = .{ .chunk = &g.chunks[index], .rows = g.rows, .first_row = row };
+            row += g.rows;
+        }
+        l.parts = parts;
+        const workers = try arena.alloc(Worker, pool.size());
+        for (workers) |*w| w.* = .{ .load = l, .gpa = gpa };
+        l.workers = workers;
+        if (l.range) |r| l.merged = try .alloc(gpa, l.file.rows, r[0], r[1]);
+        // With enough of them, a thread does one chunk after the other, and uses its memory again.
+        l.whole = parts.len >= 2 * workers.len;
+        try l.work(pool, Worker.readParts);
+        var pages: std.ArrayList(*Page) = .empty;
+        for (parts) |*p| for (p.pages.items) |*page| try pages.append(arena, page);
+        l.pages = pages.items;
+        if (!l.whole) try l.work(pool, Worker.readPages);
+        for (parts) |*p| if (p.codec != .none) {
+            gpa.free(p.bytes);
+            p.bytes = &.{};
+        };
+
+        // Nothing of the column changes before everything that can fail is done.
+        const strings = l.leaf.type.kind == .varchar;
+        var dictionary: table.Dictionary = .empty;
+        errdefer table.freeDictionary(&dictionary, gpa);
+        var texts: ?[]const []const u8 = null;
+        errdefer if (texts) |t| gpa.free(t);
+        var heap: table.Heap = .{};
+        errdefer heap.pieces.deinit(gpa); // the text is still that of the pages
+        var min: i64 = std.math.maxInt(i64);
+        var max: i64 = std.math.minInt(i64);
+        if (strings) {
+            var count: usize = 0;
+            var buffers: usize = 0;
+            for (parts) |p| {
+                count += p.texts.len;
+                buffers += 2 + p.pages.items.len;
+            }
+            for (l.pages) |p| count += p.texts.len;
+            if (count > 1 << 13 and count > l.file.rows / 2) {
+                const all = try gpa.alloc([]const u8, count);
+                texts = all;
+                try heap.pieces.ensureTotalCapacity(gpa, buffers);
+                var at: usize = 0;
+                for (parts) |*p| {
+                    at = putTexts(all, at, p.texts, &p.map);
+                    for (p.pages.items) |*page| at = putTexts(all, at, page.texts, &page.map);
+                }
+            } else {
+                for (parts) |*p| try internAll(gpa, arena, &dictionary, p.texts, &p.map);
+                for (l.pages) |p| try internAll(gpa, arena, &dictionary, p.texts, &p.map);
+                count = dictionary.count();
+            }
+            min = 0;
+            max = @intCast(count -| 1);
+        } else {
+            for (l.pages) |p| if (p.count > 0) {
+                min = @min(min, p.min);
+                max = @max(max, p.max);
+            };
+            if (min > max) {
+                min = 0;
+                max = 0;
+            }
+        }
+        if (l.range == null) l.merged = try .alloc(gpa, l.file.rows, min, max);
+        l.min = min;
+        var valid: ?[]u64 = null;
+        for (l.pages) |p| if (p.valid) |bits| {
+            if (valid == null) {
+                valid = try gpa.alloc(u64, table.bitWords(l.file.rows));
+                @memset(valid.?, std.math.maxInt(u64));
+            }
+            table.clearBits(valid.?, p.first_row, p.head.values, bits);
+        };
+        l.work(pool, Worker.merge) catch unreachable; // it only copies
+
+        if (texts != null) for (parts) |*p| {
+            keep(&heap, &p.text);
+            if (p.codec == .none) keep(&heap, &p.bytes);
+            for (p.pages.items) |*page| keep(&heap, &page.text);
+        };
+        c.dictionary = dictionary;
+        c.texts = texts;
+        c.heap = heap;
+        c.values = l.merged;
+        l.merged = .empty;
+        c.valid = valid;
+        c.min = min;
+        c.max = max;
+    }
+
+    fn keep(heap: *table.Heap, text: *[]u8) void {
+        if (text.len > 0) heap.pieces.appendAssumeCapacity(text.*);
+        text.* = &.{};
+    }
+
+    fn putTexts(all: [][]const u8, at: usize, texts: []const []const u8, map: *Map) usize {
+        @memcpy(all[at..][0..texts.len], texts);
+        map.* = .{ .first = at };
+        return at + texts.len;
+    }
+
+    fn internAll(gpa: Allocator, arena: Allocator, dictionary: *table.Dictionary, texts: []const []const u8, map: *Map) Allocator.Error!void {
+        const codes = try arena.alloc(i64, texts.len);
+        for (codes, texts) |*code, text| code.* = try table.intern(dictionary, gpa, text);
+        map.* = .{ .codes = codes };
+    }
+};
+
+const Worker = struct {
+    load: *Load,
+    gpa: Allocator,
+    decoder: ?*codec.Decoder = null,
+    /// Memory that is used again for each page.
+    buffer: std.ArrayList(u8) = .empty,
+    wide: std.ArrayList(i64) = .empty,
+    codes: std.ArrayList(u32) = .empty,
+    err: ?Failure = null,
+    problem: []const u8 = "",
+
+    fn deinit(w: *Worker) void {
+        if (w.decoder) |d| w.gpa.destroy(d);
+        w.buffer.deinit(w.gpa);
+        w.wide.deinit(w.gpa);
+        w.codes.deinit(w.gpa);
+    }
+
+    fn unsupported(w: *Worker, what: []const u8) Failure {
+        w.problem = what;
+        return error.Unsupported;
+    }
+
+    fn sized(gpa: Allocator, comptime T: type, list: *std.ArrayList(T), n: usize) Allocator.Error![]T {
+        list.clearRetainingCapacity();
+        return list.addManyAsSlice(gpa, n);
+    }
+
+    fn each(w: *Worker, n: usize, comptime f: fn (*Worker, usize) Failure!void) void {
+        const l = w.load;
+        while (!l.failed.load(.monotonic)) {
+            const i = l.next.fetchAdd(1, .monotonic);
+            if (i >= n) return;
+            f(w, i) catch |e| {
+                w.err = e;
+                l.failed.store(true, .monotonic);
+            };
+        }
+    }
+
+    fn readParts(w: *Worker) void {
+        w.each(w.load.parts.len, readPart);
+    }
+
+    fn readPages(w: *Worker) void {
+        w.each(w.load.pages.len, struct {
+            fn f(x: *Worker, i: usize) Failure!void {
+                try x.readPage(x.load.pages[i]);
+            }
+        }.f);
+    }
+
+    fn unpack(w: *Worker, with: codec.Codec, in: []const u8, out: []u8) Failure!void {
+        if (w.decoder == null) {
+            w.decoder = try w.gpa.create(codec.Decoder);
+        }
+        try w.decoder.?.decompress(with, in, out);
+    }
+
+    /// Reads a column chunk, its dictionary, and where its pages are.
+    fn readPart(w: *Worker, i: usize) Failure!void {
+        const p = &w.load.parts[i];
+        const leaf = w.load.leaf;
+        const chunk = p.chunk;
+        if (p.rows == 0) return;
+        if (chunk.elsewhere) return w.unsupported("data in another file is");
+        p.codec = switch (chunk.codec) {
+            0 => .none,
+            1 => .snappy,
+            2 => .gzip,
+            6 => .zstd,
+            7 => .lz4,
+            4 => return w.unsupported("compression with Brotli is"),
+            5 => return w.unsupported("the old LZ4 compression is"),
+            else => return w.unsupported("its compression is"),
+        };
+        const start = if (chunk.dictionary > 0 and chunk.dictionary < chunk.data) chunk.dictionary else chunk.data;
+        const size = w.load.file.source.size();
+        if (start > size or chunk.size > size - start) return error.Damaged;
+        p.bytes = try w.gpa.alloc(u8, @intCast(chunk.size));
+        try w.load.file.source.read(@intCast(start), p.bytes);
+
+        var t: Thrift = .{ .data = p.bytes };
+        var rows: usize = 0;
+        while (rows < p.rows) {
+            const head: PageHead = try .read(&t);
+            const body = try t.bytes(head.size);
+            switch (head.type) {
+                0, 3 => {
+                    if (head.values > p.rows - rows) return error.Damaged;
+                    if (head.values == 0) continue;
+                    try p.pages.append(w.gpa, .{ .part = p, .head = head, .body = body, .first_row = p.first_row + rows });
+                    rows += head.values;
+                },
+                2 => {
+                    if (p.numbers.len + p.texts.len > 0 or p.text.len > 0) return error.Damaged;
+                    if (head.encoding != 0 and head.encoding != 2) return w.unsupported("the encoding of its dictionary is");
+                    var data = body;
+                    if (p.codec != .none) {
+                        if (!p.codec.canGive(body.len, head.unpacked)) return error.Damaged;
+                        p.text = try w.gpa.alloc(u8, head.unpacked);
+                        try w.unpack(p.codec, body, p.text);
+                        data = p.text;
+                    }
+                    const least = if (leaf.physical == .fixed) leaf.width else 4; // booleans have no dictionary
+                    if (leaf.physical == .boolean or head.values > data.len / least) return error.Damaged;
+                    if (leaf.type.kind == .varchar) {
+                        p.texts = try w.gpa.alloc([]const u8, head.values);
+                        try plainTexts(data, p.texts);
+                        try checkTexts(data, p.texts);
+                    } else {
+                        p.numbers = try w.gpa.alloc(i64, head.values);
+                        try plainNumbers(leaf, data, p.numbers);
+                        try w.settle(p.numbers);
+                        if (p.numbers.len > 0) {
+                            const min, const max = std.mem.minMax(i64, p.numbers);
+                            p.narrow = try .alloc(w.gpa, p.numbers.len, min, max);
+                            p.narrow.copyFrom(0, .{ .w64 = p.numbers });
+                        }
+                    }
+                },
+                else => {}, // an index, which nobody needs
+            }
+        }
+        if (!w.load.whole) return;
+        for (p.pages.items) |*page| try w.readPage(page);
+        if (p.codec == .none and leaf.type.kind == .varchar) return; // strings are still there
+        w.gpa.free(p.bytes);
+        p.bytes = &.{};
+    }
+
+    fn readPage(w: *Worker, page: *Page) Failure!void {
+        const part = page.part;
+        const leaf = w.load.leaf;
+        const head = &page.head;
+        const n = head.values;
+        var levels: []const u8 = &.{};
+        var body = page.body;
+        var size = head.unpacked;
+        if (head.type == 3) {
+            const skip = std.math.add(usize, head.levels, head.repetition) catch return error.Damaged;
+            if (skip > body.len or skip > size) return error.Damaged;
+            levels = body[head.repetition..skip];
+            body = body[skip..];
+            size -= skip;
+        }
+        const strings = leaf.type.kind == .varchar;
+        var data = body;
+        if (part.codec != .none and head.compressed and size > 0) {
+            if (!part.codec.canGive(body.len, size)) return error.Damaged;
+            // Strings stay where they are, so their text needs memory of its own.
+            const plain = strings and head.encoding != 2 and head.encoding != 8;
+            const out = if (plain) try w.gpa.alloc(u8, size) else try sized(w.gpa, u8, &w.buffer, size);
+            if (plain) page.text = out;
+            try w.unpack(part.codec, body, out);
+            data = out;
+        } else if (part.codec != .none and strings and head.encoding != 2 and head.encoding != 8) {
+            page.text = try w.gpa.dupe(u8, body);
+            data = page.text;
+        }
+        if (head.type == 0 and leaf.nullable) {
+            if (head.level_encoding != 3) return w.unsupported("the encoding of its NULLs is");
+            if (data.len < 4) return error.Damaged;
+            const length = std.mem.readInt(u32, data[0..4], .little);
+            if (length > data.len - 4) return error.Damaged;
+            levels = data[4..][0..length];
+            data = data[4 + length ..];
+        }
+        page.count = n;
+        if (leaf.nullable) {
+            const bits = try w.gpa.alloc(u64, table.bitWords(n));
+            page.valid = bits;
+            page.count = try readLevels(levels, n, bits);
+            if (page.count == n) {
+                w.gpa.free(bits);
+                page.valid = null;
+            }
+        }
+        const m = page.count;
+        if (m == 0) return;
+        if (strings and m == n and head.encoding != 2 and head.encoding != 8) {
+            // Each row has its own string, so there is nothing to note.
+            return w.readTexts(page, data);
+        }
+        if (head.encoding == 2 or head.encoding == 8) return w.readCodes(page, data);
+        const wide = try sized(w.gpa, i64, &w.wide, n);
+        try w.readValues(page, data, wide[0..m]);
+        const min, const max = rangeOf(i64, wide[0..m]);
+        page.min = min;
+        page.max = max;
+        if (page.valid) |bits| spread(i64, wide, m, bits);
+        if (w.load.range) |r| {
+            if (min < r[0] or max > r[1]) return error.WrongRange;
+            return w.load.merged.copyFrom(page.first_row, .{ .w64 = wide });
+        }
+        page.values = try .alloc(w.gpa, n, min, max);
+        page.values.copyFrom(0, .{ .w64 = wide });
+    }
+
+    /// Makes room for the rows that are NULL, which get some value that is there.
+    fn spread(comptime T: type, values: []T, count: usize, bits: []const u64) void {
+        const some = values[0];
+        // From the end, so that nothing is overwritten before it has moved.
+        var k = count;
+        var row = values.len;
+        while (row > k) {
+            row -= 1;
+            if (table.getBit(bits, row)) {
+                k -= 1;
+                values[row] = values[k];
+            } else values[row] = some;
+        }
+    }
+
+    /// A page of positions in the dictionary.
+    fn readCodes(w: *Worker, page: *Page, data: []const u8) Failure!void {
+        const n = page.head.values;
+        const part = page.part;
+        if (data.len == 0 or data[0] > 32) return error.Damaged;
+        const codes = try sized(w.gpa, u32, &w.codes, n);
+        try hybrid(data[1..], @intCast(data[0]), codes[0..page.count]);
+        const strings = w.load.leaf.type.kind == .varchar;
+        const count = if (strings) part.texts.len else part.numbers.len;
+        if (largest(codes[0..page.count]) >= count) return error.Damaged;
+        if (page.valid) |bits| spread(u32, codes, page.count, bits);
+        if (strings) {
+            page.values = try .alloc(w.gpa, n, 0, @intCast(count - 1));
+            switch (page.values) {
+                inline else => |out| for (out, codes) |*o, code| {
+                    o.* = @intCast(code);
+                },
+            }
+            return;
+        }
+        if (w.load.range) |r| {
+            for (part.numbers) |v| if (v < r[0] or v > r[1]) return error.WrongRange;
+            page.min, page.max = switch (w.load.merged) {
+                inline else => |all| range: {
+                    const T = std.meta.Elem(@TypeOf(all));
+                    const out = all[page.first_row..][0..n];
+                    switch (part.narrow) {
+                        inline else => |numbers| for (out, codes) |*o, code| {
+                            o.* = @intCast(numbers[code]);
+                        },
+                    }
+                    break :range rangeOf(T, out);
+                },
+            };
+            return;
+        }
+        switch (part.narrow) {
+            inline else => |numbers, tag| {
+                const out = try w.gpa.alloc(std.meta.Elem(@TypeOf(numbers)), n);
+                page.values = @unionInit(Values, @tagName(tag), out);
+                for (out, codes) |*o, code| o.* = numbers[code];
+            },
+        }
+        page.min, page.max = switch (page.values) {
+            inline else => |items| rangeOf(std.meta.Elem(@TypeOf(items)), items),
+        };
+    }
+
+    /// The values of the rows that are not NULL. For strings, these are positions.
+    fn readValues(w: *Worker, page: *Page, data: []const u8, out: []i64) Failure!void {
+        const leaf = w.load.leaf;
+        if (leaf.type.kind == .varchar) {
+            try w.readTexts(page, data);
+            for (out, 0..) |*o, i| o.* = @intCast(i);
+            return;
+        }
+        const encoding = std.enums.fromInt(Encoding, page.head.encoding) orelse return w.unsupported("its encoding is");
+        switch (encoding) {
+            .plain_dictionary, .dictionary => unreachable, // see readCodes
+            .plain => try plainNumbers(leaf, data, out),
+            .rle => {
+                if (leaf.physical != .boolean or data.len < 4) return error.Damaged;
+                const length = std.mem.readInt(u32, data[0..4], .little);
+                if (length > data.len - 4) return error.Damaged;
+                const codes = try sized(w.gpa, u32, &w.codes, out.len);
+                try hybrid(data[4..][0..length], 1, codes);
+                for (out, codes) |*o, code| o.* = code;
+            },
+            .delta => {
+                if (leaf.physical != .int32 and leaf.physical != .int64) return error.Damaged;
+                _ = try deltas(data, out);
+                if (leaf.physical == .int32) for (out) |*o| {
+                    const short: i32 = @truncate(o.*);
+                    o.* = if (leaf.unsigned) @as(u32, @bitCast(short)) else short;
+                };
+            },
+            .split => {
+                const width: usize = switch (leaf.physical) {
+                    .int32, .float => 4,
+                    .int64, .double => 8,
+                    .fixed => leaf.width,
+                    else => return error.Damaged,
+                };
+                if (data.len / width != out.len or data.len % width != 0) return error.Damaged;
+                const joined = try w.gpa.alloc(u8, data.len);
+                defer w.gpa.free(joined);
+                for (0..width) |b| for (data[b * out.len ..][0..out.len], 0..) |x, i| {
+                    joined[i * width + b] = x;
+                };
+                try plainNumbers(leaf, joined, out);
+            },
+            .delta_length, .delta_bytes, .bit_packed => return w.unsupported("its encoding is"),
+        }
+        try w.settle(out);
+    }
+
+    /// The strings of a page without a dictionary, for the rows that are not NULL.
+    fn readTexts(w: *Worker, page: *Page, data: []const u8) Failure!void {
+        page.texts = try w.gpa.alloc([]const u8, page.count);
+        var where = data;
+        switch (std.enums.fromInt(Encoding, page.head.encoding) orelse return w.unsupported("its encoding is")) {
+            .plain => try plainTexts(data, page.texts),
+            .delta_length => try lengthTexts(data, try sized(w.gpa, i64, &w.wide, page.count), page.texts),
+            .delta_bytes => {
+                const text = try w.prefixTexts(data, try sized(w.gpa, i64, &w.wide, page.count), page.texts);
+                w.gpa.free(page.text);
+                page.text = text;
+                where = text;
+            },
+            .split, .delta, .rle, .bit_packed => return w.unsupported("its encoding is"),
+            .plain_dictionary, .dictionary => unreachable, // see readCodes
+        }
+        try checkTexts(where, page.texts);
+    }
+
+    /// Changes units, and checks that all values are in the range of the type.
+    fn settle(w: *Worker, values: []i64) Failure!void {
+        const leaf = w.load.leaf;
+        switch (leaf.type.kind) {
+            .timestamp => {
+                if (leaf.unit > 1) {
+                    for (values) |*v| v.* = std.math.mul(i64, v.*, leaf.unit) catch return error.Damaged;
+                } else if (leaf.unit < 0) {
+                    for (values) |*v| v.* = std.math.divExact(i64, v.*, -leaf.unit) catch return w.unsupported("a timestamp with nanoseconds is");
+                }
+                const limit = table.max_days * table.day_micros;
+                for (values) |v| if (v > limit or v < -limit) return w.unsupported("a timestamp that far away is");
+            },
+            .date => for (values) |v| if (v > table.max_days or v < -table.max_days) return w.unsupported("a date that far away is"),
+            .bigint, .decimal => {
+                if (leaf.unsigned and leaf.physical == .int64) for (values) |v| if (v < 0) return w.unsupported("an integer above 63 bits is");
+                const min, const max = leaf.type.range();
+                const least, const most = rangeOf(i64, values);
+                if (values.len > 0 and (least < min or most > max)) return error.Damaged;
+            },
+            .varchar, .boolean, .double => {},
+        }
+    }
+
+    /// Strings that say how much of the one before they repeat.
+    fn prefixTexts(w: *Worker, data: []const u8, lengths: []i64, out: [][]const u8) Failure![]u8 {
+        const prefixes = try w.gpa.alloc(i64, out.len);
+        defer w.gpa.free(prefixes);
+        const start = try deltas(data, prefixes);
+        try lengthTexts(data[start..], lengths, out);
+        var size: usize = 0;
+        for (prefixes, out, 0..) |p, text, i| {
+            const before = if (i == 0) 0 else @as(usize, @intCast(prefixes[i - 1])) + out[i - 1].len;
+            if (p < 0 or p > before) return error.Damaged;
+            size = std.math.add(usize, size, @as(usize, @intCast(p)) + text.len) catch return error.Damaged;
+        }
+        if (size > std.math.maxInt(i32)) return w.unsupported("a page above 2 GB is");
+        const all = try w.gpa.alloc(u8, size);
+        var at: usize = 0;
+        var last: usize = 0;
+        for (prefixes, out) |p, *text| {
+            const n: usize = @intCast(p);
+            @memcpy(all[at..][0..n], all[last..][0..n]);
+            @memcpy(all[at + n ..][0..text.len], text.*);
+            text.* = all[at..][0 .. n + text.len];
+            last = at;
+            at += text.len;
+        }
+        return all;
+    }
+
+    fn merge(w: *Worker) void {
+        const l = w.load;
+        while (true) {
+            const i = l.next.fetchAdd(1, .monotonic);
+            if (i >= l.pages.len) return;
+            const p = l.pages[i];
+            const n = p.head.values;
+            switch (l.merged) {
+                inline else => |all| {
+                    const out = all[p.first_row..][0..n];
+                    if (p.count == 0) {
+                        @memset(out, @intCast(l.min));
+                        continue;
+                    }
+                    if (l.leaf.type.kind != .varchar) {
+                        if (l.range == null) l.merged.copyFrom(p.first_row, p.values);
+                        continue;
+                    }
+                    const map = if (p.texts.len > 0) p.map else p.part.map;
+                    if (p.texts.len == n) switch (map) {
+                        .first => |first| for (out, first..) |*o, code| {
+                            o.* = @intCast(code);
+                        },
+                        .codes => |new| for (out, new) |*o, code| {
+                            o.* = @intCast(code);
+                        },
+                    } else switch (p.values) {
+                        inline else => |codes| switch (map) {
+                            .first => |first| for (out, codes) |*o, code| {
+                                o.* = @intCast(@as(i64, code) + @as(i64, @intCast(first)));
+                            },
+                            .codes => |new| for (out, codes) |*o, code| {
+                                o.* = @intCast(new[@intCast(code)]);
+                            },
+                        },
+                    }
+                },
+            }
+        }
+    }
+};
+
+/// `data` is where the texts are.
+fn checkTexts(data: []const u8, texts: []const []const u8) error{Damaged}!void {
+    // Most data is ASCII, and its lengths are below 128 too. That needs no look at single texts.
+    var all: u8 = 0;
+    for (data) |b| all |= b;
+    if (all < 128) return;
+    for (texts) |text| if (!std.unicode.utf8ValidateSlice(text)) return error.Damaged;
+}
+
+fn largest(codes: []const u32) u32 {
+    var max: u32 = 0;
+    for (codes) |c| max = @max(max, c);
+    return max;
+}
+
+/// The smallest and the largest value, without branches, so that it runs on many at once.
+fn rangeOf(comptime T: type, values: []const T) struct { i64, i64 } {
+    var min: T = std.math.maxInt(T);
+    var max: T = std.math.minInt(T);
+    for (values) |v| {
+        min = @min(min, v);
+        max = @max(max, v);
+    }
+    return .{ min, max };
+}
+
+fn plainNumbers(leaf: *const Leaf, data: []const u8, out: []i64) error{Damaged}!void {
+    const width: usize = switch (leaf.physical) {
+        .boolean => {
+            if (data.len < (out.len + 7) / 8) return error.Damaged;
+            for (out, 0..) |*o, i| o.* = data[i / 8] >> @intCast(i % 8) & 1;
+            return;
+        },
+        .int32, .float => 4,
+        .int64, .double => 8,
+        .int96 => 12,
+        .fixed => leaf.width,
+        .bytes => {
+            var at: usize = 0;
+            for (out) |*o| {
+                if (data.len - at < 4) return error.Damaged;
+                const n = std.mem.readInt(u32, data[at..][0..4], .little);
+                at += 4;
+                if (n > data.len - at) return error.Damaged;
+                o.* = try bigEndian(data[at..][0..n]);
+                at += n;
+            }
+            return;
+        },
+    };
+    if (data.len / width < out.len) return error.Damaged;
+    switch (leaf.physical) {
+        .int32 => if (leaf.unsigned) {
+            for (out, 0..) |*o, i| o.* = std.mem.readInt(u32, data[i * 4 ..][0..4], .little);
+        } else for (out, 0..) |*o, i| {
+            o.* = std.mem.readInt(i32, data[i * 4 ..][0..4], .little);
+        },
+        .float => for (out, 0..) |*o, i| {
+            const v: f32 = @bitCast(std.mem.readInt(u32, data[i * 4 ..][0..4], .little));
+            o.* = @bitCast(@as(f64, v));
+        },
+        .int64, .double => for (out, 0..) |*o, i| {
+            o.* = std.mem.readInt(i64, data[i * 8 ..][0..8], .little);
+        },
+        .int96 => for (out, 0..) |*o, i| {
+            // Nanoseconds in the day, and the day by the Julian calendar.
+            const nanos = std.mem.readInt(i64, data[i * 12 ..][0..8], .little);
+            const day = @as(i64, std.mem.readInt(u32, data[i * 12 + 8 ..][0..4], .little)) - 2440588;
+            const start = std.math.mul(i64, day, table.day_micros * 1000) catch return error.Damaged;
+            o.* = std.math.add(i64, start, nanos) catch return error.Damaged;
+        },
+        .fixed => for (out, 0..) |*o, i| {
+            o.* = try bigEndian(data[i * width ..][0..width]);
+        },
+        .boolean, .bytes => unreachable,
+    }
+}
+
+/// An integer with a sign, whose first byte is the highest.
+fn bigEndian(bytes: []const u8) error{Damaged}!i64 {
+    if (bytes.len == 0) return 0;
+    var v: i64 = if (bytes[0] >= 128) -1 else 0;
+    for (bytes, 0..) |b, i| {
+        // What does not fit into 64 bits must be nothing but the sign.
+        if (i + 8 < bytes.len) {
+            if (b != @as(u8, @truncate(@as(u64, @bitCast(v))))) return error.Damaged;
+        } else {
+            if (i + 8 == bytes.len and bytes.len > 8 and (b >= 128) != (v < 0)) return error.Damaged;
+            v = v << 8 | b;
+        }
+    }
+    return v;
+}
+
+fn plainTexts(data: []const u8, out: [][]const u8) error{Damaged}!void {
+    var at: usize = 0;
+    for (out) |*o| {
+        if (data.len - at < 4) return error.Damaged;
+        const n = std.mem.readInt(u32, data[at..][0..4], .little);
+        at += 4;
+        if (n > data.len - at) return error.Damaged;
+        o.* = data[at..][0..n];
+        at += n;
+    }
+}
+
+/// First all lengths, then all text.
+fn lengthTexts(data: []const u8, lengths: []i64, out: [][]const u8) error{Damaged}!void {
+    var at = try deltas(data, lengths);
+    for (out, lengths) |*o, n| {
+        if (n < 0 or n > data.len - at) return error.Damaged;
+        o.* = data[at..][0..@intCast(n)];
+        at += o.len;
+    }
+}
+
+/// `width` bits from the bit `at` on. The caller has checked that they are there.
+inline fn bitsAt(data: []const u8, at: usize, width: u7) u64 {
+    if (width == 0) return 0;
+    const mask = ~@as(u64, 0) >> @intCast(64 - width);
+    const from = at / 8;
+    const shift: u6 = @intCast(at % 8);
+    if (data.len - from >= 16) return @truncate(std.mem.readInt(u128, data[from..][0..16], .little) >> shift & mask);
+    var bytes: [16]u8 = @splat(0);
+    @memcpy(bytes[0 .. data.len - from], data[from..]);
+    return @truncate(std.mem.readInt(u128, &bytes, .little) >> shift & mask);
+}
+
+/// Integers whose differences are packed in small blocks. Returns how many bytes they took.
+fn deltas(data: []const u8, out: []i64) error{Damaged}!usize {
+    var t: Thrift = .{ .data = data };
+    const block = try t.varint();
+    const minis = try t.varint();
+    const count = try t.varint();
+    if (count != out.len or minis == 0 or block > 1 << 20 or minis > block or block % minis != 0) return error.Damaged;
+    const size: usize = @intCast(block / minis);
+    if (size % 8 != 0) return error.Damaged;
+    var v = try t.zigzag();
+    if (out.len == 0) return t.at;
+    out[0] = v;
+    var i: usize = 1;
+    while (i < out.len) {
+        const least = try t.zigzag();
+        const widths = try t.bytes(minis);
+        for (widths) |width| {
+            if (i == out.len) break;
+            if (width > 64) return error.Damaged;
+            const packed_ = try t.bytes(size / 8 * @as(usize, width));
+            const n = @min(size, out.len - i);
+            for (out[i..][0..n], 0..) |*o, k| {
+                v = v +% least +% @as(i64, @bitCast(bitsAt(packed_, k * width, @intCast(width))));
+                o.* = v;
+            }
+            i += n;
+        }
+    }
+    return t.at;
+}
+
+/// Runs of one value, mixed with packed ones.
+fn hybrid(data: []const u8, width: u6, out: []u32) error{Damaged}!void {
+    var t: Thrift = .{ .data = data };
+    var i: usize = 0;
+    while (i < out.len) {
+        const head = try t.varint();
+        if (head >> 1 == 0) return error.Damaged;
+        if (head & 1 == 0) {
+            const bytes = try t.bytes((@as(usize, width) + 7) / 8);
+            var v: u32 = 0;
+            for (bytes, 0..) |b, k| v |= @as(u32, b) << @intCast(8 * k);
+            const n: usize = @intCast(@min(head >> 1, out.len - i));
+            @memset(out[i..][0..n], v);
+            i += n;
+            continue;
+        }
+        const n: usize = @intCast(@min(std.math.mul(u64, head >> 1, 8) catch return error.Damaged, out.len - i));
+        // The last run can end early.
+        const size = @min(std.math.mul(u64, head >> 1, width) catch return error.Damaged, data.len - t.at);
+        const bytes = try t.bytes(size);
+        if (n * width > bytes.len * 8) return error.Damaged;
+        const to = out[i..][0..n];
+        i += n;
+        if (width == 0) {
+            @memset(to, 0);
+            continue;
+        }
+        const mask: u64 = (@as(u64, 1) << width) - 1;
+        if (width <= 25) {
+            const done = switch (width) {
+                inline 1...25 => |w| unpackMany(w, bytes, to),
+                else => unreachable,
+            };
+            for (to[done..], done..) |*o, k| o.* = @intCast(bitsAt(bytes, k * width, width));
+            continue;
+        }
+        // As long as 8 bytes can be read at once.
+        const quick = if (bytes.len < 8) 0 else @min(n, (bytes.len - 8) * 8 / width);
+        for (to[0..quick], 0..) |*o, k| {
+            const at = k * width;
+            o.* = @intCast(std.mem.readInt(u64, bytes[at / 8 ..][0..8], .little) >> @intCast(at % 8) & mask);
+        }
+        for (to[quick..], quick..) |*o, k| o.* = @intCast(bitsAt(bytes, k * width, width));
+    }
+}
+
+/// Unpacks 8 at a time while there are 32 bytes to read. Returns how many.
+fn unpackMany(comptime width: comptime_int, bytes: []const u8, out: []u32) usize {
+    // Each integer lies within 4 bytes, which one shuffle puts into its place.
+    const mask: [32]i32 = comptime mask: {
+        var m: [32]i32 = undefined;
+        for (0..8) |i| for (0..4) |b| {
+            m[i * 4 + b] = i * width / 8 + b;
+        };
+        break :mask m;
+    };
+    const shifts: @Vector(8, u5) = comptime shifts: {
+        var s: [8]u5 = undefined;
+        for (0..8) |i| s[i] = i * width % 8;
+        break :shifts s;
+    };
+    const ones: @Vector(8, u32) = @splat((1 << width) - 1);
+    var i: usize = 0;
+    var at: usize = 0;
+    while (i + 8 <= out.len and at + 32 <= bytes.len) : (i += 8) {
+        const raw: @Vector(32, u8) = bytes[at..][0..32].*;
+        const v: @Vector(8, u32) = @bitCast(@shuffle(u8, raw, undefined, mask));
+        out[i..][0..8].* = v >> shifts & ones;
+        at += width;
+    }
+    return i;
+}
+
+test unpackMany {
+    var random: std.Random.DefaultPrng = .init(4);
+    var bytes: [400]u8 = undefined;
+    random.random().bytes(&bytes);
+    inline for (1..26) |width| {
+        var out: [100]u32 = undefined;
+        for (out[0..unpackMany(width, &bytes, &out)], 0..) |v, i| try testing.expectEqual(bitsAt(&bytes, i * width, width), v);
+    }
+}
+
+/// One bit per row, 0 for NULL. Returns how many rows are not NULL.
+fn readLevels(data: []const u8, n: usize, bits: []u64) error{Damaged}!usize {
+    @memset(bits, 0);
+    var t: Thrift = .{ .data = data };
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i < n) {
+        const head = try t.varint();
+        if (head >> 1 == 0) return error.Damaged;
+        if (head & 1 == 0) {
+            const v = try t.byte();
+            if (v > 1) return error.Damaged;
+            const run: usize = @intCast(@min(head >> 1, n - i));
+            if (v == 1) {
+                count += run;
+                const end = i + run;
+                while (i < end and i % 64 != 0) : (i += 1) table.setBit(bits, i);
+                while (i + 64 <= end) : (i += 64) bits[i / 64] = std.math.maxInt(u64);
+                while (i < end) : (i += 1) table.setBit(bits, i);
+            } else i += run;
+            continue;
+        }
+        const bytes = try t.bytes(@min(head >> 1, (n - i + 7) / 8));
+        for (bytes) |b| {
+            const k = @min(8, n - i);
+            const v = b & @as(u8, @truncate((@as(u16, 1) << @intCast(k)) - 1));
+            count += @popCount(v);
+            bits[i / 64] |= @as(u64, v) << @intCast(i % 64);
+            if (i % 64 > 56 and i / 64 + 1 < bits.len) bits[i / 64 + 1] |= @as(u64, v) >> @intCast(64 - i % 64);
+            i += k;
+        }
+    }
+    return count;
+}
+
+const testing = std.testing;
+const fixtures = [_][]const u8{ @embedFile("testdata/zstd.parquet"), @embedFile("testdata/snappy.parquet"), @embedFile("testdata/gzip.parquet"), @embedFile("testdata/lz4.parquet"), @embedFile("testdata/none.parquet") };
+
+/// Reads all columns of a file, and gives back a hash of their values.
+fn readAll(gpa: Allocator, data: []const u8, threads: usize, diag: *Diagnostic) Error!u64 {
+    const pool = try Pool.create(gpa, testing.io, threads);
+    defer pool.destroy();
+    const f = try File.open(gpa, .{ .text = data }, "test", diag);
+    defer f.close();
+    var t = try f.makeTable(gpa);
+    defer t.deinit(gpa);
+    var hash: std.hash.Wyhash = .init(0);
+    for (t.columns) |*c| {
+        try f.load(c, c.parquet.?.leaf, pool, diag);
+        hash.update(c.name);
+        for (0..t.rows) |i| {
+            if (c.valid) |v| if (!table.getBit(v, i)) {
+                hash.update("NULL");
+                continue;
+            };
+            const v: i64 = switch (c.values) {
+                inline else => |items| items[i],
+            };
+            std.debug.assert(v >= c.min and v <= c.max);
+            if (c.type.kind == .varchar) hash.update(c.allTexts()[@intCast(v)]) else hash.update(std.mem.asBytes(&v));
+        }
+    }
+    return hash.final();
+}
+
+test "every codec and encoding gives the same values" {
+    var diag: Diagnostic = .{};
+    const first = try readAll(testing.allocator, fixtures[0], 1, &diag);
+    for (fixtures) |data| for ([_]usize{ 1, 3 }) |threads| try testing.expectEqual(first, try readAll(testing.allocator, data, threads, &diag));
+}
+
+test "damaged Parquet files do not crash" {
+    var random: std.Random.DefaultPrng = .init(5);
+    const r = random.random();
+    for (fixtures) |data| {
+        const copy = try testing.allocator.dupe(u8, data);
+        defer testing.allocator.free(copy);
+        for (0..300) |round| {
+            @memcpy(copy, data);
+            // Half of them only in the footer, where most of the structure is.
+            const from = if (round % 2 == 0) 0 else data.len - 8 - std.mem.readInt(u32, data[data.len - 8 ..][0..4], .little);
+            for (0..r.intRangeAtMost(usize, 1, 3)) |_| copy[r.intRangeLessThan(usize, from, data.len)] = r.int(u8);
+            var diag: Diagnostic = .{};
+            _ = readAll(testing.allocator, copy, 1, &diag) catch |e| switch (e) {
+                error.Sql, error.OutOfMemory => continue,
+            };
+        }
+        for ([_]usize{ 0, 4, 11, 12, data.len / 2, data.len - 1 }) |n| {
+            var diag: Diagnostic = .{};
+            try testing.expectError(error.Sql, readAll(testing.allocator, data[0..n], 1, &diag));
+        }
+    }
+}
+
+test "running out of memory while reading a Parquet file leaks nothing" {
+    const Case = struct {
+        fn once(gpa: Allocator, data: []const u8) !void {
+            var diag: Diagnostic = .{};
+            _ = try readAll(gpa, data, 1, &diag);
+        }
+    };
+    for (fixtures[0..2]) |data| try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{data});
+}
