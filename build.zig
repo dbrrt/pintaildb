@@ -19,6 +19,11 @@ pub fn build(b: *std.Build) void {
     }) });
     b.installArtifact(exe);
 
+    const run = b.addRunArtifact(exe);
+    run.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run.addArgs(args);
+    b.step("run", "Run the command line program").dependOn(&run.step);
+
     const tests = b.addTest(.{ .root_module = pintaildb, .filters = filters });
     b.step("test", "Run the test suite").dependOn(&b.addRunArtifact(tests).step);
 }

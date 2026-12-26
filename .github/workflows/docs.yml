@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # The home page is https://dbrrt.github.io/pintaildb/, and the docs are in /docs/ below it.
+      # The home page is https://dbrrt.github.io/scaupdb/, and the docs are in /docs/ below it.
       - run: cp -r site public
       - uses: dbrrt/openmint@v0.1.1
         with:
@@ -27,7 +27,7 @@ jobs:
             validate
             broken-links --check-anchors
           out: public/docs
-          base-path: /pintaildb/docs
+          base-path: /scaupdb/docs
       # Pages reads 404.html only at the top of the site.
       - run: cp public/docs/404.html public/404.html
       - if: github.ref == 'refs/heads/main'

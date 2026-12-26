@@ -31,7 +31,7 @@ In the three large tables, each column of numbers, dates or strings that repeat 
 
 ## All 22 TPC-H queries
 
-The queries are unchanged and use all 8 tables. The [home page](https://dbrrt.github.io/pintaildb/#benchmark) replays them, also on 1 thread.
+The queries are unchanged and use all 8 tables. The [home page](https://dbrrt.github.io/scaupdb/#benchmark) replays them, also on 1 thread.
 
 ![Bars with the time of each of the 22 TPC-H queries, next to that of DuckDB](/benchmark.svg)
 
@@ -143,4 +143,4 @@ uv run bench/run.py --against path/to/pintaildb  # against another build
 | `--record <file>` | | Saves the raw times. Needs an idle machine and a clean commit |
 | `--ratchet <file>` | | Fails when a measurement won in that file is no longer won |
 
-The queries are in [`bench/run.py`](https://github.com/dbrrt/pintaildb/blob/main/bench/run.py).
+The queries are in [`bench/run.py`](https://github.com/dbrrt/scaupdb/blob/main/bench/run.py).

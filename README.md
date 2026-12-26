@@ -11,9 +11,8 @@ It is young. It answers all 22 queries of TPC-H and all 99 of TPC-DS, over table
 You need [Zig 0.16.0](https://ziglang.org/download/).
 
 ```sh
-zig build -Doptimize=ReleaseFast
 printf 'city,sold,price\nBern,3,1.50\nBasel,1,2.25\nBern,2,0.80\n' > sales.csv
-./zig-out/bin/pintaildb -c "
+zig build run -Doptimize=ReleaseFast -- -c "
   SELECT city, count(*) AS n, sum(sold * price) AS revenue
   FROM 'sales.csv' GROUP BY city ORDER BY revenue DESC"
 ```
@@ -28,15 +27,11 @@ Not yet: transactions, Parquet, and compression of texts in the database file. W
 
 ## Use it from Zig
 
-```sh
-zig fetch --save git+https://github.com/dbrrt/pintaildb
-```
-
-[The guide](docs/zig.mdx) has a complete program.
+It is a module that you add to your build. [The guide](docs/zig.mdx) shows how, with a complete program.
 
 ## Benchmark
 
-<a href="https://dbrrt.github.io/pintaildb/#benchmark"><img src="docs/benchmark.svg" alt="Bars with the time of each of the 22 TPC-H queries, next to that of DuckDB" width="760" /></a>
+<a href="docs/project/benchmark.mdx"><img src="docs/benchmark.svg" alt="Bars with the time of each of the 22 TPC-H queries, next to that of DuckDB" width="760" /></a>
 
 On TPC-H in memory (scale factor 1), each of the 22 queries takes 0.16 to 0.80 of the time of DuckDB 2.0.1, on 1 and on 8 threads. These numbers are provisional, from a laptop in use. On TPC-DS, 3 of the 99 queries were slower than DuckDB and 12 were too close to call.
 
@@ -76,7 +71,7 @@ Milliseconds, and megabytes for peak memory. The DuckDB column after each thread
 
 </details>
 
-[Replay it](https://dbrrt.github.io/pintaildb/#benchmark) with other queries and thread counts. [All results](docs/project/benchmark.mdx), and how to run them yourself.
+[All results](docs/project/benchmark.mdx), and how to run them yourself.
 
 ## More
 

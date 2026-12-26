@@ -8,14 +8,14 @@
   "icons": { "library": "lucide" },
   "logo": { "light": "/logo/light.svg", "dark": "/logo/dark.svg" },
   "favicon": "/logo.svg",
-  "seo": { "metatags": { "canonical": "https://dbrrt.github.io/pintaildb/docs" } },
+  "seo": { "metatags": { "canonical": "https://dbrrt.github.io/scaupdb/docs" } },
   "navbar": {
     "links": [
-      { "label": "Home", "href": "https://dbrrt.github.io/pintaildb/" },
-      { "type": "github", "href": "https://github.com/dbrrt/pintaildb" }
+      { "label": "Home", "href": "https://dbrrt.github.io/scaupdb/" },
+      { "type": "github", "href": "https://github.com/dbrrt/scaupdb" }
     ]
   },
-  "footer": { "socials": { "github": "https://github.com/dbrrt/pintaildb" } },
+  "footer": { "socials": { "github": "https://github.com/dbrrt/scaupdb" } },
   "navigation": {
     "groups": [
       { "group": "Getting started", "pages": ["index", "quickstart", "zig"] },
