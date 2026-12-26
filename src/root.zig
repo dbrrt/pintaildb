@@ -3,6 +3,7 @@ const std = @import("std");
 const sql = @import("sql.zig");
 const table = @import("table.zig");
 const exec = @import("exec.zig");
+const csv = @import("csv.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Result = exec.Result;
@@ -28,10 +29,14 @@ pub const Database = struct {
             .create_table => |c| try db.createTable(c.name, c.columns),
             .copy => |c| {
                 const t = try db.find(c.name);
-                const text = std.Io.Dir.cwd().readFileAlloc(db.io, c.path, db.gpa, .unlimited) catch |e|
+                if (std.ascii.isAlphanumeric(c.delimiter) or std.mem.indexOfScalar(u8, "-.\"\r\n", c.delimiter) != null)
+                    return db.diag.fail("this delimiter is not supported", .{});
+                const file = std.Io.Dir.cwd().openFile(db.io, c.path, .{}) catch |e|
+                    return db.diag.fail("cannot open {s}: {s}", .{ c.path, @errorName(e) });
+                defer file.close(db.io);
+                const size = file.length(db.io) catch |e|
                     return db.diag.fail("cannot read {s}: {s}", .{ c.path, @errorName(e) });
-                defer db.gpa.free(text);
-                try db.load(t, text, c.header, c.delimiter);
+                try db.load(t, .{ .file = .{ .io = db.io, .file = file, .size = size } }, .{ .header = c.header, .delimiter = c.delimiter, .threads = db.threads });
             },
             .select => |q| return try exec.select(db.gpa, arena, try db.find(q.from), q, db.threads, &db.diag),
         }
@@ -42,10 +47,11 @@ pub const Database = struct {
         return .init(arena, text, &db.diag);
     }
 
-    fn load(db: *Database, t: *table.Table, text: []const u8, header: bool, delimiter: u8) !void {
-        var bad: table.Table.BadRow = .{};
-        t.appendCsv(db.gpa, text, header, delimiter, &bad) catch |e| switch (e) {
+    fn load(db: *Database, t: *table.Table, source: csv.Source, options: csv.Options) !void {
+        var bad: csv.BadRow = .{};
+        csv.append(db.gpa, t, source, options, &bad) catch |e| switch (e) {
             error.BadValue => return db.diag.fail("line {d}: no valid value for {s}, or too many fields", .{ bad.line, bad.column }),
+            error.ReadFailed => return db.diag.fail("the file could not be read to its end", .{}),
             error.OutOfMemory => return error.OutOfMemory,
         };
     }
@@ -81,14 +87,14 @@ const people =
     "CREATE TABLE t (k VARCHAR, n BIGINT, price DECIMAL(15,2), day DATE);";
 const people_csv = "k,n,price,day\na,1,1.50,2020-01-01\nb,2,-2.25,2020-02-29\na,3,0.05,2021-12-31\n";
 
-fn run(gpa: Allocator, threads: usize, csv: []const u8, query: []const u8, out: *std.Io.Writer) !void {
+fn run(gpa: Allocator, threads: usize, data: []const u8, query: []const u8, out: *std.Io.Writer) !void {
     var db: Database = .{ .gpa = gpa, .io = testing.io, .threads = threads };
     defer db.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var p = try db.parser(arena.allocator(), people);
     _ = try db.execute(arena.allocator(), (try p.next()).?);
-    try db.load(&db.tables.items[0], csv, true, ',');
+    try db.load(&db.tables.items[0], .{ .text = data }, .{ .header = true, .delimiter = ',', .threads = threads, .block_size = if (threads == 1) 7 else 1 << 16 });
     p = db.parser(arena.allocator(), query) catch |e| return explain(&db, e, out);
     const statement = p.next() catch |e| return explain(&db, e, out);
     const result = db.execute(arena.allocator(), statement.?) catch |e| return explain(&db, e, out);
@@ -141,9 +147,11 @@ test "damaged rows change nothing" {
     const t = &db.tables.items[0];
     for ([_][]const u8{ "a,1,1.5", "a,1,1.5,2020-01-01,x", "a,,1.5,2020-01-01", "a,1,1.555,2020-01-01", "\"a\",1,1.5,2020-01-01", "a,1,1,2020-02-30" }) |row| {
         const text = try std.fmt.allocPrint(arena.allocator(), "a,1,1.5,2020-01-01\n{s}\n", .{row});
-        try testing.expectError(error.Sql, db.load(t, text, false, ','));
-        try testing.expect(std.mem.startsWith(u8, db.diag.message, "line 2:"));
-        for (t.columns) |c| try testing.expectEqual(0, c.values.items.len);
+        for ([_]usize{ 1, 5, 19, 20, 1000 }) |block_size| {
+            try testing.expectError(error.Sql, db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .block_size = block_size }));
+            try testing.expect(std.mem.startsWith(u8, db.diag.message, "line 2:"));
+            try testing.expectEqual(0, t.rows);
+        }
     }
 }
 
@@ -152,15 +160,15 @@ test "threads agree with a plain loop" {
     defer arena.deinit();
     const a = arena.allocator();
     var random: std.Random.DefaultPrng = .init(1);
-    var csv: std.Io.Writer.Allocating = .init(a);
-    try csv.writer.writeAll("k,n,price,day\n");
+    var data: std.Io.Writer.Allocating = .init(a);
+    try data.writer.writeAll("k,n,price,day\n");
     const groups = 5000;
     var counts: [groups]i64 = @splat(0);
     var sums: [groups]i64 = @splat(0);
     for (0..200_001) |_| {
         const n = random.random().uintLessThan(usize, groups);
         const cents = random.random().intRangeAtMost(i64, 0, 100_000);
-        try csv.writer.print("x,{d},{d}.{d:0>2},2020-01-01\n", .{ n, @as(u64, @intCast(cents)) / 100, @as(u64, @intCast(cents)) % 100 });
+        try data.writer.print("x,{d},{d}.{d:0>2},2020-01-01\n", .{ n, @as(u64, @intCast(cents)) / 100, @as(u64, @intCast(cents)) % 100 });
         if (cents < 70_000) {
             counts[n] += 1;
             sums[n] += cents;
@@ -172,9 +180,65 @@ test "threads agree with a plain loop" {
         try expected.writer.print("{d},{d},{d}.{d:0>2}\n", .{ n, c, @as(u64, @intCast(s)) / 100, @as(u64, @intCast(s)) % 100 });
     for ([_]usize{ 1, 4 }) |threads| {
         var out: std.Io.Writer.Allocating = .init(a);
-        try run(testing.allocator, threads, csv.written(), "SELECT n, count(*) AS c, sum(price) AS s FROM t WHERE price < 700 GROUP BY n ORDER BY n", &out.writer);
+        try run(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c, sum(price) AS s FROM t WHERE price < 700 GROUP BY n ORDER BY n", &out.writer);
         try testing.expectEqualStrings(expected.written(), out.written());
     }
+}
+
+test "lines are found in blocks of any size" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "\n", "\r\n" }) |newline| for ([_]bool{ true, false }) |ends| {
+        const text = try std.mem.concat(a, u8, &.{ "k,n,price,day", newline, "a,-9223372036854775808,-0.5,2020-01-01", newline, ",9223372036854775807,1234567890123.45,1969-12-31", newline, "long string,0,0,2020-01-01", if (ends) newline else "" });
+        for (1..text.len + 2) |block_size| {
+            var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = 1 + block_size % 3 };
+            defer db.deinit();
+            var p = try db.parser(a, people ++ "SELECT k, sum(n) AS n, sum(price) AS p, min(day) AS d FROM t GROUP BY k ORDER BY k");
+            _ = try db.execute(a, (try p.next()).?);
+            // A second load widens what the first one stored.
+            try db.load(&db.tables.items[0], .{ .text = "a,1,0,2020-01-02\n" }, .{ .header = false, .delimiter = ',' });
+            try db.load(&db.tables.items[0], .{ .text = text }, .{ .header = true, .delimiter = ',', .threads = db.threads, .block_size = block_size });
+            var out: std.Io.Writer.Allocating = .init(a);
+            const result = try db.execute(a, (try p.next()).?);
+            try result.?.writeCsv(&out.writer);
+            try testing.expectEqualStrings("k,n,p,d\n,9223372036854775807,1234567890123.45,1969-12-31\na,-9223372036854775807,-0.50,2020-01-01\nlong string,0,0.00,2020-01-01\n", out.written());
+        }
+    };
+}
+
+test "sparse keys, negative keys and several keys" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Factor 1 is addressed directly, and the other one goes through the hash table.
+    for ([_]i64{ 1, 1_000_000_007 }) |factor| {
+        var data: std.Io.Writer.Allocating = .init(a);
+        try data.writer.writeAll("k,n,price,day\n");
+        const rows = 300_000;
+        for (0..rows) |i| try data.writer.print("{s},{d},{d},2020-01-0{d}\n", .{
+            if (i % 2 == 0) "even" else "odd", (@as(i64, @intCast(i % 3000)) - 1500) * factor, i % 7, 1 + i % 2,
+        });
+        for ([_]usize{ 1, 5 }) |threads| {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try run(testing.allocator, threads, data.written(), "SELECT k, n, day, count(*) AS c, max(price) AS m, min(price) AS l, avg(price) AS a FROM t GROUP BY n, day, k ORDER BY n, k LIMIT 2", &out.writer);
+            const expected = try std.fmt.allocPrint(a, "k,n,day,c,m,l,a\neven,{d},2020-01-01,100,6.00,0.00,", .{-1500 * factor});
+            try testing.expect(std.mem.startsWith(u8, out.written(), expected));
+            out.clearRetainingCapacity();
+            try run(testing.allocator, threads, data.written(), "SELECT n, day, count(*) AS c FROM t GROUP BY n, day", &out.writer);
+            try testing.expectEqual(3001, std.mem.count(u8, out.written(), "\n"));
+            try testing.expectEqual(3000, std.mem.count(u8, out.written(), ",100\n"));
+        }
+    }
+}
+
+test "conditions decided by the range of a column" {
+    try expectQuery("SELECT count(*) AS c FROM t WHERE n < 100 AND n >= 1", "c\n3\n");
+    try expectQuery("SELECT count(*) AS c FROM t WHERE n > 3 OR price < -2.25", "c\n0\n");
+    try expectQuery("SELECT count(*) AS c FROM t WHERE 2 <= n AND n <> 1000", "c\n2\n");
+    try expectQuery("SELECT count(*) AS c FROM t WHERE 1 = 2", "c\n0\n");
+    try expectQuery("SELECT count(*) AS c FROM t WHERE n * 9223372036854775807 > 0 OR n > 0", "a value does not fit in 64 bits");
+    try expectQuery("SELECT k, count(*) AS c FROM t GROUP BY k LIMIT 0", "k,c\n");
 }
 
 test "running out of memory leaks nothing" {
@@ -205,4 +269,5 @@ test "damaged queries do not crash" {
 
 test {
     _ = table;
+    _ = csv;
 }

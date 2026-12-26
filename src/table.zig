@@ -10,45 +10,75 @@ pub const Type = struct {
     precision: u8 = 18,
 };
 
-/// Every type is stored as i64: decimals as scaled integers, dates as days since
-/// 1970-01-01, and strings as positions in `dictionary`.
+/// Integers in the narrowest width that holds all of them.
+pub const Values = union(enum) {
+    w8: []i8,
+    w16: []i16,
+    w32: []i32,
+    w64: []i64,
+
+    pub const empty: Values = .{ .w8 = &.{} };
+
+    /// Memory for `n` integers between `min` and `max`.
+    pub fn alloc(gpa: Allocator, n: usize, min: i64, max: i64) Allocator.Error!Values {
+        inline for (.{ .{ "w8", i8 }, .{ "w16", i16 }, .{ "w32", i32 } }) |w| {
+            if (min >= std.math.minInt(w[1]) and max <= std.math.maxInt(w[1]))
+                return @unionInit(Values, w[0], try gpa.alloc(w[1], n));
+        }
+        return .{ .w64 = try gpa.alloc(i64, n) };
+    }
+
+    pub fn free(v: Values, gpa: Allocator) void {
+        switch (v) {
+            inline else => |items| gpa.free(items),
+        }
+    }
+
+    /// Copies all of `from` to position `at`. The values must fit.
+    pub fn copyFrom(v: Values, at: usize, from: Values) void {
+        switch (v) {
+            inline else => |to| switch (from) {
+                inline else => |items| for (to[at..][0..items.len], items) |*t, x| {
+                    t.* = @intCast(x);
+                },
+            },
+        }
+    }
+};
+
+/// Every type is stored as integers: decimals scaled, dates as days since 1970-01-01,
+/// and strings as positions in `dictionary`.
 pub const Column = struct {
     name: []const u8,
     type: Type,
-    values: std.ArrayList(i64) = .empty,
-    dictionary: std.StringArrayHashMapUnmanaged(void) = .empty,
+    values: Values = .empty,
+    /// The smallest and largest value. Meaningless while the table has no rows.
+    min: i64 = 0,
+    max: i64 = 0,
+    dictionary: Dictionary = .empty,
 
     fn deinit(c: *Column, gpa: Allocator) void {
-        for (c.dictionary.keys()) |key| gpa.free(key);
-        c.dictionary.deinit(gpa);
-        c.values.deinit(gpa);
+        freeDictionary(&c.dictionary, gpa);
+        c.values.free(gpa);
         gpa.free(c.name);
     }
-
-    fn append(c: *Column, gpa: Allocator, field: []const u8) !void {
-        const value: i64 = switch (c.type.kind) {
-            .bigint => std.fmt.parseInt(i64, field, 10) catch return error.BadValue,
-            .date => parseDate(field) orelse return error.BadValue,
-            .decimal => value: {
-                const d = parseDecimal(field) orelse return error.BadValue;
-                if (d.scale > c.type.scale) return error.BadValue;
-                const scaled = std.math.mul(i64, d.value, pow10(c.type.scale - d.scale)) catch return error.BadValue;
-                if (@abs(scaled) >= @abs(pow10(c.type.precision))) return error.BadValue;
-                break :value scaled;
-            },
-            .varchar => code: {
-                if (field.len > 0 and field[0] == '"') return error.BadValue;
-                if (c.dictionary.getIndex(field)) |code| break :code @intCast(code);
-                const owned = try gpa.dupe(u8, field);
-                errdefer gpa.free(owned);
-                try c.dictionary.putNoClobber(gpa, owned, {});
-                break :code @intCast(c.dictionary.count() - 1);
-            },
-            .boolean, .double => unreachable, // not types of a table
-        };
-        try c.values.append(gpa, value);
-    }
 };
+
+/// The keys own their text.
+pub const Dictionary = std.StringArrayHashMapUnmanaged(void);
+
+pub fn freeDictionary(d: *Dictionary, gpa: Allocator) void {
+    for (d.keys()) |key| gpa.free(key);
+    d.deinit(gpa);
+}
+
+pub fn intern(d: *Dictionary, gpa: Allocator, text: []const u8) Allocator.Error!i64 {
+    if (d.getIndex(text)) |code| return @intCast(code);
+    const owned = try gpa.dupe(u8, text);
+    errdefer gpa.free(owned);
+    try d.putNoClobber(gpa, owned, {});
+    return @intCast(d.count() - 1);
+}
 
 pub const Table = struct {
     name: []const u8,
@@ -65,31 +95,19 @@ pub const Table = struct {
         for (t.columns, 0..) |c, i| if (std.ascii.eqlIgnoreCase(c.name, name)) return i;
         return null;
     }
-
-    pub const BadRow = struct { line: usize = 0, column: []const u8 = "" };
-
-    /// Appends all rows of `text`, or none of them when one is damaged.
-    pub fn appendCsv(t: *Table, gpa: Allocator, text: []const u8, header: bool, delimiter: u8, bad: *BadRow) !void {
-        errdefer for (t.columns) |*c| c.values.shrinkRetainingCapacity(t.rows);
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var line_number: usize = 0;
-        var rows = t.rows;
-        while (lines.next()) |raw| {
-            line_number += 1;
-            if (header and line_number == 1) continue;
-            if (raw.len == 0 and lines.peek() == null) break;
-            const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
-            var fields = std.mem.splitScalar(u8, line, delimiter);
-            for (t.columns) |*c| {
-                bad.* = .{ .line = line_number, .column = c.name };
-                try c.append(gpa, fields.next() orelse return error.BadValue);
-            }
-            if (fields.next() != null) return error.BadValue;
-            rows += 1;
-        }
-        t.rows = rows;
-    }
 };
+
+/// Runs `work` on every item, each on a thread of its own as far as threads can be had.
+pub fn parallel(comptime T: type, items: []T, comptime work: fn (*T) void) void {
+    var threads: [256]?std.Thread = @splat(null);
+    const extra = @min(items.len, threads.len + 1) -| 1;
+    for (threads[0..extra], items[items.len - extra ..]) |*thread, *item|
+        thread.* = std.Thread.spawn(.{}, work, .{item}) catch null;
+    for (items[0 .. items.len - extra]) |*item| work(item);
+    for (threads[0..extra], items[items.len - extra ..]) |thread, *item| {
+        if (thread) |t| t.join() else work(item);
+    }
+}
 
 pub fn pow10(n: u8) i64 {
     var result: i64 = 1;
