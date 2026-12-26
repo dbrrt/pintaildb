@@ -26,4 +26,18 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = scaupdb, .filters = filters });
     b.step("test", "Run the test suite").dependOn(&b.addRunArtifact(tests).step);
+
+    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const probe = b.addExecutable(.{
+        .name = "probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wasm/probe.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    probe.entry = .disabled;
+    probe.rdynamic = true;
+    const install_probe = b.addInstallArtifact(probe, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } });
+    b.step("wasm-probe", "Build the browser probe that returns 42").dependOn(&install_probe.step);
 }

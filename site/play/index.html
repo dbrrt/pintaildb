@@ -29,6 +29,7 @@
   <h1>DuckDB in the browser</h1>
   <p class="lead">This shell runs DuckDB-Wasm 1.32.0 in the page. Queries and files stay on this machine. scaupdb is not in this shell yet.</p>
   <p id="status" class="status" role="status">Loading DuckDB…</p>
+  <p id="probe" class="status" role="status">Loading the scaupdb probe…</p>
   <p class="samples" aria-label="Sample queries">
     <button type="button" data-sql="SELECT 42 AS answer">Answer</button>
     <button type="button" data-sql="SELECT city, sum(sold * price) AS revenue FROM sales GROUP BY city ORDER BY revenue DESC">Sales</button>

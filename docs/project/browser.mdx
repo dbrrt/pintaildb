@@ -1,0 +1,27 @@
+---
+title: Browser
+description: What the website shell can run, and why scaupdb is not in it yet.
+icon: globe
+---
+
+The [playground](https://dbrrt.github.io/scaupdb/play/) runs DuckDB-Wasm 1.32.0. It does not run scaupdb.
+
+## Why the engine is not in the browser yet
+
+scaupdb is written for a native process. Three parts block a browser build today.
+
+| Blocker | What the engine does | What the browser needs |
+| --- | --- | --- |
+| Threads | A query starts a pool with `std.Thread`, and GitHub Pages cannot isolate the page for Wasm threads | A single-thread build that never spawns |
+| Files | `FROM 'sales.csv'`, Parquet, `ATTACH` and `COPY` open paths with `std.Io` | Bytes that the page already has, with no host filesystem |
+| `std.Io` | The database takes an `std.Io` for files, time and the thread pool | An `Io` that works on `wasm32`, where the native `Io.Threaded` does not compile for freestanding |
+
+The engine also stores some indexes as `u64` and uses them as `usize`. That compiles on 64-bit hosts. `wasm32` has a 32-bit `usize`, so those indexes have to be cast before the library can build.
+
+A `wasm32-freestanding` probe that only returns 42 does load in the playground. That probe is not the engine.
+
+## What the DuckDB shell does not do
+
+The shell is DuckDB, so its SQL is not the [scaupdb limits](/reference/limits). It has no scaupdb database file, no `--threads`, and no command line. Uploaded files stay in the page. The pinned script comes from jsDelivr.
+
+The later [browser waves](/project/waves) add a scaupdb module beside DuckDB, once the blockers above are gone.

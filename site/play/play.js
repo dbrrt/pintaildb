@@ -265,8 +265,26 @@ window.addEventListener("hashchange", () => {
   restoreSql();
 });
 
+async function loadProbe() {
+  const probeEl = document.querySelector("#probe");
+  try {
+    const bytes = await fetch("probe.wasm").then((response) => {
+      if (!response.ok) throw new Error("The probe module is missing.");
+      return response.arrayBuffer();
+    });
+    const { instance } = await WebAssembly.instantiate(bytes);
+    const answer = instance.exports.answer();
+    probeEl.textContent = answer === 42
+      ? "The scaupdb probe returned 42. The engine is not in this shell yet."
+      : `The scaupdb probe returned ${answer}.`;
+  } catch (err) {
+    probeEl.textContent = err && err.message ? err.message : String(err);
+  }
+}
+
 restoreSql();
 drawHistory();
+loadProbe();
 start().catch((err) => {
   retryBtn.hidden = false;
   runBtn.disabled = true;

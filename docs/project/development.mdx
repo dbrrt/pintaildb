@@ -34,7 +34,7 @@ Features are built with [Spec Kit](https://github.com/github/spec-kit). The file
 
 ## This site
 
-The home page is `site/`, plain HTML and CSS without a build step. These pages are in `docs/`, and [OpenMint](https://github.com/dbrrt/openmint) builds them. The next browser work is on [Browser waves](/project/waves). DuckDB may run in that shell. It stays out of the engine.
+The home page is `site/`, plain HTML and CSS without a build step. These pages are in `docs/`, and [OpenMint](https://github.com/dbrrt/openmint) builds them. The next browser work is on [Browser waves](/project/waves). DuckDB may run in that shell. It stays out of the engine. `zig build wasm-probe` writes the probe that the playground loads, and `python3 test/browser.py` checks that the shell returns 42.
 
 ```sh
 omint dev docs                           # preview on localhost:3000

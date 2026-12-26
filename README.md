@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="#-try-it-in-a-minute"><b>🚀 Try it</b></a> ·
+  <a href="https://dbrrt.github.io/scaupdb/play/"><b>▶ Playground</b></a> ·
   <a href="https://dbrrt.github.io/scaupdb/#benchmark"><b>🏁 Watch the race</b></a> ·
   <a href="https://dbrrt.github.io/scaupdb/docs/"><b>📖 Docs</b></a> ·
   <a href="https://github.com/dbrrt/scaupdb/issues"><b>💬 Feedback</b></a>
