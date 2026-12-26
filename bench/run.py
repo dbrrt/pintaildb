@@ -202,6 +202,16 @@ def check(queries, ours, theirs):
         sys.exit(f"pintaildb printed rows that DuckDB does not have: {rows[:3]}")
 
 
+def alike(ours, theirs):
+    """Whether two builds printed the same. Threads add doubles in any order, which can change the last digit."""
+    def close(x, y):
+        try:
+            return x == y or math.isclose(float(x), float(y), rel_tol=1e-9)
+        except ValueError:
+            return False
+    return len(ours) == len(theirs) and all(len(x) == len(y) and all(map(close, x, y)) for x, y in zip(ours, theirs))
+
+
 def lineitem(sf):
     """The SQL that loads the 9 columns of lineitem that the small suite needs."""
     data = ROOT / "bench" / "data"
@@ -255,7 +265,7 @@ def main():
                     lambda: run_pintaildb(a.against, script, threads, a.runs) if a.against else run_duckdb(a.suite, script, threads, a.runs, a.only)]
             order = (0, 1) if turn % 2 == 0 else (1, 0)
             done = {i: runs[i]() for i in order}
-            if a.against and done[0]["rows"] != done[1]["rows"]:
+            if a.against and not alike(done[0]["rows"], done[1]["rows"]):
                 sys.exit("the two binaries give different results")
             if not a.against:
                 check(queries, done[0], done[1])

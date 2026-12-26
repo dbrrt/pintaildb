@@ -412,6 +412,98 @@ class Maker:
             return f"SELECT {', '.join(columns)} FROM {source}{tail} ORDER BY {order} LIMIT {r.randint(0, 30)}"
         return f"SELECT {', '.join(columns)} FROM {source}{tail}"
 
+    def filter(self, alias, depth=1):
+        """A condition on the columns n0, n1 and s0 of a subquery."""
+        r = self.r
+        if depth and r.random() < 0.3:
+            return f"({self.filter(alias, 0)} {r.choice(['AND', 'OR'])} {self.filter(alias, 0)})"
+        n, op = f"{alias}.{r.choice(['n0', 'n0', 'n1'])}", r.choice(["=", "<>", "<", "<=", ">", ">="])
+        return r.choice([
+            f"{n} {op} {r.randint(-3, 7)}", f"{n} {op} {r.randint(-3, 7)}", f"{n} BETWEEN {r.randint(-3, 2)} AND 1 + {r.randint(2, 9)}",
+            f"{n} IN (1, 2, {r.choice(['3', 'NULL'])})", f"{alias}.s0 {op} '{r.choice(['a', 'ab', 'b', ''])}'", f"{alias}.s0 LIKE '{r.choice(['a%', '%b%'])}'",
+            f"{n} IS {r.choice(['', 'NOT '])}NULL", f"coalesce({n}, 1) {op} 2", f"{alias}.n0 {op} {alias}.n1"])
+
+    def part(self, depth=1):
+        """A subquery with the columns n0, n1 and s0."""
+        r = self.r
+        k = r.random()
+        if depth and k < 0.25:
+            return f"{self.part(0)} {r.choice(['UNION ALL', 'UNION ALL', 'UNION', 'EXCEPT', 'INTERSECT'])} {self.part(0)}"
+        if depth and k < 0.35:
+            return f"SELECT n0, n1, s0 FROM ({self.part(0)}) i WHERE {self.filter('i')}"
+        tables = [("t0", r.choice("tuv"))]
+        source = f"{tables[0][1]} t0"
+        if r.random() < 0.5:
+            tables.append(("t1", r.choice("uv")))
+            source += f"{r.choice([' JOIN', ' LEFT JOIN', ' FULL JOIN'])} {tables[1][1]} t1 ON {self.column('number', tables[:1])} = {self.column('number', tables[1:])}"
+        where = f" WHERE {self.condition(tables, 1)}" if r.random() < 0.5 else ""
+        n0 = self.column("number", tables) if r.random() < 0.85 else r.choice(["1", "2"])
+        n1, s0 = self.number(tables, 1), self.column("text", tables) if r.random() < 0.8 else r.choice(["'a'", "'b'"])
+        if k < 0.6:
+            f = r.choice([f"count({n1})", f"sum({n1})", f"max({n1})", "count(*)"])
+            by = r.choice([f"{n0}, {s0}", "1, 3", "ALL", "n0, s0"]) if n0 not in "12" and s0[0] != "'" else "1, 3"
+            return f"SELECT {n0} AS n0, {f} AS n1, {s0} AS s0 FROM {source}{where} GROUP BY {by}"
+        if k < 0.65:
+            return f"SELECT max({n0}) AS n0, count(*) AS n1, min({s0}) AS s0 FROM {source}{where}"
+        if k < 0.7:
+            return f"SELECT DISTINCT {n0} AS n0, {n1} AS n1, {s0} AS s0 FROM {source}{where}"
+        if depth and k < 0.75:
+            return f"SELECT * FROM (SELECT {n0} AS n0, {n1} AS n1, {s0} AS s0 FROM {source}{where}) l ORDER BY n0, n1, s0 LIMIT {r.randint(0, 40)}"
+        if k < 0.8:
+            return f"SELECT {n0} AS n0, count(*) OVER (PARTITION BY {n0}) AS n1, {s0} AS s0 FROM {source}{where}"
+        return f"SELECT {n0} AS n0, {n1} AS n1, {s0} AS s0 FROM {source}{where}"
+
+    def nested(self):
+        """Conditions on subqueries and WITH, which can move into them."""
+        r = self.r
+        parts = [self.part() for _ in range(r.choice([1, 1, 2]))]
+        named = r.random() < 0.6
+        names = [f"c{i}" for i in range(len(parts))]
+        renamed = r.random() < 0.2
+        def use(alias):
+            i = r.randrange(len(parts))
+            if named:
+                return f"{names[i]} {alias}" + ("(n1, n0, s0)" if r.random() < 0.1 else "")
+            return f"({parts[i]}) {alias}"
+        aliases, source = ["x"], use("x")
+        for alias in ["y", "z"][:r.choice([0, 1, 1, 2])]:
+            join = r.choice(["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", ","])
+            if len(aliases) > 1 and join == ",":
+                join = "JOIN"
+            column = r.choice(["n0", "n0", "n0", "s0"])
+            on = f"{r.choice(aliases)}.{column} = {alias}.{column}"
+            if join != "," and r.random() < 0.3:
+                on += f" AND {self.filter(alias)}"
+            source += f"{join if join == ',' else ' ' + join} {use(alias)}"
+            comma = on if join == "," else None
+            if not comma:
+                source += f" ON {on}"
+            aliases.append(alias)
+        where = [self.filter(r.choice(aliases)) for _ in range(r.choice([0, 1, 1, 2, 3]))]
+        if len(aliases) > 1 and "," in source and " ON " not in source.split(aliases[1])[-1]:
+            where.append(f"{aliases[0]}.n0 = {aliases[1]}.n0")
+        if r.random() < 0.25:
+            inner = r.choice(["w.n0", "DISTINCT w.n0"])
+            where.append(f"x.n0 {r.choice(['', 'NOT '])}IN (SELECT {inner} FROM {use('w')}, {r.choice('uv')} w2 WHERE w.n0 = w2.a AND {self.filter('w')})")
+        if r.random() < 0.2:
+            where.append(f"{r.choice(['', 'NOT '])}EXISTS (SELECT * FROM {use('e')} WHERE e.n0 = x.n0 AND {self.filter('e')})")
+        tail = f" WHERE {' AND '.join(where)}" if where else ""
+        columns = [f"{r.choice(aliases)}.{c}" for c in r.sample(["n0", "n1", "s0"], r.choice([1, 2, 3]))]
+        k = r.random()
+        if k < 0.2:
+            query = f"SELECT count(*) FROM {source}{tail}"
+        elif k < 0.4:
+            query = f"SELECT DISTINCT {', '.join(columns)} FROM {source}{tail}"
+        elif k < 0.5:
+            query = f"SELECT * FROM {source}{tail}"
+        elif k < 0.7:
+            query = f"SELECT {columns[0]}, count(*), max({columns[-1]}) FROM {source}{tail} GROUP BY {columns[0]}"
+        else:
+            query = f"SELECT {', '.join(columns)} FROM {source}{tail}"
+        if not named:
+            return query
+        return "WITH " + ", ".join(f"{n}{'(n0, n1, s0)' if renamed else ''} AS ({p})" for n, p in zip(names, parts)) + " " + query
+
 
 def make_data(folder, seed):
     r = random.Random(seed)
@@ -500,7 +592,7 @@ def main():
         con.execute(load)
         maker = Maker(a.seed)
         jobs = []
-        for query in FIXED + [maker.select() for _ in range(a.random)]:
+        for query in FIXED + [maker.select() for _ in range(a.random)] + [maker.nested() for _ in range(a.random)]:
             try:
                 con.execute("BEGIN")
                 rows = con.execute(query).fetchall()

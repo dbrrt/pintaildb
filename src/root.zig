@@ -543,6 +543,21 @@ test "subqueries" {
     try expectJoin("SELECT id FROM t WHERE a = (SELECT a FROM u)", "a subquery that is a value gave more than one row");
 }
 
+test "conditions and columns of subqueries" {
+    // A condition on what is counted cannot move, one on the key can.
+    try expectQuery("SELECT c FROM (SELECT n, count(*) AS c FROM t GROUP BY n) x WHERE n = 1 AND c > 0", "c\n1\n");
+    // Without its only aggregate, the subquery would have a row for each row.
+    try expectQuery("SELECT count(*) AS c FROM (SELECT 1 AS one, sum(n) AS s FROM t) x", "c\n1\n");
+    // Names that count the columns keep them in place.
+    try expectQuery("WITH c AS (SELECT k, n, n + 1 AS m FROM t WHERE n = 1) SELECT z FROM c AS r(x, y, z)", "z\n2\n");
+    // Two readers with different conditions, and one that has none.
+    try expectQuery("WITH c AS (SELECT n FROM t) SELECT x.n, y.n AS m FROM c x, c y WHERE x.n = 1 AND y.n = 2", "n,m\n1,2\n");
+    try expectQuery("WITH c AS (SELECT n FROM t) SELECT count(*) AS a, (SELECT count(*) FROM c) AS b FROM c x WHERE x.n = 1", "a,b\n1,3\n");
+    // The rows that lose their partner have NULL, and are dropped by the same condition.
+    try expectQuery("SELECT x.n FROM (SELECT n FROM t) x LEFT JOIN (SELECT n FROM t) y ON x.n = y.n WHERE y.n = 2", "n\n2\n");
+    try expectQuery("SELECT count(*) AS c FROM (SELECT n FROM t LIMIT 0) x WHERE n = 1", "c\n0\n");
+}
+
 test "damaged rows change nothing" {
     var db: Database = .{ .gpa = testing.allocator, .io = testing.io };
     defer db.deinit();
@@ -701,8 +716,15 @@ test "running out of memory leaks nothing" {
             var out: std.Io.Writer = .fixed(&buffer);
             try check(gpa, 1, people_csv, "SELECT k, sum(price * n) AS s FROM t WHERE n < 3 GROUP BY k ORDER BY k", &out);
         }
+
+        fn nested(gpa: Allocator) !void {
+            var buffer: [256]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            try check(gpa, 1, people_csv, "WITH c AS (SELECT k, n, price FROM t UNION ALL SELECT k, 1, 0 FROM t) SELECT x.k FROM c x, c y WHERE x.n = y.n AND x.n = 1 ORDER BY x.k", &out);
+        }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, Case.nested, .{});
 }
 
 test "damaged queries do not crash" {
@@ -728,4 +750,5 @@ test {
     _ = csv;
     _ = write;
     _ = @import("sort.zig");
+    _ = @import("rewrite.zig");
 }

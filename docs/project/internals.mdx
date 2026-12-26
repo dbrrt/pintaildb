@@ -16,6 +16,7 @@ flowchart LR
 | --- | --- |
 | `src/root.zig` | `Database`, the public API |
 | `src/sql.zig` | The parser |
+| `src/rewrite.zig` | Changes a query before it is planned, so that subqueries compute only what is read |
 | `src/plan.zig` | The planner, from the syntax tree to pipelines |
 | `src/vector.zig` | Expressions, computed for a vector of rows at a time |
 | `src/run.zig` | Pipelines: scans, joins, groups and sorting |
@@ -48,6 +49,7 @@ A quoted field can hold line breaks. When the first one appears, the load starts
 Planning and running take turns. Subqueries and the small sides of joins run first, and what comes after is planned with their real sizes instead of estimates.
 
 - The largest table of a query is scanned. The others become join tables that it looks up.
+- Conditions on the result of a subquery or of `WITH` also run inside of it, and columns that nobody reads are left out. If `WITH` is read in several places, it keeps the rows that any of them needs.
 - `EXISTS` and `IN` with a subquery become joins.
 - A correlated subquery reads only the keys that the query around it still has.
 - A condition on a string, such as `LIKE`, is decided once for each stored string, not for each row. That saves the most when strings repeat.

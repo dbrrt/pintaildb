@@ -12,6 +12,7 @@ const run = @import("run.zig");
 const window = @import("window.zig");
 const write = @import("write.zig");
 const csv = @import("csv.zig");
+const rewrite = @import("rewrite.zig").rewrite;
 const Allocator = std.mem.Allocator;
 const Error = sql.Error;
 const Expr = sql.Expr;
@@ -90,7 +91,7 @@ pub const Engine = struct {
     }
 
     pub fn select(e: *Engine, q: *const sql.Select) Error!*const Table {
-        return e.query(q, null, null);
+        return e.query(try rewrite(e.arena, e.tables, q), null, null);
     }
 
     /// A result of strings that did not come from tables.
@@ -203,7 +204,7 @@ pub const Engine = struct {
     /// Runs a query and gives its columns the types and names of a table. A type of null keeps what
     /// the query has.
     pub fn selectAs(e: *Engine, q: *const sql.Select, columns: []const table.Column) Error!*const Table {
-        const t = try e.query(q, null, null);
+        const t = try e.query(try rewrite(e.arena, e.tables, q), null, null);
         if (t.columns.len != columns.len) return e.diag.fail("the table needs {d} columns, but there are {d}", .{ columns.len, t.columns.len });
         const types = try e.arena.alloc(Type, columns.len);
         const names = try e.arena.alloc([]const u8, columns.len);
@@ -754,7 +755,7 @@ const Grouping = struct {
 };
 
 /// Calls `f` for the parts of an expression, but not for subqueries.
-fn walk(e: *const Expr, context: anytype, comptime f: fn (@TypeOf(context), *const Expr) Error!void) Error!void {
+pub fn walk(e: *const Expr, context: anytype, comptime f: fn (@TypeOf(context), *const Expr) Error!void) Error!void {
     switch (e.*) {
         .column, .place, .null, .boolean, .number, .double, .date, .timestamp, .string, .interval, .exists, .scalar => {},
         .binary => |x| {
@@ -795,7 +796,7 @@ fn walk(e: *const Expr, context: anytype, comptime f: fn (@TypeOf(context), *con
     }
 }
 
-fn hasWindow(e: *const Expr) bool {
+pub fn hasWindow(e: *const Expr) bool {
     var finder: struct {
         found: bool = false,
         fn visit(s: *@This(), x: *const Expr) Error!void {
@@ -825,7 +826,7 @@ fn buildsText(e: *const Expr) bool {
     return finder.found;
 }
 
-fn hasAggregate(e: *const Expr) bool {
+pub fn hasAggregate(e: *const Expr) bool {
     var finder: struct {
         found: bool = false,
         fn visit(s: *@This(), x: *const Expr) Error!void {
@@ -1169,7 +1170,7 @@ const Block = struct {
             .column => |c| if (b.mergedColumn(c) != null) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             // A second one would be another column, which is not the key of a group anymore.
             .binary => |x| if (x.op == .concat) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
-            .cast, .case, .call, .like, .in_list, .window, .exists, .in_query, .scalar => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
+            .string, .cast, .case, .call, .like, .in_list, .window, .exists, .in_query, .scalar => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             else => {},
         };
         return node;
@@ -4202,14 +4203,14 @@ fn characters(text: []const u8) i64 {
     return n;
 }
 
-fn conjunctsOf(arena: Allocator, e: *const Expr, list: *std.ArrayList(*const Expr)) Allocator.Error!void {
+pub fn conjunctsOf(arena: Allocator, e: *const Expr, list: *std.ArrayList(*const Expr)) Allocator.Error!void {
     if (e.* == .binary and e.binary.op == .@"and") {
         try conjunctsOf(arena, e.binary.left, list);
         try conjunctsOf(arena, e.binary.right, list);
     } else try list.append(arena, e);
 }
 
-fn operation(arena: Allocator, op: sql.BinaryOp, left: *const Expr, right: *const Expr) Allocator.Error!*const Expr {
+pub fn operation(arena: Allocator, op: sql.BinaryOp, left: *const Expr, right: *const Expr) Allocator.Error!*const Expr {
     const e = try arena.create(Expr);
     e.* = .{ .binary = .{ .op = op, .left = left, .right = right } };
     return e;
@@ -4258,7 +4259,7 @@ fn alternativesOf(arena: Allocator, e: *const Expr, list: *std.ArrayList(*const 
     } else try list.append(arena, e);
 }
 
-fn hasQuery(e: *const Expr) bool {
+pub fn hasQuery(e: *const Expr) bool {
     var finder: struct {
         found: bool = false,
         fn visit(s: *@This(), x: *const Expr) Error!void {
