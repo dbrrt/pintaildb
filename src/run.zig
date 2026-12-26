@@ -1606,6 +1606,10 @@ const RowOrder = struct {
     /// The columns that the integers of the rows do not cover.
     order: []const OrderKey,
 
+    pub fn exact(o: RowOrder) bool {
+        return o.order.len == 0;
+    }
+
     pub fn tie(o: RowOrder, a: u32, b: u32) bool {
         for (o.order) |key| {
             const c = &o.columns[key.column];
@@ -1666,7 +1670,7 @@ const SortKey = struct {
 };
 
 /// Packs as many columns as fit into 64 bits, and returns how many that are.
-fn sortKeys(arena: Allocator, pool: *Pool, t: *const table.Table, order: []const OrderKey, keys: *std.ArrayList(SortKey)) Allocator.Error!usize {
+fn sortKeys(arena: Allocator, pool: *Pool, t: *const table.Table, order: []const OrderKey, keys: *std.ArrayList(SortKey), ends: []u7) Allocator.Error!usize {
     var free_bits: u7 = 64;
     for (order, 0..) |o, i| {
         const c = &t.columns[o.column];
@@ -1701,6 +1705,7 @@ fn sortKeys(arena: Allocator, pool: *Pool, t: *const table.Table, order: []const
             try keys.append(arena, k);
         }
         if (!exact) return i;
+        ends[i] = free_bits;
     }
     return order.len;
 }
@@ -1708,12 +1713,19 @@ fn sortKeys(arena: Allocator, pool: *Pool, t: *const table.Table, order: []const
 /// The rows of `t` in order, without the first `offset`, and at most `limit` of them.
 pub fn sort(gpa: Allocator, arena: Allocator, t: *const table.Table, order: []const OrderKey, offset: usize, limit: ?usize, pool: *Pool) Allocator.Error!*table.Table {
     const wanted = @min((limit orelse t.rows) +| offset, t.rows);
-    const items = try sortedRows(gpa, arena, t, order, wanted, pool);
+    const items = (try sortedRows(gpa, arena, t, order, wanted, pool)).items;
     return pick(arena, t, items[@min(offset, wanted)..wanted], pool);
 }
 
+pub const SortedRows = struct {
+    items: []const sorting.Item,
+    /// For each of the first columns of the order: rows have the same values up to that column if
+    /// their integers are equal without this many of the last bits.
+    shifts: []const u7 = &.{},
+};
+
 /// The positions of the first `wanted` rows in order.
-pub fn sortedRows(gpa: Allocator, arena: Allocator, t: *const table.Table, order: []const OrderKey, wanted: usize, pool: *Pool) Allocator.Error![]const sorting.Item {
+pub fn sortedRows(gpa: Allocator, arena: Allocator, t: *const table.Table, order: []const OrderKey, wanted: usize, pool: *Pool) Allocator.Error!SortedRows {
     const Part = struct {
         keys: []const SortKey,
         items: []sorting.Item,
@@ -1736,9 +1748,12 @@ pub fn sortedRows(gpa: Allocator, arena: Allocator, t: *const table.Table, order
         }
     };
     var items: []sorting.Item = &.{};
+    var shifts: []const u7 = &.{};
     if (order.len > 0 and wanted > 0) {
         var keys: std.ArrayList(SortKey) = .empty;
-        const covered = try sortKeys(arena, pool, t, order, &keys);
+        const ends = try arena.alloc(u7, order.len);
+        const covered = try sortKeys(arena, pool, t, order, &keys, ends);
+        shifts = ends[0..covered];
         const context: RowOrder = .{ .columns = t.columns, .order = order[covered..] };
         const all = try arena.alloc(sorting.Item, t.rows);
         const few = wanted <= t.rows / 16;
@@ -1760,7 +1775,7 @@ pub fn sortedRows(gpa: Allocator, arena: Allocator, t: *const table.Table, order
         items = try arena.alloc(sorting.Item, wanted);
         for (items, 0..) |*item, i| item.* = .{ .key = 0, .id = @intCast(i) };
     }
-    return items;
+    return .{ .items = items, .shifts = shifts };
 }
 
 /// The rows of `t` that `items` name.

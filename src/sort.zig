@@ -1,27 +1,22 @@
 //! Sorting on all threads.
 //!
 //! Every row gets an integer that sorts like its first columns, as far as 64 bits go. Rows are
-//! first spread over buckets by that integer, and then the threads sort one bucket each. Only rows
-//! whose integers are equal are compared in full.
+//! first spread over buckets by that integer, and then the threads sort one bucket each, digit by
+//! digit. Only rows whose integers are equal are compared in full.
 const std = @import("std");
 const Pool = @import("pool.zig").Pool;
 const Allocator = std.mem.Allocator;
 
 pub const Item = struct { key: u64, id: u32 };
 
-/// Sorts `items` and returns them, here or in new memory of `arena`. `context.tie(a, b)` tells
-/// whether row `a` comes before row `b` if their keys are equal.
+/// Sorts `items` and returns them, here or in new memory of `arena`. Their ids must ascend.
+/// `context.tie(a, b)` tells whether row `a` comes before row `b` if their keys are equal, and
+/// `context.exact()` whether that depends on nothing but the ids.
 pub fn sort(arena: Allocator, pool: *Pool, items: []Item, context: anytype) Allocator.Error![]Item {
     const Context = @TypeOf(context);
-    const less = struct {
-        fn f(c: Context, a: Item, b: Item) bool {
-            if (a.key != b.key) return a.key < b.key;
-            return c.tie(a.id, b.id);
-        }
-    }.f;
     const bucket_size = 4096;
     if (items.len < 4 * bucket_size) {
-        std.sort.pdq(Item, items, context, less);
+        sortBucket(items, try arena.alloc(Item, items.len), context);
         return items;
     }
     const max_buckets = 256;
@@ -65,10 +60,11 @@ pub fn sort(arena: Allocator, pool: *Pool, items: []Item, context: anytype) Allo
     };
     const Bucket = struct {
         items: []Item,
+        spare: []Item,
         context: Context,
 
         fn work(b: *@This()) void {
-            std.sort.pdq(Item, b.items, b.context, less);
+            sortBucket(b.items, b.spare, b.context);
         }
     };
     const out = try arena.alloc(Item, items.len);
@@ -89,11 +85,68 @@ pub fn sort(arena: Allocator, pool: *Pool, items: []Item, context: anytype) Allo
             p.counts[b] = at;
             at += n;
         }
-        job.* = .{ .items = out[start..at], .context = context };
+        job.* = .{ .items = out[start..at], .spare = items[start..at], .context = context };
     }
     pool.parallel(Part, parts, Part.scatter);
     pool.parallel(Bucket, jobs, Bucket.work);
     return out;
+}
+
+/// Sorts items whose ids ascend. `spare` is as long, and its content gets lost.
+fn sortBucket(items: []Item, spare: []Item, context: anytype) void {
+    const Context = @TypeOf(context);
+    const less = struct {
+        fn f(c: Context, a: Item, b: Item) bool {
+            if (a.key != b.key) return a.key < b.key;
+            return c.tie(a.id, b.id);
+        }
+        fn tie(c: Context, a: Item, b: Item) bool {
+            return c.tie(a.id, b.id);
+        }
+    };
+    if (items.len < 256) return std.sort.pdq(Item, items, context, less.f);
+
+    // Only the bits in which the keys differ from the smallest one matter.
+    var min: u64 = std.math.maxInt(u64);
+    var max: u64 = 0;
+    for (items) |item| {
+        min = @min(min, item.key);
+        max = @max(max, item.key);
+    }
+    const bits: usize = 64 - @as(usize, @clz(max - min));
+    const digit_bits: usize = if (items.len < 2048) 8 else 11;
+    const passes = (bits + digit_bits - 1) / digit_bits;
+    var from = items;
+    var to = spare;
+    for (0..passes) |pass| {
+        const shift: u6 = @intCast(pass * digit_bits);
+        const mask = (@as(u64, 1) << @intCast(digit_bits)) - 1;
+        var places: [1 << 11]u32 = undefined;
+        const used = places[0 .. mask + 1];
+        @memset(used, 0);
+        for (from) |item| used[((item.key - min) >> shift) & mask] += 1;
+        var at: u32 = 0;
+        for (used) |*p| {
+            const n = p.*;
+            p.* = at;
+            at += n;
+        }
+        for (from) |item| {
+            const p = &used[((item.key - min) >> shift) & mask];
+            to[p.*] = item;
+            p.* += 1;
+        }
+        std.mem.swap([]Item, &from, &to);
+    }
+    if (passes % 2 != 0) @memcpy(items, spare);
+    if (context.exact()) return;
+    var start: usize = 0;
+    while (start < items.len) {
+        var end = start + 1;
+        while (end < items.len and items[end].key == items[start].key) end += 1;
+        if (end - start > 1) std.sort.pdq(Item, items[start..end], context, less.tie);
+        start = end;
+    }
 }
 
 /// The first bytes of a string, as an integer that sorts like them.
@@ -108,6 +161,10 @@ pub fn prefix(text: []const u8) u64 {
 pub fn strings(arena: Allocator, pool: *Pool, texts: []const []const u8) Allocator.Error![]Item {
     const Context = struct {
         texts: []const []const u8,
+
+        pub fn exact(_: @This()) bool {
+            return false;
+        }
 
         pub fn tie(c: @This(), a: u32, b: u32) bool {
             return switch (std.mem.order(u8, c.texts[a], c.texts[b])) {
@@ -128,20 +185,27 @@ test "sorts like the standard library" {
     const a = arena.allocator();
     var random: std.Random.DefaultPrng = .init(3);
     const Context = struct {
-        pub fn tie(_: @This(), x: u32, y: u32) bool {
-            return x < y;
+        backwards: bool,
+
+        pub fn exact(c: @This()) bool {
+            return !c.backwards;
+        }
+
+        pub fn tie(c: @This(), x: u32, y: u32) bool {
+            return if (c.backwards) x > y else x < y;
         }
     };
     for ([_]usize{ 1, 4 }) |threads| {
         const pool = try Pool.create(std.testing.allocator, std.testing.io, threads);
         defer pool.destroy();
         for ([_]usize{ 0, 1, 100, 16_384, 50_000, 1_200_000 }) |n| for ([_]u64{ 1, 3, 70_000, std.math.maxInt(u64) }) |range| {
+            const backwards = random.random().boolean();
             const items = try a.alloc(Item, n);
             for (items, 0..) |*item, i| item.* = .{ .key = random.random().uintAtMost(u64, range), .id = @intCast(i) };
-            const sorted = try sort(a, pool, items, Context{});
+            const sorted = try sort(a, pool, items, Context{ .backwards = backwards });
             try std.testing.expectEqual(n, sorted.len);
             for (sorted[@min(1, n)..], sorted[0..n -| 1]) |x, before|
-                try std.testing.expect(before.key < x.key or (before.key == x.key and before.id < x.id));
+                try std.testing.expect(before.key < x.key or (before.key == x.key and (before.id < x.id) != backwards));
         };
         const words = try a.alloc([]const u8, 30_000);
         for (words) |*w| {

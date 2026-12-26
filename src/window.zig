@@ -29,6 +29,8 @@ pub const Call = struct {
 pub const Input = struct {
     /// The rows in order.
     items: []const sorting.Item,
+    /// How to compare the first keys by the integers of the items, see `run.SortedRows`.
+    shifts: []const u7,
     partition: []const table.Column,
     order: []const table.Column,
     descending: bool,
@@ -59,8 +61,21 @@ pub fn boundaries(arena: Allocator, pool: *Pool, in: Input) Allocator.Error![]u8
 
         fn work(j: *@This()) void {
             @memset(j.flags[j.from..j.to], 0);
-            for (j.in.partition) |*c| j.compare(c, starts_partition | starts_peers);
-            for (j.in.order) |*c| j.compare(c, starts_peers);
+            const partitions = j.in.partition.len;
+            const covered = j.in.shifts.len;
+            // An integer covers all columns before it too.
+            if (partitions > 0 and covered > 0) j.compareKeys(j.in.shifts[@min(partitions, covered) - 1], starts_partition | starts_peers);
+            if (covered > partitions) j.compareKeys(j.in.shifts[covered - 1], starts_peers);
+            for (j.in.partition[@min(partitions, covered)..]) |*c| j.compare(c, starts_partition | starts_peers);
+            for (j.in.order[covered -| partitions..]) |*c| j.compare(c, starts_peers);
+        }
+
+        fn compareKeys(j: *@This(), shift: u7, flag: u8) void {
+            if (shift == 64) return; // all rows are equal
+            const start = @max(j.from, 1);
+            const end = @max(j.to, 1);
+            for (j.flags[start..end], j.in.items[start..end], j.in.items[start - 1 ..][0 .. end - start]) |*f, a, b|
+                f.* |= if ((a.key ^ b.key) >> @intCast(shift) != 0) flag else 0;
         }
 
         fn compare(j: *@This(), c: *const table.Column, flag: u8) void {
@@ -91,6 +106,7 @@ pub fn compute(gpa: Allocator, arena: Allocator, pool: *Pool, in: Input, flags: 
     const n = in.items.len;
     const values = try arena.alloc(i64, n);
     const nulls = try arena.alloc(u8, n);
+    @memset(nulls, 0);
     const Job = struct {
         w: Worker,
         from: usize,
@@ -152,8 +168,10 @@ const Worker = struct {
     fn put(w: *Worker, i: usize, v: ?i64) void {
         const id = w.in.items[i].id;
         w.values[id] = v orelse 0;
-        w.nulls[id] = @intFromBool(v == null);
-        if (v == null) w.any_null = true;
+        if (v == null) {
+            w.nulls[id] = 1;
+            w.any_null = true;
+        }
     }
 
     fn double(v: f64) i64 {

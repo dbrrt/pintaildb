@@ -1687,8 +1687,10 @@ const Block = struct {
         if (args.len > 0 and func != .ntile) call_.arg = &t.columns[orders];
         if (args.len == 3) call_.default = &t.columns[orders + 1];
         const since = b.e.start();
+        const rows = try run.sortedRows(b.e.gpa, arena, t, order.items, t.rows, b.e.pool);
         const in: window.Input = .{
-            .items = try run.sortedRows(b.e.gpa, arena, t, order.items, t.rows, b.e.pool),
+            .items = rows.items,
+            .shifts = rows.shifts,
             .partition = t.columns[0..partitions],
             .order = t.columns[partitions..orders],
             .descending = over.order.len > 0 and over.order[0].descending,
