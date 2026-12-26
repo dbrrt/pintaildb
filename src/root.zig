@@ -685,7 +685,12 @@ test "conditions decided by the range of a column" {
     try expectQuery("SELECT count(*) AS c FROM t WHERE n > 3 OR price < -2.25", "c\n0\n");
     try expectQuery("SELECT count(*) AS c FROM t WHERE 2 <= n AND n <> 1000", "c\n2\n");
     try expectQuery("SELECT count(*) AS c FROM t WHERE 1 = 2", "c\n0\n");
-    try expectQuery("SELECT count(*) AS c FROM t WHERE n * 9223372036854775807 > 0 OR n > 0", "a value does not fit in 64 bits");
+    try expectQuery("SELECT count(*) AS c FROM t WHERE n * 9223372036854775807 > 0 AND n > 0", "a value does not fit in 64 bits");
+    // What another condition or CASE passes over is no error.
+    try expectQuery("SELECT count(*) AS c FROM t WHERE n * 9223372036854775807 > 0 OR n > 0", "c\n3\n");
+    try expectQuery("SELECT count(*) AS c FROM t WHERE n = 1 AND n * 9223372036854775807 > 0", "c\n1\n");
+    try expectQuery("SELECT sum(CASE WHEN n = 1 THEN n * 9223372036854775807 END) AS s FROM t", "s\n9223372036854775807\n");
+    try expectQuery("SELECT sum(CASE WHEN n <> 1 THEN n * 9223372036854775807 END) AS s FROM t", "a value does not fit in 64 bits");
     try expectQuery("SELECT k, count(*) AS c FROM t GROUP BY k LIMIT 0", "k,c\n");
 }
 

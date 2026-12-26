@@ -234,6 +234,50 @@ SELECT count(*), max(k || id), min(id || k), sum(right(k, 2)::INTEGER) FROM w WH
 SELECT (SELECT max(u.a || u.s) FROM u WHERE u.a = t.a), id || '' FROM t
 SELECT id, CASE WHEN a > 1 THEN s || id ELSE id::VARCHAR END FROM t ORDER BY id || 'x' LIMIT 9
 UPDATE t SET s = s || id WHERE a = 1; SELECT id, s FROM t
+SELECT a, s, count(*), count(b), sum(p), avg(p), min(s), max(d), min(x) FROM t GROUP BY ROLLUP (a, s)
+SELECT a, ok, s, count(*), sum(b), grouping(a, s), grouping(ok) FROM t GROUP BY CUBE (a, ok, s)
+SELECT a, s, d, count(*), avg(x) FROM t GROUP BY GROUPING SETS ((a, s), (d), (), a)
+SELECT a, s, count(DISTINCT b), sum(DISTINCT p), count(*) FROM t GROUP BY ROLLUP (a, s)
+SELECT a, s, stddev(b), var_pop(p) FROM t GROUP BY CUBE (a, s)
+SELECT a, s, ok, count(*) FROM t GROUP BY a, ROLLUP ((s, ok), d)
+SELECT a, s, count(*) FROM t GROUP BY ROLLUP (a), CUBE (s)
+SELECT a, count(*), sum(b) FROM t WHERE a > 100 GROUP BY ROLLUP (a)
+SELECT count(*), sum(b) FROM t GROUP BY GROUPING SETS ((), ())
+SELECT coalesce(s, 'all'), a + 1, count(*) FROM t GROUP BY ROLLUP (s, a + 1) HAVING count(*) > 5 ORDER BY 3 DESC, 1, 2 LIMIT 9
+SELECT a, s, sum(b), rank() OVER (PARTITION BY grouping(a) + grouping(s) ORDER BY count(*) DESC, a, s) FROM t GROUP BY ROLLUP (a, s)
+SELECT u.s, t.a, sum(t.p), count(u.q), max(u.s) FROM t LEFT JOIN u ON t.a = u.a GROUP BY ROLLUP (1, 2)
+SELECT k, a, count(*) FROM t, w WHERE t.id = w.id GROUP BY CUBE (k, a)
+SELECT stddev(b), stddev_samp(p), stddev_pop(x), variance(a), var_samp(b), var_pop(p) FROM t
+SELECT a, stddev(p), var_pop(b), stddev_pop(id), variance(b) FROM t GROUP BY a
+SELECT id, stddev(b), var_pop(b) FROM t GROUP BY id
+SELECT id % 9999, stddev(id), var_pop(id) FROM w GROUP BY id % 9999
+SELECT stddev(b), var_pop(b) FROM t WHERE a > 100
+SELECT bool_and(ok), bool_or(ok) FROM t
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.q > 2) OR s = 'a'
+SELECT id, EXISTS (SELECT 1 FROM v WHERE v.a = t.a), NOT EXISTS (SELECT 1 FROM v WHERE v.a = t.a AND v.s = t.s) FROM t
+SELECT id, EXISTS (SELECT 1 FROM v WHERE a > 100), EXISTS (SELECT * FROM v) FROM t
+SELECT id, a IN (SELECT a FROM u), a NOT IN (SELECT a FROM u WHERE a IS NOT NULL), a IN (SELECT a FROM u WHERE a > 100) FROM t
+SELECT id, x IN (SELECT a FROM u), s IN (SELECT s FROM v GROUP BY s), p IN (SELECT q FROM u) FROM t
+SELECT id FROM t WHERE a IN (SELECT a FROM v) OR b IN (SELECT a FROM u WHERE q > 0) OR NOT (s IN (SELECT s FROM v WHERE s IS NOT NULL))
+SELECT CASE WHEN id IN (SELECT id FROM u WHERE id > 3) THEN 'x' ELSE s END, count(*) FROM t GROUP BY 1
+SELECT id FROM t WHERE id IN (SELECT id FROM u WHERE u.a = t.a) OR id > 290
+SELECT a, count(*), a IN (SELECT a FROM v) FROM t GROUP BY a HAVING a IN (SELECT a FROM v) OR count(*) > 40
+SELECT id, (SELECT count(*) FROM u WHERE u.a = t.a), (SELECT count(q) + 5 FROM u WHERE u.a = t.a AND u.id > 30) FROM t
+SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE (u.a = t.a AND u.q > 2) OR (u.a = t.a AND u.s = 'a')) = 0
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE (u.a = t.a AND u.q > t.p) OR (u.a = t.a AND u.s = t.s))
+SELECT id, a > 2 OR EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.q > t.p), EXISTS (SELECT 1 FROM u WHERE u.id > t.id) FROM t
+SELECT id FROM t WHERE (NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.q > t.p) OR b > 7) AND EXISTS (SELECT 1 FROM v WHERE v.a = t.a)
+SELECT t.id, u.id FROM t JOIN u ON t.a = u.a WHERE t.b > 5 AND (u.q > 3 OR EXISTS (SELECT 1 FROM v WHERE v.a = u.a AND v.n > t.b AND v.s <> u.s))
+SELECT id, (SELECT max(q) FROM u WHERE u.a = t.a), (SELECT min(id) FROM u WHERE u.a = t.a) FROM t WHERE a > 1
+SELECT count(*) FROM ((SELECT a FROM t) EXCEPT (SELECT a FROM v)) z
+SELECT count(*) FROM ((SELECT a FROM t) z JOIN v ON z.a = v.a)
+SELECT id, round(x), round(x, 1), round(p, -1), round(b * 7, -1), floor(p), ceil(p), trunc(p), floor(x), ceil(x), trunc(x), floor(-p), ceil(a) FROM t
+SELECT id, sqrt(abs(x)), cbrt(p), exp(a), ln(abs(b) + 1), log10(abs(p) + 1), log2(a + 1), sin(b), cos(b), tan(a), power(a, 2), a ^ b, 2 ** p FROM t
+SELECT id, sign(p), sign(x), mod(b, 4), ifnull(a, -1), radians(b), degrees(p), pi() FROM t
+SELECT id, greatest(a, b), least(a, b, 2), greatest(p, 1.5, x), least(s, 'ab'), greatest(d, DATE '2024-02-01') FROM t
+SELECT id, CASE WHEN s < 'a' THEN 0 WHEN s IS NULL THEN 1 ELSE length(s) END, CASE WHEN id < 5 THEN id::VARCHAR::INTEGER END FROM t
+SELECT id FROM t WHERE id < 100 AND (id * 90000000000000000) > 5
+SELECT CASE WHEN id > 3 THEN 7 ELSE CAST(id * 100 AS TINYINT) END FROM t WHERE id <> 2 AND id <> 3
 CREATE TABLE n AS SELECT a, s, p * 2 AS p FROM t WHERE b > 0; SELECT * FROM n
 CREATE TABLE n (a INTEGER, s VARCHAR, p DECIMAL(9,2)); INSERT INTO n SELECT a, s, p FROM t; INSERT INTO n (s) VALUES ('new'), (NULL); INSERT INTO n VALUES (7, 'ab', 1.5); SELECT s, count(*), sum(a), sum(p) FROM n GROUP BY s
 INSERT INTO v SELECT a, s, id FROM u; INSERT INTO v SELECT * FROM v; SELECT s, a, count(*), max(n) FROM v GROUP BY s, a
@@ -323,6 +367,8 @@ class Maker:
             where.append(self.condition(tables))
         if r.random() < 0.3:
             where.append(self.subquery(tables))
+            if r.random() < 0.3:
+                where[-1] = f"({where[-1]} OR {self.condition(tables, 1)})"
         tail = f" WHERE {' AND '.join(where)}" if where else ""
         if r.random() < 0.12 and not tail:
             other = r.choice("tuv")
@@ -336,7 +382,7 @@ class Maker:
                                     f"max({self.number(tables, 1)})", f"count(DISTINCT {self.column('number', tables)})", f"sum(DISTINCT {self.number(tables, 1)})", f"avg({self.column('number', tables)})", f"max({self.column('text', tables)})"]) for _ in range(r.choice([1, 2, 3]))]
             query = f"SELECT {', '.join(keys + aggregates)} FROM {source}{tail}"
             if keys:
-                query += f" GROUP BY {', '.join(keys)}"
+                query += f" GROUP BY {', '.join(keys)}" if r.random() < 0.75 else f" GROUP BY {r.choice(['ROLLUP', 'CUBE'])} ({', '.join(keys)})"
             if r.random() < 0.3:
                 query += f" HAVING count(*) {r.choice(['>', '<'])} 3"
             return query
@@ -409,6 +455,27 @@ def ours(v, like):
     return v
 
 
+def alike(mine, theirs):
+    """The same rows in any order, where the last digit of a number can be rounded either way."""
+    if sorted(mine) == sorted(theirs):
+        return True
+
+    def short(v):
+        try:
+            return f"{float(v):.6g}"
+        except ValueError:
+            return v
+
+    def close(x, y):
+        try:
+            return x == y or math.isclose(float(x), float(y), rel_tol=1e-8)
+        except ValueError:
+            return False
+
+    key = lambda row: [short(v) for v in row]
+    return len(mine) == len(theirs) and all(all(map(close, a, b)) for a, b in zip(sorted(mine, key=key), sorted(theirs, key=key)))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--random", type=int, default=400)
@@ -449,25 +516,26 @@ def main():
             ordered = " ORDER BY " in query.split(")")[-1]
             if ordered and mine == theirs:
                 return "equal", query, ""
-            if ordered or sorted(mine) != sorted(theirs):
+            if ordered or not alike(mine, theirs):
                 less = collections.Counter(map(tuple, theirs)) - collections.Counter(map(tuple, mine))
                 more = collections.Counter(map(tuple, mine)) - collections.Counter(map(tuple, theirs))
                 return "wrong", query, f"{len(mine)} rows for {len(theirs)}; missing {list(less.items())[:3]}; extra {list(more.items())[:3]}"
             return "equal", query, ""
 
-        counts, reasons, shown = collections.Counter(), collections.Counter(), 0
+        counts, reasons, examples, shown = collections.Counter(), collections.Counter(), {}, 0
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             for verdict, query, detail in pool.map(check, jobs):
                 counts[verdict] += 1
                 if verdict == "refused":
                     reasons[detail] += 1
+                    examples.setdefault(detail, query)
                 if verdict in ("wrong", "crashed") and shown < 8:
                     shown += 1
                     print(f"{verdict.upper()}: {query}\n    {detail}")
         print(dict(counts))
         if a.refused:
             for reason, n in reasons.most_common(15):
-                print(f"  {n} x {reason}")
+                print(f"  {n} x {reason}: {examples[reason]}")
         sys.exit(counts["wrong"] + counts["crashed"] > 0)
 
 

@@ -2,9 +2,10 @@
 # requires-python = ">=3.10"
 # dependencies = ["duckdb==2.0.1"]
 # ///
-"""Runs the 22 TPC-H queries, as DuckDB ships them, and compares every result with DuckDB.
+"""Runs the 22 TPC-H or the 99 TPC-DS queries, as DuckDB ships them, and compares every result with
+DuckDB.
 
-    uv run bench/tpch.py --sf 0.1 [--binary zig-out/bin/pintaildb] [--threads 1 8]
+    uv run bench/tpch.py --sf 0.1 [--suite tpcds] [--binary zig-out/bin/pintaildb] [--threads 1 8]
 
 Rows that ORDER BY leaves in any order are compared in any order.
 """
@@ -12,32 +13,36 @@ import argparse, concurrent.futures, csv, io, math, pathlib, subprocess, sys
 import duckdb
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TABLES = ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"]
+GENERATORS = {"tpch": "dbgen", "tpcds": "dsdgen"}
 
 
-def generate(sf):
+def generate(sf, suite="tpch"):
     """CSV files of all tables, and the SQL that creates and loads them."""
-    data = ROOT / "bench" / "data" / f"tpch-sf{sf:g}"
-    con = duckdb.connect()
-    con.execute("INSTALL tpch; LOAD tpch")
+    data = ROOT / "bench" / "data" / f"{suite}-sf{sf:g}"
     if not (data / "load.sql").exists():
-        data.mkdir(parents=True, exist_ok=True)
-        con.execute(f"CALL dbgen(sf={sf})")
-        script = ""
-        for t in TABLES:
-            path = data / f"{t}.csv"
-            con.execute(f"COPY {t} TO '{path}' (HEADER, DELIMITER '|')")
-            columns = con.execute(f"DESCRIBE {t}").fetchall()
-            script += f"CREATE TABLE {t} (" + ", ".join(f"{c[0]} {c[1]} NOT NULL" for c in columns) + ");\n"
-            script += f"COPY {t} FROM '{path}' (HEADER, DELIMITER '|');\n"
-        (data / "load.sql").write_text(script)
+        # In a process of its own: Linux counts the peak memory of a process for its children too.
+        subprocess.run([sys.executable, __file__, "--generate", "--suite", suite, "--sf", str(sf)], check=True)
     return data
 
 
-def queries():
+def write_data(sf, suite, data):
     con = duckdb.connect()
-    con.execute("INSTALL tpch; LOAD tpch")
-    return {f"Q{n}": q.strip().rstrip(";") for n, q in con.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY 1").fetchall()}
+    con.execute(f"INSTALL {suite}; LOAD {suite}; CALL {GENERATORS[suite]}(sf={sf})")
+    data.mkdir(parents=True, exist_ok=True)
+    script = ""
+    for t, in con.execute("SELECT table_name FROM duckdb_tables() ORDER BY 1").fetchall():
+        path = data / f"{t}.csv"
+        con.execute(f"COPY {t} TO '{path}' (HEADER, DELIMITER '|')")
+        columns = con.execute(f"DESCRIBE {t}").fetchall()
+        script += f"CREATE TABLE {t} (" + ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if suite == "tpch" else "") for c in columns) + ");\n"
+        script += f"COPY {t} FROM '{path}' (HEADER, DELIMITER '|');\n"
+    (data / "load.sql").write_text(script)
+
+
+def queries(suite="tpch"):
+    con = duckdb.connect()
+    con.execute(f"INSTALL {suite}; LOAD {suite}")
+    return {f"Q{n}": q.strip().rstrip(";") for n, q in con.execute(f"SELECT query_nr, query FROM {suite}_queries() ORDER BY 1").fetchall()}
 
 
 def text(v):
@@ -66,22 +71,27 @@ def same(ours, theirs):
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--suite", choices=GENERATORS, default="tpch")
     p.add_argument("--sf", type=float, default=0.1)
     p.add_argument("--binary", default=str(ROOT / "zig-out/bin/pintaildb"))
     p.add_argument("--threads", type=int, nargs="+", default=[1, 8])
     p.add_argument("--jobs", type=int, default=4, help="queries to check at the same time")
     p.add_argument("--only", nargs="*")
+    p.add_argument("--generate", action="store_true", help=argparse.SUPPRESS)
     a = p.parse_args()
-    data = generate(a.sf)
+    if a.generate:
+        return write_data(a.sf, a.suite, ROOT / "bench" / "data" / f"{a.suite}-sf{a.sf:g}")
+    data = generate(a.sf, a.suite)
     load = (data / "load.sql").read_text()
     con = duckdb.connect()
     con.execute(load)
     jobs = []
-    for name, query in queries().items():
+    tables = [t for t, in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()]
+    for name, query in queries(a.suite).items():
         if a.only and name not in a.only:
             continue
         expected = con.execute(query).fetchall()
-        used = "".join(s + ";\n" for s in load.split(";\n") if s and any(f" {t} " in s and t in query for t in TABLES))
+        used = "".join(s + ";\n" for s in load.split(";\n") if s and any(f" {t} " in s and t in query for t in tables))
         script = data / f"{name}.sql"
         script.write_text(used + query + ";")
         jobs += [(name, threads, script, expected) for threads in a.threads]

@@ -6,6 +6,7 @@
 
     uv run bench/run.py [--sf 1] [--threads 1 8] [--rounds 3] [--runs 5]
     uv run bench/run.py --suite tpch                       (the 22 queries, all tables)
+    uv run bench/run.py --suite tpcds                      (99 queries, all tables)
     uv run bench/run.py --suite operators                  (windows, text, recursion and sorting)
     uv run bench/run.py --against <older pintaildb binary>
     uv run bench/run.py --record bench/results/<name>.json     (idle machine only)
@@ -185,7 +186,10 @@ def duckdb_worker(suite, script, threads, runs, only):
 def queries_of(suite):
     if suite == "operators":
         return OPERATORS
-    return QUERIES if suite == "lineitem" else {f"TPC-H {name}": q for name, q in tpch.queries().items()}
+    if suite == "lineitem":
+        return QUERIES
+    title = {"tpch": "TPC-H", "tpcds": "TPC-DS"}[suite]
+    return {f"{title} {name}": q for name, q in tpch.queries(suite).items()}
 
 
 def check(queries, ours, theirs):
@@ -216,7 +220,7 @@ def lineitem(sf):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--suite", choices=["lineitem", "tpch", "operators"], default="lineitem")
+    p.add_argument("--suite", choices=["lineitem", "tpch", "tpcds", "operators"], default="lineitem")
     p.add_argument("--sf", type=float, default=1)
     p.add_argument("--threads", type=int, nargs="+", default=[1, 8])
     p.add_argument("--rounds", type=int, default=3)
@@ -233,7 +237,7 @@ def main():
     subprocess.run(["zig", "build", "-Doptimize=ReleaseFast"], cwd=ROOT, check=True)
     binary = ROOT / "zig-out/bin/pintaildb"
     queries = {n: q for n, q in queries_of(a.suite).items() if not a.only or n.endswith(tuple(a.only))}
-    prepare = lineitem(a.sf) if a.suite == "lineitem" else (tpch.generate(a.sf) / "load.sql").read_text()
+    prepare = lineitem(a.sf) if a.suite == "lineitem" else (tpch.generate(a.sf, "tpcds" if a.suite == "tpcds" else "tpch") / "load.sql").read_text()
     if a.suite == "operators":
         prepare = "".join(s + ";\n" for s in prepare.split(";\n") if " orders " in s)
     for path in re.findall(r"FROM '([^']+)'", prepare):

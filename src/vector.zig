@@ -12,7 +12,47 @@ pub const NodeIndex = u32;
 pub const absent = std.math.maxInt(u32);
 
 pub const ArithOp = enum { add, sub, mul };
-pub const FloatOp = enum { add, sub, mul, div };
+pub const FloatOp = enum { add, sub, mul, div, pow };
+/// Functions of a double.
+pub const MathOp = enum {
+    sqrt,
+    cbrt,
+    exp,
+    ln,
+    log10,
+    log2,
+    sin,
+    cos,
+    tan,
+    floor,
+    ceil,
+    trunc,
+    /// To so many digits after the point, or before it if the number is negative.
+    round,
+
+    /// `unit` is a power of ten, for `round`.
+    pub inline fn of(comptime op: MathOp, v: f64, unit: f64) f64 {
+        return switch (op) {
+            .sqrt => @sqrt(v),
+            .cbrt => std.math.cbrt(v),
+            .exp => @exp(v),
+            .ln => @log(v),
+            .log10 => @log10(v),
+            .log2 => @log2(v),
+            .sin => @sin(v),
+            .cos => @cos(v),
+            .tan => @tan(v),
+            .floor => @floor(v),
+            .ceil => @ceil(v),
+            .trunc => @trunc(v),
+            .round => result: {
+                const rounded = if (unit >= 1) @round(v * unit) / unit else @round(v * unit) * (1 / unit);
+                break :result if (std.math.isFinite(rounded)) rounded else v;
+            },
+        };
+    }
+};
+pub const Rounding = enum { half_up, floor, ceil, trunc };
 pub const CompareOp = enum { eq, ne, lt, le, gt, ge };
 pub const Branch = struct { condition: NodeIndex, value: NodeIndex };
 const Pair = struct { left: NodeIndex, right: NodeIndex };
@@ -39,8 +79,9 @@ pub const Node = struct {
         divide: struct { rest: bool, left: NodeIndex, right: NodeIndex },
         /// Divides an integer by a power of ten.
         to_double: struct { arg: NodeIndex, scale: u8 },
-        /// Drops digits, and rounds half away from zero.
-        round: struct { arg: NodeIndex, divisor: i64 },
+        math: struct { op: MathOp, unit: f64, arg: NodeIndex },
+        /// Drops digits. `half_up` is half away from zero.
+        round: struct { arg: NodeIndex, divisor: i64, mode: Rounding = .half_up },
         /// Something from a date or a timestamp.
         time: struct { what: table.TimeChange, is_date: bool, arg: NodeIndex },
         /// Replaces the codes of strings. -1 equals no string.
@@ -74,6 +115,26 @@ pub const Node = struct {
             .constant, .null => n.type.kind == .boolean,
             else => false,
         };
+    }
+
+    /// Calls `f` for each node that this one is computed from.
+    pub fn eachInput(n: Node, context: anytype, comptime f: fn (@TypeOf(context), NodeIndex) void) void {
+        switch (n.op) {
+            .column, .constant, .null => {},
+            inline .arith, .float, .divide, .compare, .both, .either => |x| {
+                f(context, x.left);
+                f(context, x.right);
+            },
+            inline .to_double, .math, .round, .time, .map, .parse, .limit, .from_double, .lookup => |x| f(context, x.arg),
+            .case => |x| {
+                for (x.branches) |b| {
+                    f(context, b.condition);
+                    f(context, b.value);
+                }
+                f(context, x.otherwise);
+            },
+            .flag, .not, .is_null, .truth => |x| f(context, x),
+        }
     }
 };
 
@@ -137,6 +198,16 @@ pub fn fromDouble(v: f64, half_even: bool, min: i64, max: i64) ?i64 {
     return if (result >= min and result <= max) result else null;
 }
 
+/// Drops digits. Not for `half_up`.
+pub fn roundTo(mode: Rounding, v: i64, divisor: i64) i64 {
+    return switch (mode) {
+        .half_up => unreachable,
+        .floor => @divFloor(v, divisor),
+        .ceil => @divFloor(v, divisor) + @intFromBool(@mod(v, divisor) != 0),
+        .trunc => @divTrunc(v, divisor),
+    };
+}
+
 pub fn asDouble(v: i64) f64 {
     return @bitCast(v);
 }
@@ -152,9 +223,12 @@ pub const Machine = struct {
     /// What is known already for the current batch.
     ready: []?Operand,
     ready_masks: []?Truth,
-    overflow: bool = false,
-    /// The cast that failed for some row.
-    failed_cast: ?NodeIndex = null,
+    /// For nodes that can fail: the rows for which there is no value. That is only an error if
+    /// somebody needs the value, and not if CASE, AND or OR pass it over.
+    fails: []Mask,
+    /// The last node with such a row, and whether one was needed.
+    failing: NodeIndex = 0,
+    failed: bool = false,
 
     pub fn init(arena: Allocator, nodes: []const Node, relations: []const Relation) Allocator.Error!Machine {
         const m: Machine = .{
@@ -165,6 +239,7 @@ pub const Machine = struct {
             .masks = try arena.alloc(Mask, nodes.len),
             .ready = try arena.alloc(?Operand, nodes.len),
             .ready_masks = try arena.alloc(?Truth, nodes.len),
+            .fails = try arena.alloc(Mask, nodes.len),
         };
         return m;
     }
@@ -175,11 +250,75 @@ pub const Machine = struct {
         @memset(m.ready_masks, null);
     }
 
+    /// Computes a value that is needed for all rows.
     pub fn eval(m: *Machine, index: NodeIndex, b: *const Batch) Operand {
+        const result = m.get(index, b);
+        m.need(index, b.n);
+        return result;
+    }
+
+    fn get(m: *Machine, index: NodeIndex, b: *const Batch) Operand {
         if (m.ready[index]) |operand| return operand;
+        if (m.nodes[index].can_fail) m.fails[index] = none;
         const result = m.compute(index, b);
         m.ready[index] = result;
+        if (m.nodes[index].can_fail) m.passFails(index);
         return result;
+    }
+
+    /// Notes an error if some row of a batch has no value.
+    fn need(m: *Machine, index: NodeIndex, n: usize) void {
+        if (!m.nodes[index].can_fail or m.failed) return;
+        for (m.fails[index][0..table.bitWords(n)], 0..) |word, i| {
+            const rows = n - i * 64;
+            m.failed = m.failed or word << @intCast(64 -| rows) != 0;
+        }
+    }
+
+    fn fail(m: *Machine, index: NodeIndex, row: usize) void {
+        m.fails[index][row / 64] |= @as(u64, 1) << @intCast(row % 64);
+        m.failing = index;
+    }
+
+    fn failsOf(m: *const Machine, index: NodeIndex) *const Mask {
+        return if (m.nodes[index].can_fail) &m.fails[index] else &none;
+    }
+
+    /// Adds the failures of what a node is computed from, where they matter.
+    fn passFails(m: *Machine, index: NodeIndex) void {
+        const out = &m.fails[index];
+        switch (m.nodes[index].op) {
+            .case => |x| {
+                out.* = m.failsOf(x.otherwise).*;
+                var i = x.branches.len;
+                while (i > 0) {
+                    i -= 1;
+                    const branch = x.branches[i];
+                    for (out, m.ready_masks[branch.condition].?.set, m.failsOf(branch.value), m.failsOf(branch.condition)) |*o, s, v, c|
+                        o.* = (s & v) | (~s & o.*) | c;
+                }
+            },
+            inline .both, .either => |x, tag| {
+                const l = m.ready_masks[x.left].?;
+                const r = m.ready_masks[x.right].?;
+                for (out, l.set, r.set, l.valid orelse &all, r.valid orelse &all, m.failsOf(x.left), m.failsOf(x.right)) |*o, p, q, pv, qv, pf, qf| {
+                    // The rows for which one side decides on its own.
+                    const left = if (tag == .both) pv & ~p & ~pf else p & ~pf;
+                    const right = if (tag == .both) qv & ~q & ~qf else q & ~qf;
+                    o.* = (pf & ~right) | (qf & ~left);
+                }
+            },
+            else => {
+                const Context = struct { m: *Machine, out: *Mask };
+                m.nodes[index].eachInput(Context{ .m = m, .out = out }, struct {
+                    fn add(c: Context, input: NodeIndex) void {
+                        if (c.m.nodes[input].can_fail) for (c.out, &c.m.fails[input]) |*o, f| {
+                            o.* |= f;
+                        };
+                    }
+                }.add);
+            },
+        }
     }
 
     fn compute(m: *Machine, index: NodeIndex, b: *const Batch) Operand {
@@ -197,8 +336,8 @@ pub const Machine = struct {
                 return .{ .values = out, .valid = if (node.nullable) gatherValid(c.relation, column, b, valid) else null };
             },
             .arith => |x| {
-                const l = m.eval(x.left, b);
-                const r = m.eval(x.right, b);
+                const l = m.get(x.left, b);
+                const r = m.get(x.right, b);
                 const v = merge(l.valid, r.valid, valid);
                 switch (x.op) {
                     inline else => |op| if (x.checked) {
@@ -211,7 +350,7 @@ pub const Machine = struct {
                                 .mul => @mulWithOverflow(p, q),
                             };
                             o.* = res[0];
-                            if (res[1] != 0 and (v == null or bit(v.?, i))) m.overflow = true;
+                            if (res[1] != 0 and (v == null or bit(v.?, i))) m.fail(index, i);
                         }
                     } else each(i64, out, l, r, struct {
                         inline fn f(p: i64, q: i64) i64 {
@@ -226,8 +365,8 @@ pub const Machine = struct {
                 return .{ .values = out, .valid = v };
             },
             .float => |x| {
-                const l = m.eval(x.left, b);
-                const r = m.eval(x.right, b);
+                const l = m.get(x.left, b);
+                const r = m.get(x.right, b);
                 switch (x.op) {
                     inline else => |op| each(i64, out, l, r, struct {
                         inline fn f(p: i64, q: i64) i64 {
@@ -238,6 +377,7 @@ pub const Machine = struct {
                                 .sub => a - c,
                                 .mul => a * c,
                                 .div => a / c,
+                                .pow => std.math.pow(f64, a, c),
                             } + 0.0); // so that -0 and 0 are the same key
                         }
                     }.f),
@@ -245,8 +385,8 @@ pub const Machine = struct {
                 return .{ .values = out, .valid = merge(l.valid, r.valid, valid) };
             },
             .divide => |x| {
-                const l = m.eval(x.left, b);
-                const r = m.eval(x.right, b);
+                const l = m.get(x.left, b);
+                const r = m.get(x.right, b);
                 const before = merge(l.valid, r.valid, valid);
                 if (before != &valid.*) valid.* = if (before) |v| v.* else all;
                 for (out, 0..) |*o, i| {
@@ -259,20 +399,31 @@ pub const Machine = struct {
                         if (x.rest) continue;
                         const negated = @subWithOverflow(@as(i64, 0), p);
                         o.* = negated[0];
-                        if (negated[1] != 0 and bit(valid, i)) m.overflow = true;
+                        if (negated[1] != 0 and bit(valid, i)) m.fail(index, i);
                     } else o.* = if (x.rest) @rem(p, q) else @divTrunc(p, q);
                 }
                 return .{ .values = out, .valid = if (node.nullable) valid else null };
             },
             .to_double => |x| {
-                const a = m.eval(x.arg, b);
+                const a = m.get(x.arg, b);
                 const unit: f64 = @floatFromInt(table.pow10(x.scale));
                 for (out, 0..) |*o, i| o.* = @bitCast(@as(f64, @floatFromInt(a.constant orelse a.values[i])) / unit);
                 return .{ .values = out, .valid = a.valid };
             },
+            .math => |x| {
+                const a = m.get(x.arg, b);
+                switch (x.op) {
+                    inline else => |op| for (out, 0..) |*o, i| {
+                        o.* = @bitCast(op.of(asDouble(a.constant orelse a.values[i]), x.unit) + 0.0);
+                    },
+                }
+                return .{ .values = out, .valid = a.valid };
+            },
             .round => |x| {
-                const a = m.eval(x.arg, b);
-                for (out, 0..) |*o, i| {
+                const a = m.get(x.arg, b);
+                if (x.mode != .half_up) {
+                    for (out, 0..) |*o, i| o.* = roundTo(x.mode, a.constant orelse a.values[i], x.divisor);
+                } else for (out, 0..) |*o, i| {
                     const v = a.constant orelse a.values[i];
                     const half = @divTrunc(x.divisor, 2);
                     o.* = @divTrunc(v, x.divisor);
@@ -283,7 +434,7 @@ pub const Machine = struct {
                 return .{ .values = out, .valid = a.valid };
             },
             inline .parse, .limit, .from_double => |x, op| {
-                const a = m.eval(x.arg, b);
+                const a = m.get(x.arg, b);
                 valid.* = if (a.valid) |v| v.* else all;
                 for (out, 0..) |*o, i| {
                     const v = a.constant orelse a.values[i];
@@ -295,14 +446,14 @@ pub const Machine = struct {
                     };
                     o.* = result orelse 0;
                     if (result == null and bit(valid, i)) {
-                        if (x.strict) m.failed_cast = index;
+                        if (x.strict) m.fail(index, i);
                         valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
                     }
                 }
                 return .{ .values = out, .valid = if (node.nullable) valid else null };
             },
             .time => |x| {
-                const a = m.eval(x.arg, b);
+                const a = m.get(x.arg, b);
                 switch (x.what) {
                     inline .part, .count, .truncate => |unit, what| switch (unit) {
                         inline else => |u| for (out, 0..) |*o, i| {
@@ -319,7 +470,7 @@ pub const Machine = struct {
                 return .{ .values = out, .valid = a.valid };
             },
             .map => |x| {
-                const a = m.eval(x.arg, b);
+                const a = m.get(x.arg, b);
                 for (out, 0..) |*o, i| {
                     const code = a.constant orelse a.values[i];
                     o.* = if (x.codes.len == 0) -1 else x.codes[@intCast(code)];
@@ -327,14 +478,14 @@ pub const Machine = struct {
                 return .{ .values = out, .valid = a.valid };
             },
             .case => |x| {
-                const otherwise = m.eval(x.otherwise, b);
+                const otherwise = m.get(x.otherwise, b);
                 if (otherwise.constant) |c| @memset(out, c) else @memcpy(out, otherwise.values[0..n]);
                 valid.* = if (otherwise.valid) |v| v.* else all;
                 var i = x.branches.len;
                 while (i > 0) {
                     i -= 1;
-                    const set = m.test_(x.branches[i].condition, b).set;
-                    const value = m.eval(x.branches[i].value, b);
+                    const set = m.check(x.branches[i].condition, b).set;
+                    const value = m.get(x.branches[i].value, b);
                     for (out, 0..) |*o, k| {
                         const v = value.constant orelse value.values[k];
                         o.* = if (bit(set, k)) v else o.*;
@@ -344,7 +495,7 @@ pub const Machine = struct {
                 return .{ .values = out, .valid = if (node.nullable) valid else null };
             },
             .flag => |arg| {
-                const t = m.test_(arg, b);
+                const t = m.check(arg, b);
                 for (out, 0..) |*o, i| o.* = @intFromBool(bit(t.set, i));
                 return .{ .values = out, .valid = t.valid };
             },
@@ -402,9 +553,17 @@ pub const Machine = struct {
 
     /// Computes a condition.
     pub fn test_(m: *Machine, index: NodeIndex, b: *const Batch) Truth {
+        const result = m.check(index, b);
+        m.need(index, b.n);
+        return result;
+    }
+
+    fn check(m: *Machine, index: NodeIndex, b: *const Batch) Truth {
         if (m.ready_masks[index]) |t| return t;
+        if (m.nodes[index].can_fail) m.fails[index] = none;
         const result = m.decide(index, b);
         m.ready_masks[index] = result;
+        if (m.nodes[index].can_fail) m.passFails(index);
         return result;
     }
 
@@ -431,8 +590,8 @@ pub const Machine = struct {
                         },
                     }
                 }
-                const l = m.eval(x.left, b);
-                const r = m.eval(x.right, b);
+                const l = m.get(x.left, b);
+                const r = m.get(x.right, b);
                 if (l.constant) |c| @memset(m.registers[x.left][0..n], c);
                 const values: []const i64 = if (l.constant != null) m.registers[x.left][0..n] else l.values[0..n];
                 if (x.double) {
@@ -444,7 +603,7 @@ pub const Machine = struct {
                 return limit(out, merge(l.valid, r.valid, valid));
             },
             .lookup => |x| {
-                const a = m.eval(x.arg, b);
+                const a = m.get(x.arg, b);
                 @memset(out, 0);
                 for (0..n) |i| {
                     const code: usize = @intCast(a.constant orelse a.values[i]);
@@ -454,8 +613,8 @@ pub const Machine = struct {
                 return limit(out, a.valid);
             },
             .both => |x| {
-                const l = m.test_(x.left, b);
-                const r = m.test_(x.right, b);
+                const l = m.check(x.left, b);
+                const r = m.check(x.right, b);
                 for (out, l.set, r.set) |*o, p, q| o.* = p & q;
                 if (l.valid == null and r.valid == null) return .{ .set = out };
                 // Known if both sides are, or if one is false.
@@ -465,8 +624,8 @@ pub const Machine = struct {
                 return .{ .set = out, .valid = valid };
             },
             .either => |x| {
-                const l = m.test_(x.left, b);
-                const r = m.test_(x.right, b);
+                const l = m.check(x.left, b);
+                const r = m.check(x.right, b);
                 for (out, l.set, r.set) |*o, p, q| o.* = p | q;
                 if (l.valid == null and r.valid == null) return .{ .set = out };
                 const lv = l.valid orelse &all;
@@ -475,17 +634,17 @@ pub const Machine = struct {
                 return .{ .set = out, .valid = valid };
             },
             .not => |arg| {
-                const a = m.test_(arg, b);
+                const a = m.check(arg, b);
                 for (out, a.set, a.valid orelse &all) |*o, p, v| o.* = ~p & v;
                 return .{ .set = out, .valid = a.valid };
             },
             .is_null => |arg| {
-                const v = if (m.nodes[arg].isCondition()) m.test_(arg, b).valid else m.eval(arg, b).valid;
+                const v = if (m.nodes[arg].isCondition()) m.check(arg, b).valid else m.get(arg, b).valid;
                 for (out, v orelse &all) |*o, p| o.* = ~p;
                 return .{ .set = out };
             },
             .truth => |arg| {
-                const a = m.eval(arg, b);
+                const a = m.get(arg, b);
                 compareConstant(a, n, out);
                 return limit(out, a.valid);
             },

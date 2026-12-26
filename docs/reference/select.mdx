@@ -60,7 +60,7 @@ FROM sales
 WHERE sold > (SELECT avg(sold) FROM sales AS s WHERE s.city = sales.city);
 ```
 
-`IN` with a subquery and `EXISTS` must be conditions of `WHERE` on their own, joined to others by `AND`. Inside of `OR` they are refused.
+`IN` with a subquery and `EXISTS` can stand wherever a condition can, also inside of `OR` and `CASE` and in the `SELECT` list. They are fastest as conditions of `WHERE` on their own, joined to others by `AND`.
 
 A subquery that stands for a value and gives more than one row is an error.
 
@@ -95,6 +95,24 @@ SELECT * FROM counter;
 `GROUP BY` takes up to 64 columns or expressions. It can also name an item of the `SELECT` list, or give its position: `GROUP BY 1`. `GROUP BY ALL` takes every item without an aggregate. Rows with `NULL` form a group of their own.
 
 Everything in the `SELECT` list must then be a key, an aggregate, or made of these. `HAVING` keeps only some of the groups.
+
+### ROLLUP, CUBE and GROUPING SETS
+
+These give groups and their totals in one query:
+
+```sql
+SELECT city, day, sum(sold) AS sold
+FROM sales
+GROUP BY ROLLUP (city, day);
+```
+
+| Written as | Groups by |
+| --- | --- |
+| `ROLLUP (a, b)` | `a, b`, then `a`, then nothing, which is the total of all rows |
+| `CUBE (a, b)` | `a, b`, then `a`, then `b`, then nothing |
+| `GROUPING SETS ((a, b), (b), ())` | What you list |
+
+A key that a row is not grouped by is `NULL`. `grouping(a)` tells such a `NULL` from one in the data: it is 1 if the row is not grouped by `a`, and 0 if it is. With several columns, `grouping(a, b)` has one bit for each, the last one lowest. Several of these can stand in one `GROUP BY`, which combines each set with each.
 
 ## Window functions
 

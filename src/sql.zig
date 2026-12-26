@@ -4,8 +4,33 @@ const table = @import("table.zig");
 const window = @import("window.zig");
 const Allocator = std.mem.Allocator;
 
-pub const BinaryOp = enum { add, sub, mul, div, int_div, mod, eq, ne, lt, le, gt, ge, @"and", @"or", concat };
-pub const AggregateFn = enum { count, sum, avg, min, max };
+pub const BinaryOp = enum { add, sub, mul, div, int_div, mod, pow, eq, ne, lt, le, gt, ge, @"and", @"or", concat };
+pub const AggregateFn = enum {
+    count,
+    sum,
+    avg,
+    min,
+    max,
+    stddev_samp,
+    stddev_pop,
+    var_samp,
+    var_pop,
+
+    /// Whether it tells how far the values are from their average.
+    pub fn isSpread(f: AggregateFn) bool {
+        return switch (f) {
+            .stddev_samp, .stddev_pop, .var_samp, .var_pop => true,
+            .count, .sum, .avg, .min, .max => false,
+        };
+    }
+
+    fn named(name: []const u8) ?AggregateFn {
+        const other = .{ .{ "stddev", .stddev_samp }, .{ "variance", .var_samp }, .{ "mean", .avg }, .{ "bool_and", .min }, .{ "bool_or", .max } };
+        inline for (other) |o| if (std.ascii.eqlIgnoreCase(name, o[0])) return o[1];
+        for (std.enums.values(AggregateFn)) |f| if (std.ascii.eqlIgnoreCase(name, @tagName(f))) return f;
+        return null;
+    }
+};
 
 pub const Expr = union(enum) {
     column: struct { table: ?[]const u8 = null, name: []const u8 },
@@ -118,6 +143,9 @@ pub const Select = struct {
     from: []const *const From = &.{},
     where: ?*const Expr = null,
     group_by: []const *const Expr = &.{},
+    /// ROLLUP, CUBE and GROUPING SETS: a group for each of these sets, whose bits are positions in
+    /// `group_by`.
+    sets: ?[]const u64 = null,
     /// GROUP BY ALL: by everything in `items` that has no aggregate.
     group_all: bool = false,
     having: ?*const Expr = null,
@@ -472,13 +500,11 @@ pub const Parser = struct {
         const where = if (try p.accept("where")) try p.expr() else null;
         var group_by: std.ArrayList(*const Expr) = .empty;
         var group_all = false;
+        var grouping_sets: ?[]const u64 = null;
         if (try p.accept("group")) {
             try p.expect("by");
             group_all = try p.accept("all");
-            if (!group_all) while (true) {
-                try group_by.append(p.arena, try p.expr());
-                if (!try p.accept(",")) break;
-            };
+            if (!group_all) grouping_sets = try p.groupings(&group_by);
         }
         const having = if (try p.accept("having")) try p.expr() else null;
         // DuckDB takes these two in any order.
@@ -509,11 +535,104 @@ pub const Parser = struct {
             .from = from.items,
             .where = where,
             .group_by = group_by.items,
+            .sets = grouping_sets,
             .group_all = group_all,
             .having = having,
             .qualify = qualify,
         };
         return result;
+    }
+
+    const max_sets = 4096;
+
+    /// What follows GROUP BY. The keys go to `keys`. Returns null if they are only listed.
+    fn groupings(p: *Parser, keys: *std.ArrayList(*const Expr)) Error!?[]const u64 {
+        var special = false;
+        var all_sets: []const u64 = &.{0};
+        while (true) {
+            // Several of them are combined, each with each.
+            const own = try p.grouping(keys, &special);
+            if (all_sets.len * own.len > max_sets) return p.diag.fail("GROUP BY supports up to {d} grouping sets", .{max_sets});
+            const both = try p.arena.alloc(u64, all_sets.len * own.len);
+            for (both, 0..) |*to, i| to.* = all_sets[i / own.len] | own[i % own.len];
+            all_sets = both;
+            if (!try p.accept(",")) return if (special) all_sets else null;
+        }
+    }
+
+    /// One part of GROUP BY, as the sets that it stands for.
+    fn grouping(p: *Parser, keys: *std.ArrayList(*const Expr), special: *bool) Error![]const u64 {
+        const cube = p.at("cube");
+        if ((cube or p.at("rollup")) and p.followedBy("(")) {
+            special.* = true;
+            try p.advance();
+            try p.advance();
+            var parts: std.ArrayList(u64) = .empty;
+            while (true) {
+                try parts.append(p.arena, try p.together(keys, special));
+                if (!try p.accept(",")) break;
+            }
+            try p.expect(")");
+            const n = parts.items.len;
+            if (cube and n > 12) return p.diag.fail("CUBE supports up to 12 columns", .{});
+            const result = try p.arena.alloc(u64, if (cube) @as(usize, 1) << @intCast(n) else n + 1);
+            // The first one has everything, and the last one nothing.
+            for (result, 0..) |*set_, i| {
+                set_.* = 0;
+                for (parts.items, 0..) |part, k| {
+                    const left_out = if (cube) i >> @intCast(n - 1 - k) & 1 != 0 else k >= n - i;
+                    if (!left_out) set_.* |= part;
+                }
+            }
+            return result;
+        }
+        if (p.at("grouping") and p.followedBy("sets")) {
+            special.* = true;
+            try p.nest();
+            defer p.depth -= 1;
+            try p.advance();
+            try p.advance();
+            try p.expect("(");
+            var result: std.ArrayList(u64) = .empty;
+            while (true) {
+                try result.appendSlice(p.arena, try p.grouping(keys, special));
+                if (result.items.len > max_sets) return p.diag.fail("GROUP BY supports up to {d} grouping sets", .{max_sets});
+                if (!try p.accept(",")) break;
+            }
+            try p.expect(")");
+            return result.items;
+        }
+        return p.arena.dupe(u64, &.{try p.together(keys, special)});
+    }
+
+    /// One key, several in parentheses, or none in empty ones.
+    fn together(p: *Parser, keys: *std.ArrayList(*const Expr), special: *bool) Error!u64 {
+        const start = p.*;
+        if (try p.accept("(")) {
+            if (try p.accept(")")) {
+                special.* = true;
+                return 0;
+            }
+            const first = try p.expr();
+            if (p.at(",")) {
+                var set_ = try p.keyOf(keys, first);
+                while (try p.accept(",")) set_ |= try p.keyOf(keys, try p.expr());
+                try p.expect(")");
+                return set_;
+            }
+            // It is the start of an expression, such as (a + b) * 2.
+            p.* = start;
+        }
+        return p.keyOf(keys, try p.expr());
+    }
+
+    fn keyOf(p: *Parser, keys: *std.ArrayList(*const Expr), e: *const Expr) Error!u64 {
+        const i = for (keys.items, 0..) |k, i| {
+            if (equal(k, e)) break i;
+        } else keys.items.len;
+        if (i == 64) return p.diag.fail("GROUP BY supports up to 64 columns", .{});
+        if (i == keys.items.len) try keys.append(p.arena, e);
+        return @as(u64, 1) << @intCast(i);
     }
 
     fn rows(p: *Parser) Error![]const []const *const Expr {
@@ -598,7 +717,7 @@ pub const Parser = struct {
     fn fromPrimary(p: *Parser) Error!*const From {
         const item = try p.arena.create(From);
         if (try p.accept("(")) {
-            if (!p.at("select") and !p.at("with") and !p.at("values")) {
+            if (!p.at("select") and !p.at("with") and !p.at("values") and !try p.startsQuery(0)) {
                 const inner = try p.fromItem();
                 try p.expect(")");
                 return inner;
@@ -623,6 +742,24 @@ pub const Parser = struct {
             item.* = .{ .table = .{ .name = name, .alias = as, .columns = try p.columnNames() } };
         }
         return item;
+    }
+
+    /// Whether the parenthesis here starts a query, such as (SELECT 1) UNION SELECT 2, and not a
+    /// join, such as (SELECT 1) AS a JOIN b. Changes nothing.
+    fn startsQuery(p: *Parser, depth: usize) Error!bool {
+        if (!p.at("(")) return false;
+        const start = p.*;
+        defer p.* = start;
+        try p.advance();
+        if (depth < max_depth and !p.at("select") and !p.at("with") and !p.at("values") and !try p.startsQuery(depth + 1)) return false;
+        var open: usize = 1;
+        while (open > 0) : (try p.advance()) {
+            if (p.token.tag == .end) return true;
+            if (p.at("(")) open += 1;
+            if (p.at(")")) open -= 1;
+        }
+        for ([_][]const u8{ ")", "union", "except", "intersect", "order", "limit", "offset" }) |word| if (p.at(word)) return true;
+        return false;
     }
 
     /// read_csv('path', header = true, delim = ';', all_varchar = true)
@@ -795,11 +932,17 @@ pub const Parser = struct {
     }
 
     fn product(p: *Parser) Error!*const Expr {
-        var left = try p.postfix();
+        var left = try p.power();
         while (true) {
             const op: BinaryOp = if (try p.accept("*")) .mul else if (try p.accept("/")) .div else if (try p.accept("//")) .int_div else if (try p.accept("%")) .mod else return left;
-            left = try p.binary(op, left, try p.postfix());
+            left = try p.binary(op, left, try p.power());
         }
+    }
+
+    fn power(p: *Parser) Error!*const Expr {
+        var left = try p.postfix();
+        while (try p.accept("**") or try p.accept("^")) left = try p.binary(.pow, left, try p.postfix());
+        return left;
     }
 
     fn postfix(p: *Parser) Error!*const Expr {
@@ -883,7 +1026,8 @@ pub const Parser = struct {
         switch (e.*) {
             .aggregate => |a| {
                 if (a.distinct) return p.diag.fail("DISTINCT in window functions is not supported yet", .{});
-                const func = std.meta.stringToEnum(window.Function, @tagName(a.func)).?;
+                const func = std.meta.stringToEnum(window.Function, @tagName(a.func)) orelse
+                    return p.diag.fail("{s} is not supported as a window function yet", .{name});
                 return p.new(.{ .window = .{ .func = func, .args = if (a.arg) |x| try p.arena.dupe(*const Expr, &.{x}) else &.{}, .over = over_ } });
             },
             .call => |c| for (std.enums.values(window.Function)) |f| if (std.ascii.eqlIgnoreCase(c.name, @tagName(f)))
@@ -1041,11 +1185,11 @@ pub const Parser = struct {
             try args.append(p.arena, try p.expr());
             return p.new(.{ .call = .{ .name = part, .args = args.items } });
         }
-        for (std.enums.values(AggregateFn)) |f| if (is(name, @tagName(f))) {
+        if (AggregateFn.named(name)) |f| {
             if (f == .count and try p.accept("*")) return p.new(.{ .aggregate = .{ .func = f, .arg = null } });
             const distinct = try p.accept("distinct");
             return p.new(.{ .aggregate = .{ .func = f, .arg = try p.expr(), .distinct = distinct } });
-        };
+        }
         if (!p.at(")")) while (true) {
             try args.append(p.arena, try p.expr());
             // substring(x FROM 1 FOR 2)
@@ -1109,6 +1253,15 @@ pub const Parser = struct {
         return std.ascii.eqlIgnoreCase(p.token.text, text);
     }
 
+    /// Whether `text` comes right after the word here.
+    fn followedBy(p: *const Parser, text: []const u8) bool {
+        var copy_ = p.*;
+        var unused: Diagnostic = .{};
+        copy_.diag = &unused;
+        copy_.advance() catch return false;
+        return copy_.at(text);
+    }
+
     fn accept(p: *Parser, text: []const u8) Error!bool {
         if (!p.at(text)) return false;
         try p.advance();
@@ -1163,7 +1316,7 @@ pub const Parser = struct {
             }
             p.token = .{ .tag = if (c == '"') .quoted else .string, .text = s[start..end] };
         } else {
-            for ([_][]const u8{ "<=", ">=", "<>", "!=", "||", "::", "//", "==" }) |two| {
+            for ([_][]const u8{ "<=", ">=", "<>", "!=", "||", "::", "//", "==", "**" }) |two| {
                 if (std.mem.startsWith(u8, s[start..], two)) end = start + 2;
             }
             p.token = .{ .tag = .symbol, .text = s[start..end] };

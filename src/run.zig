@@ -470,9 +470,13 @@ pub fn execute(gpa: Allocator, arena: Allocator, p: *Pipeline, pool: *Pool, diag
     for (workers) |*w| {
         if (w.err) |e| return e;
         if (w.prepared) used += 1;
-        if (w.prepared) if (w.machine.failed_cast) |node|
-            return diag.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(p.nodes[node].type.kind)});
-        if (w.prepared and w.machine.overflow) return diag.fail("a value does not fit in 64 bits", .{});
+        if (w.prepared and w.machine.failed) {
+            const node = p.nodes[w.machine.failing];
+            return switch (node.op) {
+                .parse, .limit, .from_double => diag.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(node.type.kind)}),
+                else => diag.fail("a value does not fit in 64 bits", .{}),
+            };
+        }
     }
     // There is always one result, even without rows.
     if (used == 0) {
@@ -707,14 +711,24 @@ pub fn tableOf(arena: Allocator, chunks: []const Chunk, infos: []const ColumnInf
 // ---------------------------------------------------------------------------------------------
 // Groups
 
-/// What one word, or two, of a group hold.
+/// What some words of a group hold.
 pub const State = struct {
-    kind: enum { count, sum64, sum128, sum_double, min, max, min_double, max_double, min_text, max_text },
+    /// `spread` is the number of values, their average, and the sum of the squares of how far they
+    /// are from it.
+    kind: enum { count, sum64, sum128, sum_double, min, max, min_double, max_double, min_text, max_text, spread },
     arg: NodeIndex,
     /// For the least and greatest text. The state is the code of a string, or -1.
     strings: ?*const table.Strings = null,
     /// Position in the row of a group.
     at: usize = 0,
+
+    fn words(s: State) usize {
+        return switch (s.kind) {
+            .sum128 => 2,
+            .spread => 3,
+            else => 1,
+        };
+    }
 };
 
 pub const Key = struct {
@@ -776,7 +790,7 @@ pub const GroupPlan = struct {
             nullable = nullable or node.nullable;
         }
         var states: usize = 1;
-        for (g.states) |state| states += if (state.kind == .sum128) 2 else 1;
+        for (g.states) |state| states += state.words();
         layout.stride = states + g.keys.len + @intFromBool(nullable);
         if (range <= std.math.maxInt(u32)) {
             if (range > 1 << 14 and range <= rows *| 2 and clustered) {
@@ -799,7 +813,7 @@ pub const GroupPlan = struct {
         var at = layout.count + 1;
         for (g.states) |*state| {
             state.at = at;
-            at += if (state.kind == .sum128) 2 else 1;
+            at += state.words();
         }
         g.layout = layout;
     }
@@ -815,6 +829,26 @@ fn signed(word: *u64) *i64 {
 
 fn double(word: *u64) *f64 {
     return @ptrCast(word);
+}
+
+/// Adds a value, by the method of Welford.
+inline fn stepSpread(words: [*]u64, v: f64) void {
+    const s: *[3]f64 = @ptrCast(words);
+    s[0] += 1;
+    const before = v - s[1];
+    s[1] += before / s[0];
+    s[2] += before * (v - s[1]);
+}
+
+fn combineSpread(to: [*]u64, from: [*]u64) void {
+    const a: *[3]f64 = @ptrCast(to);
+    const b: *[3]f64 = @ptrCast(from);
+    if (b[0] == 0) return;
+    const count = a[0] + b[0];
+    const distance = b[1] - a[1];
+    a[2] += b[2] + distance * distance * a[0] / count * b[0];
+    a[1] += distance / count * b[0];
+    a[0] = count;
 }
 
 fn stepText(comptime greatest: bool, strings: *const table.Strings, word: *u64, v: i64) void {
@@ -889,6 +923,7 @@ const Groups = struct {
         for (g.plan.states) |state| switch (state.kind) {
             .count, .sum64, .sum_double => to[state.at] = 0,
             .sum128 => sum128(to, state.at).* = 0,
+            .spread => @memset(to[state.at..][0..3], 0),
             .min => signed(&to[state.at]).* = std.math.maxInt(i64),
             .max => signed(&to[state.at]).* = std.math.minInt(i64),
             .min_double => double(&to[state.at]).* = std.math.inf(f64),
@@ -954,6 +989,7 @@ const Groups = struct {
                 .count, .sum64 => a.* +%= b.*,
                 .sum128 => sum128(to, state.at).* += sum128(from, state.at).*,
                 .sum_double => double(a).* += double(b).*,
+                .spread => combineSpread(to + state.at, from + state.at),
                 .min => signed(a).* = @min(signed(a).*, signed(b).*),
                 .max => signed(a).* = @max(signed(a).*, signed(b).*),
                 .min_double => double(a).* = @min(double(a).*, double(b).*),
@@ -1147,6 +1183,7 @@ const Grouper = struct {
             .sum64 => signed(word).* +%= v,
             .sum128 => sum128(row, at).* += v,
             .sum_double => double(word).* += vector.asDouble(v),
+            .spread => stepSpread(row + at, vector.asDouble(v)),
             .min => signed(word).* = @min(signed(word).*, v),
             .max => signed(word).* = @max(signed(word).*, v),
             .min_double => double(word).* = @min(double(word).*, vector.asDouble(v)),
@@ -1321,6 +1358,14 @@ const Output = struct {
         if (a.func == .count) return .{ .integer = count };
         if (count == 0) return .null;
         const state = o.plan.states[a.state];
+        if (state.kind == .spread) {
+            const words: *const [3]f64 = @ptrCast(row + state.at);
+            const sample = a.func == .stddev_samp or a.func == .var_samp;
+            const n = words[0] - @as(f64, if (sample) 1 else 0);
+            if (n < 1) return .null;
+            const variance = words[2] / n;
+            return .{ .double = if (a.func == .stddev_samp or a.func == .stddev_pop) @sqrt(variance) else variance };
+        }
         const value: Cell = switch (state.kind) {
             .sum128 => .{ .integer = sum128(@constCast(row), state.at).* },
             .sum_double, .min_double, .max_double => .{ .double = @bitCast(row[state.at]) },

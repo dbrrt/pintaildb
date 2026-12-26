@@ -17,7 +17,7 @@
 
 pintaildb runs inside your program or from the command line. It has no dependency but the Zig standard library.
 
-It is young: it answers analytical queries over tables in memory, among them all 22 queries of TPC-H, and does not store anything on disk yet.
+It is young: it answers analytical queries over tables in memory, among them all 22 queries of TPC-H and all 99 of TPC-DS, and does not store anything on disk yet.
 
 ## Try it
 
@@ -43,12 +43,12 @@ Basel,1,2.25
 - `CREATE TABLE` with integer types, `DECIMAL` up to 18 digits, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `VARCHAR`, with `NULL` and `NOT NULL`
 - `COPY ... FROM` a CSV file, with `HEADER` and `DELIMITER`, and quoted fields
 - `SELECT ... FROM 'file.csv'` and `read_csv`, which find out the format and the types
-- `SELECT` with inner, left, right and full joins, subqueries (`IN`, `EXISTS`, scalar and correlated ones), `WITH`, `WITH RECURSIVE`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `UNION`, `INTERSECT` and `EXCEPT`
+- `SELECT` with inner, left, right and full joins, subqueries (`IN`, `EXISTS`, scalar and correlated ones), `WITH`, `WITH RECURSIVE`, `GROUP BY`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `UNION`, `INTERSECT` and `EXCEPT`
 - Window functions with frames, named windows, and `QUALIFY`
 - `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE AS`, `DROP TABLE`, `VALUES`, and `SET threads`
 - `COPY ... TO` a CSV file, on all threads
 - `EXPLAIN ANALYZE`, `SHOW TABLES` and `DESCRIBE`
-- `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `TRY_CAST`, `||`, `replace`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `extract`, and the aggregates `count`, `sum`, `avg`, `min` and `max`
+- `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `TRY_CAST`, `||`, `replace`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `floor`, `sqrt`, `power`, `ln`, `greatest`, `least`, `extract`, and the aggregates `count`, `sum`, `avg`, `min`, `max`, `stddev` and `variance`
 
 Not yet: transactions, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
 
@@ -162,6 +162,7 @@ To run it yourself, with [uv](https://docs.astral.sh/uv/) installed:
 ```sh
 uv run bench/run.py                              # against DuckDB
 uv run bench/run.py --suite tpch                 # all 22 TPC-H queries
+uv run bench/run.py --suite tpcds                # all 99 TPC-DS queries
 uv run bench/run.py --against path/to/pintaildb  # against another build
 ```
 
@@ -186,6 +187,7 @@ The home page is in [`site/`](site), plain HTML and CSS. A push to `main` publis
 ```sh
 zig build test
 uv run bench/tpch.py --sf 0.01   # the results of all TPC-H queries equal those of DuckDB
+uv run bench/tpch.py --suite tpcds --sf 0.01   # and of all TPC-DS queries
 uv run test/compare.py           # so do those of random queries over tables full of NULL
 ```
 

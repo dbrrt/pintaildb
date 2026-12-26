@@ -402,7 +402,7 @@ pub const Engine = struct {
         const all = std.math.maxInt(usize);
         const limit = q.limit orelse return all;
         if (q.from.len != 1 or q.from[0].* != .table or !std.ascii.eqlIgnoreCase(q.from[0].table.name, name)) return all;
-        if (q.distinct or q.where != null or q.group_by.len > 0 or q.group_all or q.having != null or q.qualify != null or q.order_by.len > 0) return all;
+        if (q.distinct or q.where != null or q.group_by.len > 0 or q.sets != null or q.group_all or q.having != null or q.qualify != null or q.order_by.len > 0) return all;
         for (q.items) |item| if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr) or hasQuery(item.expr.expr))) return all;
         return q.offset +| limit;
     }
@@ -721,6 +721,9 @@ const Grouping = struct {
     keys: std.ArrayList(NodeIndex) = .empty,
     aggregates: std.ArrayList(Item) = .empty,
     items: []const sql.SelectItem,
+    /// Which keys the groups have, for ROLLUP and the like. The result then has one more column with
+    /// the number of the set.
+    sets: []const Set = &.{},
 
     const Item = struct { func: sql.AggregateFn, arg: ?NodeIndex, distinct: bool };
 
@@ -1055,7 +1058,14 @@ const Block = struct {
     // --- Nodes
 
     /// Equal nodes become one, so that a vector computes them once.
-    fn add(b: *Block, node: Node) Error!NodeIndex {
+    fn add(b: *Block, given: Node) Error!NodeIndex {
+        var node = given;
+        const Context = struct { nodes: []const Node, can_fail: *bool };
+        node.eachInput(Context{ .nodes = b.nodes.items, .can_fail = &node.can_fail }, struct {
+            fn check(c: Context, input: NodeIndex) void {
+                c.can_fail.* = c.can_fail.* or c.nodes[input].can_fail;
+            }
+        }.check);
         for (b.nodes.items, 0..) |other, i| if (std.meta.eql(node, other)) return @intCast(i);
         try b.nodes.append(b.e.arena, node);
         return @intCast(b.nodes.items.len - 1);
@@ -1115,7 +1125,7 @@ const Block = struct {
             .constant, .null => 0,
             inline .arith, .float, .divide, .compare => |x| b.uses(x.left) | b.uses(x.right),
             .both, .either => |x| b.uses(x.left) | b.uses(x.right),
-            inline .to_double, .round, .time, .map, .parse, .limit, .from_double, .lookup => |x| b.uses(x.arg),
+            inline .to_double, .math, .round, .time, .map, .parse, .limit, .from_double, .lookup => |x| b.uses(x.arg),
             .case => |x| {
                 var set = b.uses(x.otherwise);
                 for (x.branches) |branch| set |= b.uses(branch.condition) | b.uses(branch.value);
@@ -1159,7 +1169,7 @@ const Block = struct {
             .column => |c| if (b.mergedColumn(c) != null) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             // A second one would be another column, which is not the key of a group anymore.
             .binary => |x| if (x.op == .concat) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
-            .cast, .case, .call, .like, .in_list, .window => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
+            .cast, .case, .call, .like, .in_list, .window, .exists, .in_query, .scalar => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             else => {},
         };
         return node;
@@ -1217,8 +1227,8 @@ const Block = struct {
                 return b.case(conditions, values);
             },
             .in_list => |x| return b.bindList(x.value, x.items),
-            .in_query => return b.fail("IN with a subquery is only supported as a condition of WHERE on its own", .{}),
-            .exists => return b.fail("EXISTS is only supported as a condition of WHERE on its own", .{}),
+            .in_query => |x| return b.membership(x.query, x.value),
+            .exists => |q| return b.membership(q, null),
             .scalar => |q| return b.scalar(q),
             .like => |x| {
                 const pattern = switch (x.pattern.*) {
@@ -1236,6 +1246,7 @@ const Block = struct {
     fn bindGrouped(b: *Block, g: *Grouping, e: *const Expr) Error!?NodeIndex {
         switch (e.*) {
             .aggregate => return try b.columnNode(0, g.keys.items.len + try g.aggregate(e)),
+            .call => |c| if (std.ascii.eqlIgnoreCase(c.name, "grouping") or std.ascii.eqlIgnoreCase(c.name, "grouping_id")) return try b.groupingOf(g, c.args),
             .null, .boolean, .number, .double, .date, .timestamp, .string, .interval, .scalar, .exists, .in_query, .window => return null,
             .column => |c| if (try g.block.resolve(c) == null) {
                 if (c.table == null) if (namedItem(g.items, c.name)) |item| if (!sql.equal(item, e)) return try b.bind(item);
@@ -1243,8 +1254,13 @@ const Block = struct {
             },
             else => if (hasAggregate(e) or hasWindow(e)) return null,
         }
-        // Subqueries inside of `e` are looked at when its parts are bound.
-        if (hasQuery(e)) return null;
+        // Subqueries inside of `e` are looked at when its parts are bound, unless all of it is a key.
+        if (hasQuery(e)) {
+            for (g.block.bound.items) |a| if (sql.equal(a.expr, e)) {
+                for (g.keys.items, 0..) |k, i| if (k == a.node) return try b.columnNode(0, i);
+            };
+            return null;
+        }
         const node = g.block.value(e) catch |err| {
             if (e.* == .column) return err;
             return null;
@@ -1253,6 +1269,21 @@ const Block = struct {
         if (e.* == .place) return b.fail("* cannot be used with GROUP BY", .{});
         if (e.* == .column) return b.fail("{s} must be in GROUP BY, or inside of an aggregate", .{e.column.name});
         return null;
+    }
+
+    /// One bit for each key, the last one lowest: 1 if the row is not grouped by it.
+    fn groupingOf(b: *Block, g: *Grouping, args: []const *const Expr) Error!NodeIndex {
+        if (args.len == 0 or args.len > 31) return b.fail("grouping needs between 1 and 31 columns of GROUP BY", .{});
+        const codes = try b.e.arena.alloc(i32, @max(g.sets.len, 1));
+        @memset(codes, 0);
+        for (args) |arg| {
+            const node = try g.block.value(arg);
+            const key = std.mem.indexOfScalar(NodeIndex, g.keys.items, node) orelse return b.fail("grouping needs columns of GROUP BY", .{});
+            for (codes, 0..) |*code, i| code.* = code.* * 2 + @intFromBool(i < g.sets.len and g.sets[i] >> @intCast(key) & 1 == 0);
+        }
+        if (g.sets.len == 0) return b.constantNode(.{ .kind = .bigint }, 0);
+        const set = try b.columnNode(0, b.relations.items[0].table.columns.len - 1);
+        return b.add(.{ .type = .{ .kind = .bigint }, .op = .{ .map = .{ .arg = set, .codes = codes } }, .min = 0, .max = std.mem.max(i32, codes) });
     }
 
     fn textNode(b: *Block, text: []const u8) Error!NodeIndex {
@@ -1395,6 +1426,7 @@ const Block = struct {
                 right = try b.toDouble(right);
                 return b.float(.div, left, right);
             },
+            .pow => return b.float(.pow, try b.toDouble(left), try b.toDouble(right)),
             .int_div, .mod => return b.divide(op == .mod, left, right),
             .concat => unreachable,
             .@"and", .@"or" => unreachable,
@@ -1594,6 +1626,7 @@ const Block = struct {
                 .sub => p - q,
                 .mul => p * q,
                 .div => p / q,
+                .pow => std.math.pow(f64, p, q),
             } + 0.0));
         };
         return b.add(.{ .type = .{ .kind = .double }, .op = .{ .float = .{ .op = op, .left = left, .right = right } }, .can_fail = l.can_fail or r.can_fail, .nullable = l.nullable or r.nullable });
@@ -2046,8 +2079,9 @@ const Block = struct {
             return b.measure(try b.value(args[0]), text);
         }
         if (args.len == 1) {
-            const Change = union(enum) { text: TextChange, length, abs, round };
-            const what: Change = if (is(name, "upper")) .{ .text = .upper } else if (is(name, "lower")) .{ .text = .lower } else if (is(name, "trim")) .{ .text = .trim } else if (is(name, "ltrim")) .{ .text = .ltrim } else if (is(name, "rtrim")) .{ .text = .rtrim } else if (is(name, "reverse")) .{ .text = .reverse } else if (is(name, "length") or is(name, "len")) .length else if (is(name, "abs")) .abs else if (is(name, "round")) .round else return b.fail("the function {s} is not supported", .{name});
+            if (try b.math(name, args[0])) |node| return node;
+            const Change = union(enum) { text: TextChange, length, abs };
+            const what: Change = if (is(name, "upper")) .{ .text = .upper } else if (is(name, "lower")) .{ .text = .lower } else if (is(name, "trim")) .{ .text = .trim } else if (is(name, "ltrim")) .{ .text = .ltrim } else if (is(name, "rtrim")) .{ .text = .rtrim } else if (is(name, "reverse")) .{ .text = .reverse } else if (is(name, "length") or is(name, "len")) .length else if (is(name, "abs")) .abs else return b.fail("the function {s} is not supported", .{name});
             const arg = try b.value(args[0]);
             const n = b.at(arg);
             switch (what) {
@@ -2059,18 +2093,25 @@ const Block = struct {
                     var both_ = [2]NodeIndex{ try b.arith(.sub, zero, arg), arg };
                     return b.case(&.{try b.compare(.lt, arg, zero)}, &both_);
                 },
-                .round => {
-                    if (n.type.kind == .double) return b.fail("round of double is not supported yet", .{});
-                    return b.cast(arg, .{ .kind = if (n.type.scale == 0) .bigint else .decimal });
-                },
             }
         }
         if (is(name, "round") and args.len == 2) {
-            const arg = try b.value(args[0]);
-            const n = b.at(arg);
-            const digits = b.constantOf(try b.value(args[1]));
-            if (!isNumber(n.type) or digits == null or digits.? < 0) return b.fail("this kind of round is not supported yet", .{});
-            return if (digits.? >= n.type.scale) arg else b.cast(arg, .{ .kind = .decimal, .scale = @intCast(digits.?) });
+            const digits = b.constantOf(try b.value(args[1])) orelse return b.fail("round needs a constant number of digits", .{});
+            return b.rounded(try b.value(args[0]), .half_up, digits);
+        }
+        if (is(name, "pi") and args.len == 0) return b.constantNode(.{ .kind = .double }, @bitCast(@as(f64, std.math.pi)));
+        if (args.len == 2 and (is(name, "power") or is(name, "pow"))) return b.bindBinary(.pow, args[0], args[1]);
+        if (args.len == 2 and is(name, "mod")) return b.bindBinary(.mod, args[0], args[1]);
+        if (args.len == 2 and is(name, "ifnull")) return b.call("coalesce", args);
+        if (args.len > 0 and (is(name, "greatest") or is(name, "least"))) {
+            var best = try b.value(args[0]);
+            for (args[1..]) |arg| {
+                const other = try b.value(arg);
+                // NULL only counts if there is nothing else.
+                var both_ = [3]NodeIndex{ best, other, best };
+                best = try b.case(&.{ try b.isNull(other), try b.either(try b.isNull(best), try b.compare(if (is(name, "least")) .lt else .gt, other, best)) }, &both_);
+            }
+            return best;
         }
         if (is(name, "nullif") and args.len == 2) {
             const arg = try b.value(args[0]);
@@ -2082,6 +2123,77 @@ const Block = struct {
             return b.case(&.{try b.condition(args[0])}, &both_);
         }
         return b.fail("the function {s} is not supported", .{name});
+    }
+
+    /// A condition that is never NULL itself.
+    fn isNull(b: *Block, arg: NodeIndex) Error!NodeIndex {
+        const n = b.at(arg);
+        if (n.op == .null) return b.boolean(true);
+        if (!n.nullable) return b.boolean(false);
+        return b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .is_null = arg }, .min = 0, .max = 1 });
+    }
+
+    /// Functions of one number. Null if it is none.
+    fn math(b: *Block, name: []const u8, arg_expr: *const Expr) Error!?NodeIndex {
+        const is = std.ascii.eqlIgnoreCase;
+        const rounding = .{ .{ "round", .half_up }, .{ "floor", .floor }, .{ "ceil", .ceil }, .{ "ceiling", .ceil }, .{ "trunc", .trunc } };
+        inline for (rounding) |f| if (is(name, f[0])) return try b.rounded(try b.value(arg_expr), f[1], 0);
+        inline for (.{ .{ "radians", std.math.pi / 180.0 }, .{ "degrees", 180.0 / std.math.pi } }) |f| if (is(name, f[0]))
+            return try b.float(.mul, try b.toDouble(try b.value(arg_expr)), try b.constantNode(.{ .kind = .double }, @bitCast(@as(f64, f[1]))));
+        if (is(name, "sign")) {
+            const arg = try b.value(arg_expr);
+            const zero = try b.constantNode(.{ .kind = .bigint }, 0);
+            var values = [_]NodeIndex{ try b.constantNode(.{ .kind = .bigint }, -1), try b.constantNode(.{ .kind = .bigint }, 1), zero, try b.nullNode(.{ .kind = .bigint }) };
+            const equal = try b.compare(.eq, arg, zero);
+            return try b.case(&.{ try b.compare(.lt, arg, zero), try b.compare(.gt, arg, zero), equal }, &values);
+        }
+        const functions = .{ .{ "sqrt", .sqrt }, .{ "cbrt", .cbrt }, .{ "exp", .exp }, .{ "ln", .ln }, .{ "log", .log10 }, .{ "log10", .log10 }, .{ "log2", .log2 }, .{ "sin", .sin }, .{ "cos", .cos }, .{ "tan", .tan } };
+        inline for (functions) |f| if (is(name, f[0])) return try b.mathNode(try b.toDouble(try b.value(arg_expr)), f[1], 1);
+        return null;
+    }
+
+    fn mathNode(b: *Block, arg: NodeIndex, comptime op: vector.MathOp, unit: f64) Error!NodeIndex {
+        const n = b.at(arg);
+        if (n.op == .null) return arg;
+        if (b.constantOf(arg)) |v| return b.constantNode(n.type, @bitCast(op.of(vector.asDouble(v), unit) + 0.0));
+        return b.add(.{ .type = n.type, .op = .{ .math = .{ .op = op, .unit = unit, .arg = arg } }, .nullable = n.nullable });
+    }
+
+    /// A number with fewer digits after the point, or with zeros before it if `digits` is negative.
+    fn rounded(b: *Block, arg: NodeIndex, comptime mode: vector.Rounding, digits: i64) Error!NodeIndex {
+        const n = b.at(arg);
+        if (n.op == .null) return arg;
+        if (n.type.kind == .double) {
+            const op: vector.MathOp = switch (mode) {
+                .half_up => .round,
+                .floor => .floor,
+                .ceil => .ceil,
+                .trunc => .trunc,
+            };
+            return b.mathNode(arg, op, std.math.pow(f64, 10, @floatFromInt(std.math.clamp(digits, -400, 400))));
+        }
+        if (!isNumber(n.type)) return b.fail("{s} is not a number", .{@tagName(n.type.kind)});
+        if (digits >= n.type.scale) return arg;
+        const scale: u8 = @intCast(@max(digits, 0));
+        const to: Type = .{ .kind = if (scale == 0) .bigint else .decimal, .scale = scale };
+        const dropped = n.type.scale - digits;
+        if (dropped > 18) return b.constantNode(to, 0);
+        const divisor = table.pow10(@intCast(dropped));
+        const result = if (b.constantOf(arg)) |v| try b.constantNode(to, switch (mode) {
+            .half_up => half: {
+                const half = @divTrunc(divisor, 2);
+                const rest = @rem(v, divisor);
+                break :half @divTrunc(v, divisor) + @as(i64, @intFromBool(rest >= half)) - @intFromBool(rest <= -half);
+            },
+            else => vector.roundTo(mode, v, divisor),
+        }) else try b.add(.{
+            .type = to,
+            .op = .{ .round = .{ .arg = arg, .divisor = divisor, .mode = mode } },
+            .min = @divFloor(n.min, divisor),
+            .max = @divFloor(n.max, divisor) + 1,
+            .nullable = n.nullable,
+        });
+        return if (digits >= 0) result else b.arith(.mul, result, try b.constantNode(.{ .kind = .bigint }, table.pow10(@intCast(-digits))));
     }
 
     /// A new string for each different string.
@@ -2726,6 +2838,29 @@ const Block = struct {
         inner_keys: std.ArrayList(*const Expr) = .empty,
         rest: std.ArrayList(*const Expr) = .empty,
 
+        fn add(c: *Correlation, b: *Block, inner: *Block, list: []const *const Expr) Error!void {
+            const arena = b.e.arena;
+            for (list) |e| {
+                if (e.* == .binary and e.binary.op == .eq) {
+                    const l = try b.sides(inner, e.binary.left);
+                    const r = try b.sides(inner, e.binary.right);
+                    if (!l.outer and l.inner and !r.inner) {
+                        try c.inner_keys.append(arena, e.binary.left);
+                        try c.outer_keys.append(arena, e.binary.right);
+                        continue;
+                    }
+                    if (!l.inner and !r.outer and r.inner) {
+                        try c.inner_keys.append(arena, e.binary.right);
+                        try c.outer_keys.append(arena, e.binary.left);
+                        continue;
+                    }
+                }
+                if ((try b.sides(inner, e)).outer) {
+                    try c.rest.append(arena, e);
+                } else c.own = if (c.own) |own| try operation(arena, .@"and", own, e) else e;
+            }
+        }
+
         fn any(c: Correlation) bool {
             return c.outer_keys.items.len + c.rest.items.len > 0;
         }
@@ -2736,30 +2871,17 @@ const Block = struct {
         var c: Correlation = .{};
         var list: std.ArrayList(*const Expr) = .empty;
         if (where) |w| try conjunctsOf(arena, w, &list);
-        for (list.items) |e| {
-            if (!(try b.sides(inner, e)).outer) {
-                if (c.own) |own| {
-                    const both_ = try arena.create(Expr);
-                    both_.* = .{ .binary = .{ .op = .@"and", .left = own, .right = e } };
-                    c.own = both_;
-                } else c.own = e;
+        for (list.items) |given| {
+            if (!(try b.sides(inner, given)).outer) {
+                c.own = if (c.own) |own| try operation(arena, .@"and", own, given) else given;
                 continue;
             }
-            if (e.* == .binary and e.binary.op == .eq) {
-                const l = try b.sides(inner, e.binary.left);
-                const r = try b.sides(inner, e.binary.right);
-                if (!l.outer and !r.inner) {
-                    try c.inner_keys.append(arena, e.binary.left);
-                    try c.outer_keys.append(arena, e.binary.right);
-                    continue;
-                }
-                if (!l.inner and !r.outer) {
-                    try c.inner_keys.append(arena, e.binary.right);
-                    try c.outer_keys.append(arena, e.binary.left);
-                    continue;
-                }
-            }
-            try c.rest.append(arena, e);
+            if (given.* == .binary and given.binary.op == .@"or") if (try commonParts(arena, given)) |parts| {
+                // One of the parts may be a key.
+                try c.add(b, inner, parts);
+                continue;
+            };
+            try c.add(b, inner, &.{given});
         }
         return c;
     }
@@ -2770,7 +2892,7 @@ const Block = struct {
         const names = try b.e.with(q, b.names);
         const inner = try b.e.open(q, names);
         var c = try b.correlate(inner, q.where);
-        const plain = q.group_by.len == 0 and q.having == null and q.qualify == null and q.limit == null and q.offset == 0 and for (q.items) |item| {
+        const plain = q.group_by.len == 0 and q.sets == null and q.having == null and q.qualify == null and q.limit == null and q.offset == 0 and for (q.items) |item| {
             if (item == .star and in != null) break false;
             if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr))) break false;
         } else true;
@@ -2848,6 +2970,111 @@ const Block = struct {
         for (c.rest.items) |e| try b.relations.items[index].residual.append(arena, try b.condition(e));
     }
 
+    /// EXISTS, or IN if there is a value, as a condition that can stand anywhere. The subquery gives
+    /// each key once, and a left join tells whether a row has one.
+    fn membership(b: *Block, q: *const sql.Select, in: ?*const Expr) Error!NodeIndex {
+        const arena = b.e.arena;
+        const names = try b.e.with(q, b.names);
+        const inner = try b.e.open(q, names);
+        var c = try b.correlate(inner, q.where);
+        const correlated = c.any();
+        var t: *const Table = undefined;
+        if (!correlated) {
+            t = try finish(b.e, inner, q);
+            if (in == null) return b.boolean(t.rows > 0);
+            if (t.columns.len != 1) return b.fail("the subquery of IN needs one column", .{});
+            if (t.rows == 0) return b.boolean(false);
+        } else {
+            const plain = q.group_by.len == 0 and q.sets == null and q.having == null and q.qualify == null and q.limit == null and q.offset == 0 and for (q.items) |item| {
+                if (item == .star and in != null) break false;
+                if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr))) break false;
+            } else true;
+            if (b.grouping == null and in == null and (!plain or c.rest.items.len > 0)) return b.markRows(q);
+            if (!plain or b.grouping != null or c.rest.items.len > 0)
+                return b.fail("this kind of correlated subquery is only supported as a condition of WHERE on its own", .{});
+            if (in != null and q.items.len != 1) return b.fail("the subquery of IN needs one column", .{});
+            try b.reduce(inner, c, 0);
+            if (in) |v| {
+                try c.outer_keys.append(arena, v);
+                try c.inner_keys.append(arena, q.items[0].expr.expr);
+            }
+            const items = try arena.alloc(sql.SelectItem, c.inner_keys.items.len);
+            for (items, c.inner_keys.items) |*to, k| to.* = .{ .expr = .{ .expr = k, .name = "", .named = false } };
+            const query = try arena.create(sql.Select);
+            query.* = .{ .items = items, .where = c.own };
+            t = try b.e.query(query, names, inner);
+        }
+        const outer_exprs = if (correlated) c.outer_keys.items else try arena.dupe(*const Expr, &.{in.?});
+        const outers = try arena.alloc(NodeIndex, outer_exprs.len);
+        for (outers, outer_exprs) |*outer, e| outer.* = try b.value(e);
+        // Different integers can be the same double, so they become one before repeats are dropped.
+        const types = try arena.alloc(Type, outers.len);
+        const no_names = try arena.alloc([]const u8, outers.len);
+        for (types, no_names, t.columns, outers) |*to, *name, column, outer| {
+            name.* = "";
+            to.* = if (b.at(outer).type.kind == .double and isNumber(column.type)) .{ .kind = .double } else column.type;
+        }
+        t = try distinct(b.e, try b.e.convert(t, types, no_names, 0));
+
+        const last = outers.len - 1;
+        const absent_known = in == null or t.columns[last].valid == null;
+        if (correlated and in != null and (!absent_known or b.at(outers[last]).nullable))
+            return b.fail("IN with a correlated subquery and NULL is only supported as a condition of WHERE on its own", .{});
+        const index = try b.addRelation(.{ .name = "", .table = t, .kind = .left, .optional = true, .visible = false });
+        b.referenced |= single(index);
+        for (outers, 0..) |key, i| {
+            var outer = key;
+            var own = try b.columnNode(index, i);
+            try b.unify(&outer, &own);
+            const r = &b.relations.items[index];
+            try r.outer_keys.append(arena, outer);
+            try r.inner_keys.append(arena, own);
+        }
+        // A NULL is never equal, so a row that found something has a value here.
+        const found = try b.negate(try b.isNull(try b.columnNode(index, 0)));
+        if (correlated) return found;
+        const no = if (absent_known) try b.boolean(false) else try b.nullNode(.{ .kind = .boolean });
+        var values = [3]NodeIndex{ try b.boolean(true), try b.nullNode(.{ .kind = .boolean }), no };
+        const missing = try b.isNull(outers[0]);
+        if (absent_known and b.constantOf(missing) == 0) return found;
+        return b.case(&.{ found, missing }, &values);
+    }
+
+    /// EXISTS with conditions that are not equalities. Notes which rows a join would keep.
+    fn markRows(b: *Block, q: *const sql.Select) Error!NodeIndex {
+        const arena = b.e.arena;
+        const rows = (try b.fixRows()).rows;
+        const row = try b.attachColumn(.{ .name = "", .type = .{ .kind = .bigint }, .values = .{ .w32 = @ptrCast(try b.positions(rows)) }, .max = @intCast(rows -| 1) });
+        const other = try b.clone();
+        try other.semiJoin(q, null, false);
+        const kept = try other.collect(&.{row}, &.{""});
+        const flags: table.Values = try .alloc(arena, rows, 0, 1);
+        @memset(flags.w8, 0);
+        if (kept.rows > 0) switch (kept.columns[0].values) {
+            inline else => |items| for (items) |i| {
+                flags.w8[@intCast(i)] = 1;
+            },
+        };
+        const flag = try b.attachColumn(.{ .name = "", .type = .{ .kind = .boolean }, .values = flags, .max = 1 });
+        return b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .truth = flag }, .min = 0, .max = 1 });
+    }
+
+    /// A copy that can change without changing this one.
+    fn clone(b: *const Block) Error!*Block {
+        const arena = b.e.arena;
+        const block = try arena.create(Block);
+        block.* = b.*;
+        block.nodes = try b.nodes.clone(arena);
+        block.relations = try b.relations.clone(arena);
+        block.conjuncts = try b.conjuncts.clone(arena);
+        block.edges = try b.edges.clone(arena);
+        block.bound = try b.bound.clone(arena);
+        for (block.relations.items) |*r| inline for (.{ "filters", "outer_keys", "inner_keys", "residual", "children" }) |name| {
+            @field(r, name) = try @field(r, name).clone(arena);
+        };
+        return block;
+    }
+
     /// A subquery that stands for one value.
     fn scalar(b: *Block, q: *const sql.Select) Error!NodeIndex {
         const arena = b.e.arena;
@@ -2858,17 +3085,19 @@ const Block = struct {
         if (!c.any()) {
             const t = try finish(b.e, inner, q);
             if (t.rows > 1) return b.fail("a subquery that is a value gave more than one row", .{});
-            const column = t.columns[0];
-            const cell: run.Cell = if (t.rows == 0) .null else run.cellOf(&column, 0);
-            return switch (cell) {
-                .null => b.nullNode(column.type),
-                .double => |v| b.constantNode(column.type, @bitCast(v)),
-                .integer => |v| if (column.strings) |s| b.textNode(s.items[@intCast(v)]) else b.constantNode(column.type, @intCast(v)),
-            };
+            return b.constantCell(t);
         }
         const item = q.items[0].expr.expr;
-        if (b.grouping != null or c.rest.items.len > 0 or q.group_by.len > 0 or q.having != null or q.limit != null or !hasAggregate(item) or hasCount(item))
+        if (b.grouping != null or c.rest.items.len > 0 or q.group_by.len > 0 or q.sets != null or q.having != null or q.limit != null or !hasAggregate(item))
             return b.fail("this kind of correlated subquery is not supported yet", .{});
+        // Without any rows, a count is 0 and not NULL.
+        const nothing: ?NodeIndex = if (!hasCount(item)) null else nothing: {
+            const no = try arena.create(Expr);
+            no.* = .{ .boolean = false };
+            const empty = try arena.create(sql.Select);
+            empty.* = .{ .items = q.items, .where = no };
+            break :nothing try b.constantCell(try b.e.query(empty, names, try b.e.open(q, names)));
+        };
         try b.reduce(inner, c, 0);
         // One group for each value of what the outer query compares with.
         const items = try arena.alloc(sql.SelectItem, 1 + c.inner_keys.items.len);
@@ -2880,6 +3109,7 @@ const Block = struct {
         const outers = try arena.alloc(NodeIndex, c.outer_keys.items.len);
         for (outers, c.outer_keys.items) |*outer, e| outer.* = try b.value(e);
         const index = try b.addRelation(.{ .name = "", .table = t, .kind = .left, .optional = true, .visible = false });
+        b.referenced |= single(index);
         for (outers, 1..) |key, i| {
             var outer = key;
             var own = try b.columnNode(index, i);
@@ -2888,7 +3118,21 @@ const Block = struct {
             try r.outer_keys.append(arena, outer);
             try r.inner_keys.append(arena, own);
         }
-        return b.columnNode(index, 0);
+        const result = try b.columnNode(index, 0);
+        const default = nothing orelse return result;
+        var values = [2]NodeIndex{ default, result };
+        return b.case(&.{try b.isNull(try b.columnNode(index, 1))}, &values);
+    }
+
+    /// The first value of a table, or NULL if it is empty.
+    fn constantCell(b: *Block, t: *const Table) Error!NodeIndex {
+        const column = t.columns[0];
+        const cell: run.Cell = if (t.rows == 0) .null else run.cellOf(&column, 0);
+        return switch (cell) {
+            .null => b.nullNode(column.type),
+            .double => |v| b.constantNode(column.type, @bitCast(v)),
+            .integer => |v| if (column.strings) |s| b.textNode(s.items[@intCast(v)]) else b.constantNode(column.type, @intCast(v)),
+        };
     }
 
     // --- Conditions and joins
@@ -3890,6 +4134,48 @@ fn conjunctsOf(arena: Allocator, e: *const Expr, list: *std.ArrayList(*const Exp
     } else try list.append(arena, e);
 }
 
+fn operation(arena: Allocator, op: sql.BinaryOp, left: *const Expr, right: *const Expr) Allocator.Error!*const Expr {
+    const e = try arena.create(Expr);
+    e.* = .{ .binary = .{ .op = op, .left = left, .right = right } };
+    return e;
+}
+
+/// `(a AND b) OR (a AND c)` as the parts `a` and `b OR c`. Null if the alternatives share nothing.
+fn commonParts(arena: Allocator, e: *const Expr) Allocator.Error!?[]const *const Expr {
+    var branches: std.ArrayList(*const Expr) = .empty;
+    try alternativesOf(arena, e, &branches);
+    const lists = try arena.alloc(std.ArrayList(*const Expr), branches.items.len);
+    for (lists, branches.items) |*list, branch| {
+        list.* = .empty;
+        try conjunctsOf(arena, branch, list);
+    }
+    var parts: std.ArrayList(*const Expr) = .empty;
+    for (lists[0].items) |c| {
+        for (lists[1..]) |other| {
+            if (indexOfExpr(other.items, c) == null) break;
+        } else try parts.append(arena, c);
+    }
+    if (parts.items.len == 0) return null;
+    const common = parts.items.len;
+    var rest: ?*const Expr = null;
+    for (lists) |list| {
+        var branch: ?*const Expr = null;
+        for (list.items) |c| if (indexOfExpr(parts.items[0..common], c) == null) {
+            branch = if (branch) |x| try operation(arena, .@"and", x, c) else c;
+        };
+        // Nothing more is asked here, so the others do not matter.
+        const own = branch orelse return parts.items;
+        rest = if (rest) |x| try operation(arena, .@"or", x, own) else own;
+    }
+    try parts.append(arena, rest.?);
+    return parts.items;
+}
+
+fn indexOfExpr(list: []const *const Expr, e: *const Expr) ?usize {
+    for (list, 0..) |x, i| if (sql.equal(x, e)) return i;
+    return null;
+}
+
 fn alternativesOf(arena: Allocator, e: *const Expr, list: *std.ArrayList(*const Expr)) Allocator.Error!void {
     if (e.* == .binary and e.binary.op == .@"or") {
         try alternativesOf(arena, e.binary.left, list);
@@ -4017,7 +4303,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
         key.* = .{ .column = index, .descending = o.descending, .nulls_first = o.nulls_first };
     }
 
-    var grouped = q.group_by.len > 0 or q.having != null or (q.qualify != null and hasAggregate(q.qualify.?));
+    var grouped = q.group_by.len > 0 or q.sets != null or q.having != null or (q.qualify != null and hasAggregate(q.qualify.?));
     for (items.items) |item| grouped = grouped or hasAggregate(item.expr.expr);
     const names = try arena.alloc([]const u8, items.items.len);
     for (names, items.items) |*name, item| name.* = item.expr.name;
@@ -4051,7 +4337,8 @@ fn group(
 ) Error!*const Table {
     const arena = e.arena;
     var g: Grouping = .{ .block = block, .items = items };
-    for (q.group_by) |key| {
+    const places = try arena.alloc(usize, q.group_by.len);
+    for (q.group_by, places) |key, *place| {
         var expr = key;
         if (key.* == .number and key.number.scale == 0) {
             const n = key.number.value;
@@ -4060,9 +4347,21 @@ fn group(
         } else if (key.* == .column and key.column.table == null and try block.resolve(key.column) == null)
             expr = namedItem(items, key.column.name) orelse key;
         if (hasAggregate(expr)) return e.diag.fail("an aggregate is not allowed in GROUP BY", .{});
-        try g.key(try block.value(expr));
+        const node = try block.value(expr);
+        try g.key(node);
+        place.* = std.mem.indexOfScalar(NodeIndex, g.keys.items, node).?;
     }
     if (g.keys.items.len > run.max_keys) return e.diag.fail("GROUP BY supports up to {d} columns", .{run.max_keys});
+    if (q.sets) |sets| {
+        const own = try arena.alloc(Set, sets.len);
+        for (own, sets) |*to, set| {
+            to.* = 0;
+            for (places, 0..) |place, i| if (set >> @intCast(i) & 1 != 0) {
+                to.* |= single(place);
+            };
+        }
+        g.sets = own;
+    }
     for (items) |item| try g.collect(item.expr.expr);
     if (q.having) |h| try g.collect(h);
     if (q.qualify) |x| try g.collect(x);
@@ -4072,7 +4371,7 @@ fn group(
     const windows = q.qualify != null or for (items) |item| {
         if (hasWindow(item.expr.expr)) break true;
     } else false;
-    const limited = q.limit != null and q.having == null and !q.distinct and !windows and for (order) |key| {
+    const limited = q.limit != null and q.sets == null and q.having == null and !q.distinct and !windows and for (order) |key| {
         const expr = items[key.column].expr.expr;
         const column = if (expr.* == .aggregate)
             g.keys.items.len + try g.aggregate(expr)
@@ -4090,14 +4389,17 @@ fn group(
         for (conditions.items) |c| {
             if (c.* != .binary or c.binary.left.* != .aggregate or c.binary.right.* != .number) continue;
             const a = c.binary.left.aggregate;
-            if (a.func == .avg) continue;
+            if (a.func == .avg or a.func.isSpread()) continue;
             const op = std.meta.stringToEnum(vector.CompareOp, @tagName(c.binary.op)) orelse continue;
             if (a.func != .count and !Block.isNumber(block.at(try block.value(a.arg.?)).type)) continue;
             const number = c.binary.right.number;
             try having.append(arena, .{ .column = g.keys.items.len + try g.aggregate(c.binary.left), .op = op, .value = number.value, .scale = number.scale });
         }
     }
-    const t = try groups(e, block, &g, early.items, if (limited) q.limit.? +| q.offset else null, having.items);
+    const t = if (q.sets != null)
+        try groupSets(e, block, &g)
+    else
+        try groups(e, block, &g, early.items, if (limited) q.limit.? +| q.offset else null, having.items);
 
     const after = try arena.create(Block);
     after.* = .{ .e = e, .names = block.names, .grouping = &g };
@@ -4139,6 +4441,214 @@ fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, 
     return grouped_(e, block, g.keys.items, g.aggregates.items, order, limit, having);
 }
 
+/// Groups by several sets of keys. Small sets are made from the groups of a larger one, if there is
+/// one that has all their keys. The last column of the result is the number of the set.
+fn groupSets(e: *Engine, block: *Block, g: *Grouping) Error!*const Table {
+    const arena = e.arena;
+    const keys = g.keys.items.len;
+    // What the groups of groups are made of.
+    var items: std.ArrayList(Grouping.Item) = .empty;
+    const Source = struct { first: usize, count: ?usize = null };
+    const sources = try arena.alloc(Source, g.aggregates.items.len);
+    const whole = for (g.aggregates.items, sources) |a, *source| {
+        if (a.distinct or a.func.isSpread()) break false;
+        if (a.func != .avg) {
+            source.* = .{ .first = try itemOf(arena, &items, a) };
+            continue;
+        }
+        const n = block.at(a.arg.?);
+        if (!Block.isNumber(n.type) and n.type.kind != .double and n.op != .null) return e.diag.fail("avg of {s} is not supported", .{@tagName(n.type.kind)});
+        // An average exists even if the sum does not fit in 64 bits.
+        const large = @as(u128, @max(@abs(n.min), @abs(n.max))) << 36 > std.math.maxInt(i64);
+        source.* = .{
+            .first = try itemOf(arena, &items, .{ .func = .sum, .arg = if (large) try block.toDouble(a.arg.?) else a.arg, .distinct = false }),
+            .count = try itemOf(arena, &items, .{ .func = .count, .arg = a.arg, .distinct = false }),
+        };
+    } else true;
+
+    const order = try arena.alloc(usize, g.sets.len);
+    for (order, 0..) |*o, i| o.* = i;
+    std.mem.sort(usize, order, g.sets, struct {
+        fn f(sets: []const Set, x: usize, y: usize) bool {
+            return @popCount(sets[x]) > @popCount(sets[y]);
+        }
+    }.f);
+    const parts = try arena.alloc(*const Table, g.sets.len);
+    for (order, 0..) |i, at| {
+        const set = g.sets[i];
+        var from: ?usize = null;
+        if (whole) for (order[0..at]) |other| {
+            if (set & ~g.sets[other] == 0 and (from == null or parts[other].rows < parts[from.?].rows)) from = other;
+        };
+        if (from) |f| if (g.sets[f] == set) {
+            parts[i] = parts[f];
+            continue;
+        };
+        const own = try arena.alloc(NodeIndex, @popCount(set));
+        var rest = set;
+        if (from) |f| {
+            const larger = try e.blockOf(parts[f]);
+            for (own) |*k| {
+                k.* = try larger.columnNode(0, @popCount(g.sets[f] & (rest & -%rest) - 1));
+                rest &= rest - 1;
+            }
+            const again = try arena.dupe(Grouping.Item, items.items);
+            for (again, @popCount(g.sets[f])..) |*a, column|
+                a.* = .{ .func = if (a.func == .count) .sum else a.func, .arg = try larger.columnNode(0, column), .distinct = false };
+            parts[i] = try grouped_(e, larger, own, again, &.{}, null, &.{});
+            continue;
+        }
+        for (own) |*k| {
+            k.* = g.keys.items[@ctz(rest)];
+            rest &= rest - 1;
+        }
+        // The same rows are read more than once.
+        if (g.sets.len > 1) try block.settle(true);
+        block.busy = false;
+        var part: Grouping = .{ .block = block, .items = g.items };
+        try part.keys.appendSlice(arena, own);
+        try part.aggregates.appendSlice(arena, if (whole) items.items else g.aggregates.items);
+        parts[i] = try groups(e, block, &part, &.{}, null, &.{});
+    }
+
+    // Every part gets all columns, where keys that it does not have are missing.
+    const columns = try arena.alloc([]?table.Column, keys + sources.len);
+    for (columns) |*c| c.* = try arena.alloc(?table.Column, parts.len);
+    for (parts, g.sets, 0..) |t, set, i| {
+        const own = @popCount(set);
+        for (columns[0..keys], 0..) |c, k| c[i] = if (set >> @intCast(k) & 1 != 0) t.columns[@popCount(set & single(k) - 1)] else null;
+        const b = try e.blockOf(t);
+        const nodes = try arena.alloc(NodeIndex, sources.len);
+        const names = try arena.alloc([]const u8, sources.len);
+        @memset(names, "");
+        for (nodes, sources, g.aggregates.items, 0..) |*node, source, a, k| {
+            if (!whole) {
+                node.* = try b.columnNode(0, own + k);
+                continue;
+            }
+            node.* = try b.columnNode(0, own + source.first);
+            if (source.count) |count| node.* = try b.float(.div, try b.toDouble(node.*), try b.toDouble(try b.columnNode(0, own + count)));
+            // The sum of no counts.
+            if (a.func == .count and b.at(node.*).nullable) {
+                var values = [2]NodeIndex{ try b.constantNode(.{ .kind = .bigint }, 0), node.* };
+                node.* = try b.case(&.{try b.isNull(node.*)}, &values);
+            }
+        }
+        const last = if (nodes.len > 0) try b.collect(nodes, names) else t;
+        for (columns[keys..], 0..) |c, k| c[i] = last.columns[k];
+    }
+    return stack(e, parts, columns);
+}
+
+fn itemOf(arena: Allocator, items: *std.ArrayList(Grouping.Item), item: Grouping.Item) Allocator.Error!usize {
+    for (items.items, 0..) |other, i| if (std.meta.eql(item, other)) return i;
+    try items.append(arena, item);
+    return items.items.len - 1;
+}
+
+/// Puts tables below each other, and adds a column with the number of the table. `columns` has for
+/// each column its values in every table, or null if all of them are NULL.
+fn stack(e: *Engine, parts: []const *const Table, columns: []const []const ?table.Column) Error!*const Table {
+    const arena = e.arena;
+    const result = try arena.create(Table);
+    var rows: usize = 0;
+    for (parts) |p| rows += p.rows;
+    if (rows >= vector.absent) return error.OutOfMemory;
+    result.* = .{ .name = "", .columns = try arena.alloc(table.Column, columns.len + 1), .rows = rows };
+    const numbers = &result.columns[columns.len];
+    numbers.* = .{ .name = "", .type = .{ .kind = .bigint }, .max = @intCast(parts.len -| 1) };
+    numbers.values = try .alloc(arena, rows, 0, numbers.max);
+    switch (numbers.values) {
+        inline else => |items| {
+            var start: usize = 0;
+            for (parts, 0..) |p, i| {
+                @memset(items[start..][0..p.rows], @intCast(i));
+                start += p.rows;
+            }
+        },
+    }
+    const Job = struct {
+        parts: []const *const Table,
+        from: []const ?table.Column,
+        to: *table.Column,
+        /// What is added to the codes of strings of each part.
+        offsets: []const i64,
+        valid: ?[]u64,
+
+        fn work(j: *@This()) void {
+            switch (j.to.values) {
+                inline else => |items| {
+                    var start: usize = 0;
+                    for (j.parts, j.from, j.offsets) |p, from, offset| {
+                        const own = items[start..][0..p.rows];
+                        if (p.rows > 0) if (from) |c| {
+                            switch (c.values) {
+                                inline else => |values| for (own, values[0..p.rows]) |*to, v| {
+                                    to.* = @intCast(v + offset);
+                                },
+                            }
+                            if (c.valid) |bits| for (0..p.rows) |i| if (!table.getBit(bits, i)) table.clearBit(j.valid.?, start + i);
+                        } else {
+                            @memset(own, @intCast(j.to.min));
+                            for (start..start + p.rows) |i| table.clearBit(j.valid.?, i);
+                        };
+                        start += p.rows;
+                    }
+                },
+            }
+        }
+    };
+    const jobs = try arena.alloc(Job, columns.len);
+    for (jobs, columns, result.columns[0..columns.len]) |*job, from, *to| {
+        const offsets = try arena.alloc(i64, parts.len);
+        @memset(offsets, 0);
+        const first = for (from) |c| {
+            if (c) |x| break x;
+        } else table.Column{ .name = "", .type = .{ .kind = .bigint } };
+        to.* = .{ .name = "", .type = first.type, .strings = first.strings };
+        const same = for (from) |c| {
+            if (c) |x| if (x.strings != first.strings) break false;
+        } else true;
+        if (!same) {
+            var texts: std.ArrayList([]const u8) = .empty;
+            for (from, offsets) |c, *offset| {
+                offset.* = @intCast(texts.items.len);
+                if (c) |x| try texts.appendSlice(arena, x.strings.?.items);
+            }
+            const equal = try arena.create(table.Equal);
+            equal.* = .unknown;
+            const strings = try arena.create(Strings);
+            strings.* = .{ .items = texts.items, .repeats = equal, .temporary = true };
+            to.strings = strings;
+        }
+        var min: i64 = std.math.maxInt(i64);
+        var max: i64 = std.math.minInt(i64);
+        var nullable = false;
+        for (from, parts, offsets) |c, p, offset| {
+            if (p.rows == 0) continue;
+            nullable = nullable or c == null or c.?.valid != null;
+            if (c) |x| {
+                min = @min(min, x.min + offset);
+                max = @max(max, x.max + offset);
+            }
+        }
+        if (min <= max) {
+            to.min = min;
+            to.max = max;
+        }
+        to.values = try .alloc(arena, rows, to.min, to.max);
+        if (nullable) {
+            const bits = try arena.alloc(u64, table.bitWords(rows));
+            @memset(bits, std.math.maxInt(u64));
+            to.valid = bits;
+            job.valid = bits;
+        } else job.valid = null;
+        job.* = .{ .parts = parts, .from = from, .to = to, .offsets = offsets, .valid = job.valid };
+    }
+    e.pool.parallel(Job, jobs, Job.work);
+    return result;
+}
+
 /// Groups the right side of a LEFT JOIN by its keys before the join, if the aggregates read nothing
 /// else and the keys repeat a lot. Returns a block with the result in place of the right side, and
 /// the aggregates over that.
@@ -4149,16 +4659,7 @@ fn groupEarly(e: *Engine, original: *Block, g: *Grouping) Error!?struct { block:
         if (r.kind == .left and r.visible) break i;
     } else return null;
     // Names are still looked up in the original, so that one stays as it is.
-    const block = try arena.create(Block);
-    block.* = original.*;
-    block.nodes = try original.nodes.clone(arena);
-    block.relations = try original.relations.clone(arena);
-    block.conjuncts = try original.conjuncts.clone(arena);
-    block.edges = try original.edges.clone(arena);
-    block.bound = try original.bound.clone(arena);
-    for (block.relations.items) |*r| inline for (.{ "filters", "outer_keys", "inner_keys", "residual", "children" }) |name| {
-        @field(r, name) = try @field(r, name).clone(arena);
-    };
+    const block = try original.clone();
     try block.distribute();
     const r = &block.relations.items[right];
     if (r.residual.items.len > 0 or r.inner_keys.items.len == 0) return null;
@@ -4177,7 +4678,7 @@ fn groupEarly(e: *Engine, original: *Block, g: *Grouping) Error!?struct { block:
     };
     if (others & single(right) != 0) return null;
     for (g.aggregates.items) |a| {
-        if (a.distinct or a.func == .avg) return null;
+        if (a.distinct or a.func == .avg or a.func.isSpread()) return null;
         const arg = a.arg orelse continue;
         const n = block.at(arg);
         if (block.uses(arg) != single(right) or n.can_fail) return null;
@@ -4272,7 +4773,7 @@ fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates
         var result: run.Aggregate = .{ .func = a.func };
         var info: run.ColumnInfo = .{ .name = "", .type = .{ .kind = .bigint } };
         if (a.arg) |given| {
-            var arg = given;
+            var arg = if (a.func.isSpread()) try block.toDouble(given) else given;
             var n = block.at(arg);
             var text: ?*const Strings = null;
             if (n.nullable) result.count = try addState(arena, &states, .{ .kind = .count, .arg = arg });
@@ -4291,13 +4792,14 @@ fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates
                 info.type = n.type;
                 info.strings = n.strings;
                 result.scale = n.type.scale;
-                if (a.func == .avg) info.type = .{ .kind = .double };
+                if (a.func == .avg or a.func.isSpread()) info.type = .{ .kind = .double };
                 const double = n.type.kind == .double;
                 const largest: u128 = @max(@abs(n.min), @abs(n.max));
                 if (result.known == null) result.state = try addState(arena, &states, .{ .arg = arg, .strings = text, .kind = switch (a.func) {
                     .count => unreachable,
                     .min => if (text != null) .min_text else if (double) .min_double else .min,
                     .max => if (text != null) .max_text else if (double) .max_double else .max,
+                    .stddev_samp, .stddev_pop, .var_samp, .var_pop => .spread,
                     .sum, .avg => if (double) .sum_double else if (largest *| rows <= std.math.maxInt(i64)) .sum64 else .sum128,
                 } });
             }
