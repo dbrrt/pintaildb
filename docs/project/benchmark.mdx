@@ -10,6 +10,10 @@ pintaildb 1ec4a38 against DuckDB 2.0.1, on TPC-H data (scale factor 1, 6 million
   These numbers are provisional. They were measured on 2026-12-26 on a laptop (Intel Core Ultra 7 165H, Linux) on which other programs used up to 10% of the processor.
 </Warning>
 
+## TPC-DS
+
+pintaildb is not yet faster on all 99 queries of TPC-DS. In a provisional run of 28e28b6 on a laptop in use (scale factor 1, 8 threads), it was faster in 75 of them, and took 0.56 of the time of DuckDB in the geometric mean. The slowest against DuckDB were Q95 (8.1 times its time), Q5 (5.3), Q78 (3.4), Q39 (2.8), Q4 and Q75 (2.2) and Q93 (2.1). To run it yourself: `uv run bench/run.py --suite tpcds`.
+
 ## All 22 TPC-H queries
 
 The queries are unchanged and use all 8 tables.
