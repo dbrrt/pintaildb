@@ -7,6 +7,7 @@ const table = @import("table.zig");
 const plan = @import("plan.zig");
 const run = @import("run.zig");
 const csv = @import("csv.zig");
+const write = @import("write.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Diagnostic = sql.Diagnostic;
@@ -15,49 +16,8 @@ pub const Diagnostic = sql.Diagnostic;
 pub const Result = struct {
     table: *const table.Table,
 
-    pub fn writeCsv(r: Result, w: *std.Io.Writer) !void {
-        for (r.table.columns, 0..) |c, i| {
-            if (i > 0) try w.writeByte(',');
-            try writeText(w, c.name);
-        }
-        try w.writeByte('\n');
-        for (0..r.table.rows) |row| {
-            for (r.table.columns, 0..) |*c, i| {
-                if (i > 0) try w.writeByte(',');
-                switch (run.cellOf(c, row)) {
-                    .null => try w.writeAll("NULL"),
-                    .double => |v| try w.print("{d}", .{v}),
-                    .integer => |v| switch (c.type.kind) {
-                        .varchar => try writeText(w, c.strings.?.items[@intCast(v)]),
-                        .boolean => try w.writeAll(if (v != 0) "true" else "false"),
-                        .date => {
-                            const d = table.dateFromDays(@intCast(v));
-                            if (d.year < 0) try w.writeByte('-');
-                            try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @abs(d.year), d.month, d.day });
-                        },
-                        else => if (c.type.scale == 0) try w.print("{d}", .{v}) else {
-                            const unit: u128 = @intCast(table.pow10(c.type.scale));
-                            var digits: [20]u8 = undefined;
-                            const fraction = std.fmt.bufPrint(&digits, "{d}", .{@abs(v) % unit}) catch unreachable;
-                            try w.print("{s}{d}.", .{ if (v < 0) "-" else "", @abs(v) / unit });
-                            try w.splatByteAll('0', c.type.scale - fraction.len);
-                            try w.writeAll(fraction);
-                        },
-                    },
-                }
-            }
-            try w.writeByte('\n');
-        }
-    }
-
-    fn writeText(w: *std.Io.Writer, text: []const u8) !void {
-        if (std.mem.indexOfAny(u8, text, ",\"\r\n") == null) return w.writeAll(text);
-        try w.writeByte('"');
-        for (text) |c| {
-            if (c == '"') try w.writeByte('"');
-            try w.writeByte(c);
-        }
-        try w.writeByte('"');
+    pub fn writeCsv(r: Result, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return write.csv(w, r.table, .{});
     }
 };
 
@@ -103,7 +63,7 @@ pub const Database = struct {
     /// arena is freed or the table changes.
     pub fn execute(db: *Database, arena: Allocator, statement: sql.Statement) !?Result {
         switch (statement) {
-            .create_table => |c| try db.createTable(c.name, c.columns),
+            .create_table => |c| if (try db.makeRoom(c.name, c.exists)) try db.createTable(c.name, c.columns),
             .copy => |c| {
                 const t = try db.find(c.name);
                 if (std.ascii.isAlphanumeric(c.delimiter) or std.mem.indexOfScalar(u8, "-.\"\r\n", c.delimiter) != null)
@@ -116,18 +76,84 @@ pub const Database = struct {
                 try db.load(t, .{ .file = .{ .io = db.io, .file = file, .size = size } }, .{ .header = c.header, .delimiter = c.delimiter, .pool = try db.workers() });
             },
             .create_table_as => |c| {
+                if (c.exists == .keep and db.position(c.name) != null) return null;
                 var e = try db.engine(arena);
                 const result = try e.select(c.select);
                 const defs = try arena.alloc(sql.ColumnDef, result.columns.len);
                 for (defs, result.columns) |*to, from| to.* = .{ .name = from.name, .type = from.type, .not_null = false };
+                // The query may have read the table that is replaced, so that one goes last.
+                const before = db.position(c.name);
+                if (before != null and c.exists != .replace) return db.diag.fail("the table {s} exists already", .{c.name});
                 try db.createTable(c.name, defs);
                 errdefer {
                     var t = db.tables.pop().?;
                     t.deinit(db.allocator());
                 }
                 try table.append(db.allocator(), &db.tables.items[db.tables.items.len - 1], result);
+                if (before) |at| db.dropTable(at);
             },
             .insert => |i| try db.insert(arena, i.name, i.columns, i.select),
+            .copy_to => |c| {
+                var e = try db.engine(arena);
+                const result = try e.select(c.select);
+                var style: write.Style = .file;
+                style.header = c.header;
+                style.delimiter = c.delimiter;
+                write.csvFile(db.allocator(), db.io, try db.workers(), result, c.path, style) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return db.diag.fail("cannot write {s}: {s}", .{ c.path, @errorName(err) }),
+                };
+            },
+            .drop_table => |d| {
+                const at = db.position(d.name) orelse return if (d.if_exists) null else db.diag.fail("there is no table {s}", .{d.name});
+                db.dropTable(at);
+            },
+            .change => |c| {
+                const t = try db.find(c.name);
+                const targets = try arena.alloc(usize, c.columns.len);
+                const columns = try arena.alloc(table.Column, c.columns.len);
+                for (targets, columns, c.columns, 0..) |*to, *column, name, i| {
+                    to.* = t.find(name) orelse return db.diag.fail("there is no column {s}", .{name});
+                    if (std.mem.indexOfScalar(usize, targets[0..i], to.*) != null) return db.diag.fail("the column {s} is there twice", .{name});
+                    column.* = t.columns[to.*];
+                }
+                var e = try db.engine(arena);
+                const found = try e.changes(c.name, c.where, c.values, columns);
+                const ids = found.ids orelse all: {
+                    const ids = try arena.alloc(u32, t.rows);
+                    for (ids, 0..) |*id, i| id.* = @intCast(i);
+                    break :all ids;
+                };
+                if (c.columns.len == 0) {
+                    try table.remove(db.allocator(), t, ids);
+                } else {
+                    for (columns, found.new.columns) |to, from| if (to.not_null) try db.checkNoNull(to.name, from.valid, ids.len);
+                    try table.change(db.allocator(), t, targets, found.new, ids);
+                }
+            },
+            .explain => |q| {
+                var notes: std.ArrayList([]const u8) = .empty;
+                var e = try db.engine(arena);
+                e.profile = db.io;
+                e.notes = &notes;
+                _ = try e.select(q);
+                const rows = try arena.alloc([]const []const u8, notes.items.len);
+                for (rows, notes.items) |*row, note| row.* = try arena.dupe([]const u8, &.{note});
+                return .{ .table = try e.texts(&.{"step"}, rows) };
+            },
+            .show_tables => {
+                var e = try db.engine(arena);
+                const rows = try arena.alloc([]const []const u8, db.tables.items.len);
+                for (rows, db.tables.items) |*row, t| row.* = try arena.dupe([]const u8, &.{t.name});
+                return .{ .table = try e.texts(&.{"name"}, rows) };
+            },
+            .describe => |name| {
+                const t = try db.find(name);
+                var e = try db.engine(arena);
+                const rows = try arena.alloc([]const []const u8, t.columns.len);
+                for (rows, t.columns) |*row, c| row.* = try arena.dupe([]const u8, &.{ c.name, try c.type.name(arena), if (c.not_null) "NO" else "YES" });
+                return .{ .table = try e.texts(&.{ "column_name", "column_type", "null" }, rows) };
+            },
             .set_threads => |n| db.threads = n,
             .select => |q| {
                 var e = try db.engine(arena);
@@ -164,8 +190,7 @@ pub const Database = struct {
                 @memset(valid, 0);
                 to.* = .{ .name = c.name, .type = c.type, .values = zero, .valid = valid, .strings = &.{ .items = &.{""} } };
             }
-            if (c.not_null) if (to.valid) |v| for (0..rows.rows) |i| if (!table.getBit(v, i))
-                return db.diag.fail("{s} must not be NULL", .{c.name});
+            if (c.not_null) try db.checkNoNull(c.name, to.valid, rows.rows);
         }
         try table.append(db.allocator(), t, &all);
     }
@@ -189,9 +214,33 @@ pub const Database = struct {
         return db.diag.fail("there is no table {s}", .{name});
     }
 
+    fn position(db: *const Database, name: []const u8) ?usize {
+        for (db.tables.items, 0..) |t, i| if (std.ascii.eqlIgnoreCase(t.name, name)) return i;
+        return null;
+    }
+
+    fn dropTable(db: *Database, at: usize) void {
+        var t = db.tables.orderedRemove(at);
+        t.deinit(db.allocator());
+    }
+
+    fn checkNoNull(db: *Database, name: []const u8, valid: ?[]const u64, rows: usize) !void {
+        const v = valid orelse return;
+        for (0..rows) |i| if (!table.getBit(v, i)) return db.diag.fail("{s} must not be NULL", .{name});
+    }
+
+    /// Whether a new table should be created. Drops the one that it replaces.
+    fn makeRoom(db: *Database, name: []const u8, exists: sql.IfExists) !bool {
+        const at = db.position(name) orelse return true;
+        switch (exists) {
+            .fail => return db.diag.fail("the table {s} exists already", .{name}),
+            .keep => return false,
+            .replace => db.dropTable(at),
+        }
+        return true;
+    }
+
     fn createTable(db: *Database, name: []const u8, defs: []const sql.ColumnDef) !void {
-        for (db.tables.items) |t| if (std.ascii.eqlIgnoreCase(t.name, name))
-            return db.diag.fail("the table {s} exists already", .{name});
         for (defs, 0..) |a, i| for (defs[0..i]) |b| if (std.ascii.eqlIgnoreCase(a.name, b.name))
             return db.diag.fail("the column {s} is there twice", .{a.name});
         try db.tables.ensureUnusedCapacity(db.allocator(), 1);
@@ -376,6 +425,49 @@ test "INSERT and CREATE TABLE AS" {
         try testing.expectEqualStrings(case[1], db.diag.message);
         try testing.expectEqual(4, db.tables.items[0].rows);
         try testing.expectEqual(2, db.tables.items.len);
+    }
+}
+
+test "UPDATE, DELETE and DROP" {
+    try expectScript(
+        \\CREATE TABLE t (k VARCHAR, s VARCHAR, n INTEGER NOT NULL);
+        \\INSERT INTO t VALUES ('a', 'x', 1), (NULL, 'y', 2), ('c', NULL, 3), ('d', 'z', 4);
+        \\UPDATE t SET s = k, k = s, n = n * 1000 WHERE n <> 2;
+        \\UPDATE t SET s = 'new' || s WHERE s IS NOT NULL AND n > (SELECT min(n) FROM t);
+        \\DELETE FROM t WHERE k IS NULL;
+        \\SELECT k, s, n, min(n) AS OVER_ FROM t GROUP BY ALL ORDER BY n
+    , "k,s,n,OVER_\nx,newa,1000,1000\nz,newd,4000,4000\n");
+    // The largest value is known without a scan, also after changes.
+    try expectScript("CREATE TABLE t AS SELECT * FROM range(100) x(i); DELETE FROM t WHERE i > 49 OR i < 3; UPDATE t SET i = 20 WHERE i = 49; SELECT min(i) AS a, max(i) AS b, count(*) AS n FROM t", "a,b,n\n3,48,47\n");
+    try expectScript("CREATE TABLE t AS SELECT 1 AS i; CREATE OR REPLACE TABLE t AS SELECT i + 1 AS i FROM t; CREATE TABLE IF NOT EXISTS t (x DATE); SELECT * FROM t", "i\n2\n");
+    try expectScript("CREATE TABLE t AS SELECT 1 AS i; TRUNCATE t; INSERT INTO t VALUES (5); SELECT * FROM t; ", "i\n5\n");
+    try expectScript("CREATE TABLE t AS SELECT 1 AS i; DROP TABLE t; DROP TABLE IF EXISTS t; SELECT * FROM t", "there is no table t");
+    try expectScript("CREATE TABLE t (i INTEGER NOT NULL); INSERT INTO t VALUES (1); UPDATE t SET i = NULL; SELECT 1", "i must not be NULL");
+    try expectScript("CREATE TABLE t (i INTEGER, s VARCHAR); DESCRIBE t", "column_name,column_type,null\ni,INTEGER,YES\ns,VARCHAR,YES\n");
+}
+
+/// Runs statements and compares what the last one gives, or the first error.
+fn expectScript(script: []const u8, expected: []const u8) !void {
+    for ([_]usize{ 1, 3 }) |threads| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = threads };
+        defer db.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var p = try db.parser(a, script);
+        while (p.next() catch |e| failed: {
+            try explain(&db, e, &out.writer);
+            break :failed null;
+        }) |statement| {
+            const result = db.execute(a, statement) catch |e| {
+                try explain(&db, e, &out.writer);
+                break;
+            };
+            out.clearRetainingCapacity();
+            if (result) |r| try r.writeCsv(&out.writer);
+        }
+        try testing.expectEqualStrings(expected, out.written());
     }
 }
 
@@ -576,5 +668,6 @@ test {
     _ = Pool;
     _ = Recycler;
     _ = csv;
+    _ = write;
     _ = @import("sort.zig");
 }

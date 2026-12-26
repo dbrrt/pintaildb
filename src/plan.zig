@@ -34,6 +34,8 @@ pub const Engine = struct {
     twins: std.AutoHashMapUnmanaged(*const Strings, *const Strings) = .empty,
     /// Set if every step should print its time.
     profile: ?std.Io = null,
+    /// Where the times go instead of stderr.
+    notes: ?*std.ArrayList([]const u8) = null,
 
     fn start(e: *const Engine) ?std.Io.Timestamp {
         return if (e.profile) |io| .now(io, .awake) else null;
@@ -42,11 +44,86 @@ pub const Engine = struct {
     fn note(e: *const Engine, since: ?std.Io.Timestamp, comptime fmt: []const u8, args: anytype) void {
         const s = since orelse return;
         const time: f64 = @floatFromInt(s.untilNow(e.profile.?, .awake).toNanoseconds());
-        std.debug.print("{d:9.2} ms  " ++ fmt ++ "\n", .{time / 1e6} ++ args);
+        const all = .{time / 1e6} ++ args;
+        const list = e.notes orelse return std.debug.print("{d:9.2} ms  " ++ fmt ++ "\n", all);
+        const text = std.fmt.allocPrint(e.arena, "{d:9.2} ms  " ++ fmt, all) catch return;
+        list.append(e.arena, text) catch {};
     }
 
     pub fn select(e: *Engine, q: *const sql.Select) Error!*const Table {
         return e.query(q, null, null);
+    }
+
+    /// A result of strings that did not come from tables.
+    pub fn texts(e: *Engine, names: []const []const u8, rows: []const []const []const u8) Error!*const Table {
+        const arena = e.arena;
+        const result = try arena.create(Table);
+        result.* = .{ .name = "", .columns = try arena.alloc(table.Column, names.len), .rows = rows.len };
+        for (result.columns, names, 0..) |*c, name, i| {
+            const items = try arena.alloc([]const u8, rows.len);
+            const codes = try arena.alloc(i64, rows.len);
+            for (items, codes, rows, 0..) |*item, *code, row, k| {
+                item.* = row[i];
+                code.* = @intCast(k);
+            }
+            const strings = try arena.create(Strings);
+            const equal = try arena.create(table.Equal);
+            equal.* = .unknown;
+            strings.* = .{ .items = items, .repeats = equal, .temporary = true };
+            c.* = .{ .name = name, .type = .{ .kind = .varchar }, .values = .{ .w64 = codes }, .max = @intCast(rows.len -| 1), .strings = strings };
+        }
+        return result;
+    }
+
+    /// Finds the rows of a table that a statement changes, and the new values of some columns.
+    /// Without `ids`, these are all rows.
+    pub fn changes(e: *Engine, name: []const u8, where: ?*const Expr, values: []const *const Expr, columns: []const table.Column) Error!struct { ids: ?[]const u32, new: *const Table } {
+        const b = try e.arena.create(Block);
+        b.* = .{ .e = e, .names = null };
+        _ = try b.addRelation(.{ .name = name, .table = try e.lookup(name, null), .kind = .inner });
+        if (where) |w| {
+            if (hasAggregate(w)) return e.diag.fail("an aggregate is not allowed in WHERE", .{});
+            try b.addWhere(w);
+        }
+        try b.settle(true);
+        const ids: ?[]const u32 = if (b.settled) |t| (if (t.rows == 0) &.{} else t.ids[0]) else null;
+        const nodes = try e.arena.alloc(NodeIndex, values.len);
+        const names = try e.arena.alloc([]const u8, values.len);
+        const types = try e.arena.alloc(Type, values.len);
+        for (nodes, names, types, values, columns) |*node, *n, *t, v, c| {
+            if (hasAggregate(v)) return e.diag.fail("an aggregate is not allowed here", .{});
+            node.* = try b.value(v);
+            n.* = c.name;
+            t.* = c.type;
+        }
+        const new = try e.arena.create(Table);
+        new.* = .{ .name = "", .columns = &.{}, .rows = 0 };
+        if (values.len == 0) return .{ .ids = ids, .new = new };
+        return .{ .ids = ids, .new = try e.convert(try b.collect(nodes, names), types, names, 0) };
+    }
+
+    fn series(e: *Engine, x: @FieldType(sql.From, "series")) Error!*const Table {
+        if (x.step == 0) return e.diag.fail("the step must not be 0", .{});
+        const length = (@as(i128, x.end) - x.start) * std.math.sign(x.step);
+        const step = @abs(x.step);
+        const rows: i128 = if (length < 0 or (length == 0 and !x.last)) 0 else if (x.last) @divTrunc(length, step) + 1 else @divTrunc(length - 1, step) + 1;
+        if (rows >= vector.absent) return e.diag.fail("{s} gives too many rows", .{x.name});
+        const t = try e.arena.create(Table);
+        const n: usize = @intCast(rows);
+        t.* = .{ .name = "", .columns = try e.arena.alloc(table.Column, 1), .rows = n };
+        t.columns[0] = .{ .name = x.name, .type = .{ .kind = .bigint } };
+        if (n == 0) return t;
+        const last = x.start + @as(i64, @intCast(n - 1)) * x.step;
+        const c = &t.columns[0];
+        c.min = @min(x.start, last);
+        c.max = @max(x.start, last);
+        c.values = try .alloc(e.arena, n, c.min, c.max);
+        switch (c.values) {
+            inline else => |items| for (items, 0..) |*v, i| {
+                v.* = @intCast(x.start + @as(i64, @intCast(i)) * x.step);
+            },
+        }
+        return t;
     }
 
     /// Runs a query and gives its columns the types and names of a table. A type of null keeps what
@@ -560,6 +637,7 @@ const Block = struct {
             .table => |t| _ = try b.addRelation(.{ .name = t.alias, .table = try e.rename(try e.lookup(t.name, b.names), t.columns), .kind = .inner }),
             .query => |q| _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.query(q.select, b.names, null), q.columns), .kind = .inner }),
             .values => |v| _ = try b.addRelation(.{ .name = v.alias, .table = try e.rename(try e.constants(v.rows), v.columns), .kind = .inner }),
+            .series => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.series(x), x.columns), .kind = .inner }),
             .set => |x| {
                 const left = try e.query(x.left, b.names, null);
                 _ = try b.addRelation(.{ .name = "", .table = try e.setOperation(x.op, x.all, left, try e.query(x.right, b.names, null)), .kind = .inner });
@@ -665,7 +743,7 @@ const Block = struct {
         return switch (b.at(index).op) {
             .column => |c| single(c.relation),
             .constant, .null => 0,
-            inline .arith, .float, .compare => |x| b.uses(x.left) | b.uses(x.right),
+            inline .arith, .float, .divide, .compare => |x| b.uses(x.left) | b.uses(x.right),
             .both, .either => |x| b.uses(x.left) | b.uses(x.right),
             inline .to_double, .round, .date_part, .map, .lookup => |x| b.uses(x.arg),
             .case => |x| {
@@ -896,10 +974,57 @@ const Block = struct {
                 right = try b.toDouble(right);
                 return b.float(.div, left, right);
             },
+            .int_div, .mod => return b.divide(op == .mod, left, right),
             .concat => return b.concat(left, right),
             .@"and", .@"or" => unreachable,
         };
         return b.compare(kind, left, right);
+    }
+
+    fn divide(b: *Block, rest: bool, left_in: NodeIndex, right_in: NodeIndex) Error!NodeIndex {
+        const scale = @max(b.at(left_in).type.scale, b.at(right_in).type.scale);
+        for ([_]NodeIndex{ left_in, right_in }) |x| if (!isNumber(b.at(x).type) and b.at(x).op != .null)
+            return b.fail("{s} of {s} is not supported yet", .{ if (rest) "%" else "//", @tagName(b.at(x).type.kind) });
+        if (!rest and scale > 0) return b.fail("// of decimals is not supported yet", .{});
+        const left = try b.rescale(left_in, scale);
+        const right = try b.rescale(right_in, scale);
+        const l = b.at(left);
+        const r = b.at(right);
+        const t: Type = .{ .kind = if (scale > 0) .decimal else .bigint, .scale = scale };
+        if (l.op == .null or r.op == .null or b.constantOf(right) == 0) return b.nullNode(t);
+        if (b.constantOf(left)) |x| if (b.constantOf(right)) |y| if (y != -1)
+            return b.constantNode(t, if (rest) @rem(x, y) else @divTrunc(x, y));
+        const low: i128, const high: i128 = .{ l.min, l.max };
+        const largest = @max(high, -low);
+        const bound = if (rest) @min(largest, @max(r.max, -@as(i128, r.min)) - 1) else largest;
+        const overflow = !rest and l.min == std.math.minInt(i64) and r.min <= -1 and r.max >= -1;
+        const same_sign = rest or r.min >= 0;
+        return b.add(.{
+            .type = t,
+            .op = .{ .divide = .{ .rest = rest, .left = left, .right = right } },
+            .min = if (same_sign and low >= 0) 0 else @intCast(@max(-bound, std.math.minInt(i64))),
+            .max = if (same_sign and high <= 0) 0 else @intCast(@min(bound, std.math.maxInt(i64))),
+            .can_fail = l.can_fail or r.can_fail or overflow,
+            .nullable = l.nullable or r.nullable or (r.min <= 0 and r.max >= 0),
+        });
+    }
+
+    /// The places of strings in alphabetical order, where strings of both sides share one order.
+    fn rankBoth(b: *Block, left: *NodeIndex, right: *NodeIndex) Error!void {
+        const arena = b.e.arena;
+        const l = b.at(left.*);
+        const r = b.at(right.*);
+        const first = l.strings.?.items;
+        const all = if (l.strings == r.strings) first else try std.mem.concat(arena, []const u8, &.{ first, r.strings.?.items });
+        const order = try sorting.strings(arena, b.e.pool, all);
+        const ranks = try arena.alloc(i32, all.len);
+        var rank: i32 = 0;
+        for (order, 0..) |item, i| {
+            if (i > 0 and !std.mem.eql(u8, all[item.id], all[order[i - 1].id])) rank += 1;
+            ranks[item.id] = rank;
+        }
+        for ([_]*NodeIndex{ left, right }, [_]Node{ l, r }, [_]usize{ 0, if (l.strings == r.strings) 0 else first.len }) |node, n, offset|
+            node.* = try b.add(.{ .type = .{ .kind = .bigint }, .op = .{ .map = .{ .arg = node.*, .codes = ranks[offset..][0..n.strings.?.items.len] } }, .min = 0, .max = rank, .nullable = n.nullable });
     }
 
     /// Makes sure that equal strings have equal codes.
@@ -975,12 +1100,12 @@ const Block = struct {
                 } else if (!n.nullable and !n.can_fail) return b.boolean(op == .ne);
             }
         }
+        if (op != .eq and op != .ne and b.at(left).type.kind == .varchar and b.at(right).type.kind == .varchar and
+            b.at(left).op != .null and b.at(right).op != .null) try b.rankBoth(&left, &right);
         try b.unify(&left, &right);
         const l = b.at(left);
         const r = b.at(right);
         if (l.op == .null or r.op == .null) return b.nullNode(.{ .kind = .boolean });
-        if (l.type.kind == .varchar and op != .eq and op != .ne)
-            return b.fail("strings of two columns can only be compared by = and <>", .{});
         const can_fail = l.can_fail or r.can_fail;
         const double = l.type.kind == .double;
         if (!can_fail and !double and !l.nullable and !r.nullable) {
@@ -2288,7 +2413,7 @@ const References = struct {
 
     fn source(f: *References, from: *const sql.From) Error!void {
         switch (from.*) {
-            .table => {},
+            .table, .series => {},
             .query => |x| try f.query(x.select),
             .values => |x| for (x.rows) |row| for (row) |e| try f.visit(e),
             .set => |x| {
@@ -2526,8 +2651,9 @@ fn namedItem(items: []const sql.SelectItem, name: []const u8) ?*const Expr {
 }
 
 /// Everything after FROM.
-fn finish(e: *Engine, b: *const Block, q: *const sql.Select) Error!*const Table {
+fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Table {
     const arena = e.arena;
+    var q = given;
     const block = @constCast(b);
     const everything = for (q.items) |item| {
         if (item == .star) break true;
@@ -2581,6 +2707,15 @@ fn finish(e: *Engine, b: *const Block, q: *const sql.Select) Error!*const Table 
             if (items.items.len == before) return e.diag.fail("there are no columns for *", .{});
         },
     };
+
+    if (q.group_all) {
+        var keys: std.ArrayList(*const Expr) = .empty;
+        for (items.items) |item| if (!hasAggregate(item.expr.expr)) try keys.append(arena, item.expr.expr);
+        const all = try arena.create(sql.Select);
+        all.* = q.*;
+        all.group_by = keys.items;
+        q = all;
+    }
 
     // ORDER BY can name a column of the result, count it, or be an expression.
     const visible = items.items.len;

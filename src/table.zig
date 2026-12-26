@@ -11,6 +11,23 @@ pub const Type = struct {
     precision: u8 = 18,
     /// How large an integer in a table may get. Expressions always compute with 64 bits.
     bits: u8 = 64,
+
+    /// As SQL calls it.
+    pub fn name(t: Type, arena: Allocator) Allocator.Error![]const u8 {
+        return switch (t.kind) {
+            .bigint => switch (t.bits) {
+                8 => "TINYINT",
+                16 => "SMALLINT",
+                32 => "INTEGER",
+                else => "BIGINT",
+            },
+            .decimal => std.fmt.allocPrint(arena, "DECIMAL({d},{d})", .{ t.precision, t.scale }),
+            .date => "DATE",
+            .varchar => "VARCHAR",
+            .boolean => "BOOLEAN",
+            .double => "DOUBLE",
+        };
+    }
 };
 
 /// Integers in the narrowest width that holds all of them.
@@ -34,6 +51,16 @@ pub const Values = union(enum) {
     pub fn free(v: Values, gpa: Allocator) void {
         switch (v) {
             inline else => |items| gpa.free(items),
+        }
+    }
+
+    /// The smallest and the largest value. There must be one.
+    pub fn range(v: Values) struct { i64, i64 } {
+        switch (v) {
+            inline else => |items| {
+                const min, const max = std.mem.minMax(std.meta.Elem(@TypeOf(items)), items);
+                return .{ min, max };
+            },
         }
     }
 
@@ -151,73 +178,166 @@ pub const Heap = struct {
 
 /// Adds rows whose columns have the types of the table.
 pub fn append(gpa: Allocator, t: *Table, from: *const Table) Allocator.Error!void {
-    const rows = t.rows + from.rows;
     if (from.rows == 0) return;
+    const all = try gpa.alloc(usize, t.columns.len);
+    defer gpa.free(all);
+    for (all, 0..) |*c, i| c.* = i;
+    try change(gpa, t, all, from, null);
+}
+
+/// Writes the rows of `from` into some columns of the table: after its rows, or in the `places` of
+/// others. If this fails, the table is as before.
+pub fn change(gpa: Allocator, t: *Table, targets: []const usize, from: *const Table, places: ?[]const u32) Allocator.Error!void {
+    const rows = if (places == null) t.rows + from.rows else t.rows;
+    if (rows == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const columns = try arena.dupe(Column, t.columns);
+    const New = struct { values: Values, valid: ?[]u64, min: i64, max: i64 };
+    const columns = try arena.alloc(New, targets.len);
     var done: usize = 0;
-    errdefer for (columns[0..done], t.columns[0..done]) |c, old| {
+    errdefer for (columns[0..done]) |c| {
         c.values.free(gpa);
-        if (c.valid) |v| if (old.valid == null or v.ptr != old.valid.?.ptr) gpa.free(v);
+        if (c.valid) |v| gpa.free(v);
     };
-    for (columns, t.columns, from.columns) |*c, *old, new| {
+    // The new strings can be those of a column that changes too.
+    var garbage: std.ArrayList([]const []const u8) = .empty;
+    defer for (garbage.items) |texts| gpa.free(texts);
+    const sources = try arena.alloc([]const []const u8, targets.len);
+    for (sources, from.columns) |*to, c| if (c.strings) |strings| {
+        to.* = if (strings.lookup != null) try arena.dupe([]const u8, strings.items) else strings.items;
+    };
+    for (columns, targets, from.columns, sources) |*to, target, new, texts_of_new| {
+        const old = &t.columns[target];
         var values = new.values;
-        if (c.type.kind == .varchar) {
+        var min = new.min;
+        var max = new.max;
+        if (old.type.kind == .varchar and from.rows > 0) {
             const codes = try arena.alloc(i64, from.rows);
-            const map = try arena.alloc(i64, new.strings.?.items.len);
+            const map = try arena.alloc(i64, texts_of_new.len);
             @memset(map, -1);
             var added: std.ArrayList([]const u8) = .empty;
-            c.min = std.math.maxInt(i64);
-            c.max = 0;
+            min = std.math.maxInt(i64);
+            max = 0;
             for (codes, 0..) |*code, i| {
                 const at: usize = switch (new.values) {
                     inline else => |items| @intCast(items[i]),
                 };
                 if (map[at] < 0) {
-                    const text = new.strings.?.items[at];
+                    const text = texts_of_new[at];
                     if (old.texts) |texts| {
                         try added.append(arena, try old.heap.add(gpa, text));
                         map[at] = @intCast(texts.len + added.items.len - 1);
                     } else map[at] = try intern(&old.dictionary, gpa, text);
                 }
                 code.* = map[at];
-                c.min = @min(c.min, code.*);
-                c.max = @max(c.max, code.*);
+                min = @min(min, code.*);
+                max = @max(max, code.*);
             }
             if (added.items.len > 0) {
-                old.forget(gpa);
+                try garbage.ensureUnusedCapacity(arena, 1);
                 const texts = try std.mem.concat(gpa, []const u8, &.{ old.texts.?, added.items });
-                gpa.free(old.texts.?);
+                old.forget(gpa);
+                garbage.appendAssumeCapacity(old.texts.?);
                 old.texts = texts;
             }
-            if (t.rows > 0) c.min = @min(c.min, old.min);
-            if (t.rows > 0) c.max = @max(c.max, old.max);
             values = .{ .w64 = codes };
-        } else {
-            c.min = if (t.rows > 0) @min(old.min, new.min) else new.min;
-            c.max = if (t.rows > 0) @max(old.max, new.max) else new.max;
         }
-        const all: Values = try .alloc(gpa, rows, c.min, c.max);
+        if (from.rows == 0) {
+            min = old.min;
+            max = old.max;
+        } else if (t.rows > 0) {
+            min = @min(min, old.min);
+            max = @max(max, old.max);
+        }
+        const all: Values = try .alloc(gpa, rows, min, max);
         errdefer all.free(gpa);
         if (t.rows > 0) all.copyFrom(0, old.values);
-        all.copyFrom(t.rows, values);
-        if (old.valid != null or new.valid != null) {
+        if (from.rows > 0) if (places) |ids| switch (all) {
+            inline else => |out| switch (values) {
+                inline else => |items| for (ids, items[0..ids.len]) |id, x| {
+                    out[id] = @intCast(x);
+                },
+            },
+        } else all.copyFrom(t.rows, values);
+        // The range is exact, since some queries read it instead of the values.
+        if (places != null) min, max = all.range();
+        var valid: ?[]u64 = null;
+        if (old.valid != null or (new.valid != null and from.rows > 0)) {
             const bits = try gpa.alloc(u64, bitWords(rows));
             @memset(bits, std.math.maxInt(u64));
             if (old.valid) |v| for (0..t.rows) |i| if (!getBit(v, i)) clearBit(bits, i);
-            if (new.valid) |v| for (0..from.rows) |i| if (!getBit(v, i)) clearBit(bits, t.rows + i);
-            c.valid = bits;
+            for (0..from.rows) |i| {
+                const row = if (places) |ids| ids[i] else t.rows + i;
+                if (new.valid == null or getBit(new.valid.?, i)) setBit(bits, row) else clearBit(bits, row);
+            }
+            valid = bits;
         }
-        c.values = all;
+        to.* = .{ .values = all, .valid = valid, .min = min, .max = max };
         done += 1;
     }
-    for (t.columns, columns) |*to, c| {
-        if (c.valid) |v| {
-            if (to.valid) |old| gpa.free(old);
-            to.valid = v;
+    for (targets, columns) |target, c| {
+        const to = &t.columns[target];
+        if (to.valid) |old| gpa.free(old);
+        to.valid = c.valid;
+        to.values.free(gpa);
+        to.values = c.values;
+        to.min = c.min;
+        to.max = c.max;
+    }
+    t.rows = rows;
+}
+
+/// Drops rows. `ids` are in any order, each once.
+pub fn remove(gpa: Allocator, t: *Table, ids: []const u32) Allocator.Error!void {
+    if (ids.len == 0) return;
+    const gone = try gpa.alloc(u64, bitWords(t.rows));
+    defer gpa.free(gone);
+    @memset(gone, 0);
+    for (ids) |id| setBit(gone, id);
+    const rows = t.rows - ids.len;
+    const New = struct { values: Values = .empty, valid: ?[]u64 = null, min: i64 = 0, max: i64 = 0 };
+    const columns = try gpa.alloc(New, t.columns.len);
+    defer gpa.free(columns);
+    @memset(columns, .{});
+    errdefer for (columns) |c| {
+        c.values.free(gpa);
+        if (c.valid) |v| gpa.free(v);
+    };
+    if (rows > 0) for (columns, t.columns) |*to, *old| {
+        to.min = std.math.maxInt(i64);
+        to.max = std.math.minInt(i64);
+        switch (old.values) {
+            inline else => |items| for (items[0..t.rows], 0..) |v, i| if (!getBit(gone, i)) {
+                to.min = @min(to.min, v);
+                to.max = @max(to.max, v);
+            },
         }
+        to.values = try .alloc(gpa, rows, to.min, to.max);
+        switch (to.values) {
+            inline else => |out| switch (old.values) {
+                inline else => |items| {
+                    var n: usize = 0;
+                    for (items[0..t.rows], 0..) |v, i| if (!getBit(gone, i)) {
+                        out[n] = @intCast(v);
+                        n += 1;
+                    };
+                },
+            },
+        }
+        const valid = old.valid orelse continue;
+        const bits = try gpa.alloc(u64, bitWords(rows));
+        @memset(bits, std.math.maxInt(u64));
+        var n: usize = 0;
+        for (0..t.rows) |i| if (!getBit(gone, i)) {
+            if (!getBit(valid, i)) clearBit(bits, n);
+            n += 1;
+        };
+        to.valid = bits;
+    };
+    for (t.columns, columns) |*to, c| {
+        if (to.valid) |old| gpa.free(old);
+        to.valid = c.valid;
         to.values.free(gpa);
         to.values = c.values;
         to.min = c.min;
@@ -321,6 +441,10 @@ pub fn getBit(bits: []const u64, i: usize) bool {
 
 pub fn clearBit(bits: []u64, i: usize) void {
     bits[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+}
+
+pub fn setBit(bits: []u64, i: usize) void {
+    bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
 }
 
 pub fn pow10(n: u8) i64 {

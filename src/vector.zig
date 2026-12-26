@@ -36,6 +36,8 @@ pub const Node = struct {
         null,
         arith: struct { op: ArithOp, left: NodeIndex, right: NodeIndex, checked: bool },
         float: struct { op: FloatOp, left: NodeIndex, right: NodeIndex },
+        /// Whole division, or what it leaves. NULL if the right side is 0.
+        divide: struct { rest: bool, left: NodeIndex, right: NodeIndex },
         /// Divides an integer by a power of ten.
         to_double: struct { arg: NodeIndex, scale: u8 },
         /// Drops digits, and rounds half away from zero.
@@ -225,6 +227,26 @@ pub const Machine = struct {
                     }.f),
                 }
                 return .{ .values = out, .valid = merge(l.valid, r.valid, valid) };
+            },
+            .divide => |x| {
+                const l = m.eval(x.left, b);
+                const r = m.eval(x.right, b);
+                const before = merge(l.valid, r.valid, valid);
+                if (before != &valid.*) valid.* = if (before) |v| v.* else all;
+                for (out, 0..) |*o, i| {
+                    const p = l.constant orelse l.values[i];
+                    const q = r.constant orelse r.values[i];
+                    o.* = 0;
+                    if (q == 0) {
+                        valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+                    } else if (q == -1) { // the only way to overflow
+                        if (x.rest) continue;
+                        const negated = @subWithOverflow(@as(i64, 0), p);
+                        o.* = negated[0];
+                        if (negated[1] != 0 and bit(valid, i)) m.overflow = true;
+                    } else o.* = if (x.rest) @rem(p, q) else @divTrunc(p, q);
+                }
+                return .{ .values = out, .valid = if (node.nullable) valid else null };
             },
             .to_double => |x| {
                 const a = m.eval(x.arg, b);

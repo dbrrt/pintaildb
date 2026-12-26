@@ -145,6 +145,23 @@ SELECT t.a, count(DISTINCT u.id), count(*), max(t.p) FROM t LEFT JOIN u ON t.a =
 SELECT count(DISTINCT a), count(*) FROM t WHERE a > 100
 SELECT id, upper('x' || s), lower(s), length(s), trim(s || ' ') FROM t WHERE s < 'c'
 SELECT id, abs(p), abs(b), round(p), round(p, 1), nullif(a, 3), abs(x) FROM t
+SELECT id, b % 4, p % 1.5, b // 3, a // b, id % a, -b % 3 FROM t
+SELECT id FROM t WHERE a IS DISTINCT FROM b
+SELECT t.id, u.id FROM t JOIN u ON t.a IS NOT DISTINCT FROM u.a AND t.id < 20
+SELECT id, ok IS TRUE, ok IS NOT FALSE FROM t
+SELECT a, s, count(*) FROM t GROUP BY ALL
+SELECT a + 1, sum(b) + max(a) FROM t GROUP BY ALL ORDER BY 1 DESC, 2 LIMIT 3
+SELECT t.id, u.id FROM t JOIN u ON t.s < u.s WHERE t.id < 40
+SELECT count(*) FROM t JOIN u ON t.s >= u.s AND t.a = u.a
+SELECT id FROM t WHERE s ILIKE 'A%' AND s < 'b'
+SELECT id::BIGINT + 1, '2024-02-03'::DATE /* a comment */ FROM t WHERE id == 3
+SELECT * FROM range(5) UNION ALL SELECT * FROM range(3, -4, -2) UNION ALL SELECT * FROM generate_series(2, 8, 3)
+SELECT r.i, count(t.id) FROM range(0, 8) r(i) LEFT JOIN t ON t.a = r.i GROUP BY r.i
+UPDATE t SET a = b, p = p + 1, s = 'q' WHERE b > 0; SELECT a, b, s, p, id FROM t
+UPDATE t SET p = (SELECT max(q) FROM u WHERE u.a = t.a) WHERE EXISTS (SELECT 1 FROM v WHERE v.a = t.a); SELECT id, p FROM t
+DELETE FROM t WHERE a IN (SELECT a FROM v) AND s IS NOT NULL; SELECT count(*), min(id), max(id), max(p) FROM t
+DELETE FROM t WHERE a > 2; INSERT INTO t (id, a, s) SELECT id + 1000, a, s FROM u; SELECT id, a, s, d FROM t
+DELETE FROM u; INSERT INTO u (id) VALUES (3); SELECT * FROM u
 CREATE TABLE n AS SELECT a, s, p * 2 AS p FROM t WHERE b > 0; SELECT * FROM n
 CREATE TABLE n (a INTEGER, s VARCHAR, p DECIMAL(9,2)); INSERT INTO n SELECT a, s, p FROM t; INSERT INTO n (s) VALUES ('new'), (NULL); INSERT INTO n VALUES (7, 'ab', 1.5); SELECT s, count(*), sum(a), sum(p) FROM n GROUP BY s
 INSERT INTO v SELECT a, s, id FROM u; INSERT INTO v SELECT * FROM v; SELECT s, a, count(*), max(n) FROM v GROUP BY s, a
