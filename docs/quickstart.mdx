@@ -1,0 +1,61 @@
+---
+title: Quickstart
+description: Build pintaildb, load a CSV file and query it.
+icon: rocket
+---
+
+You need [Zig 0.16.0](https://ziglang.org/download/) and Git.
+
+<Steps>
+  <Step title="Build it">
+    ```sh
+    git clone https://github.com/dbrrt/pintaildb
+    cd pintaildb
+    zig build -Doptimize=ReleaseFast
+    ```
+
+    The program is `zig-out/bin/pintaildb`. Without `-Doptimize=ReleaseFast` you get a debug build, which is much slower.
+  </Step>
+  <Step title="Make a CSV file">
+    ```sh
+    cat > sales.csv <<'EOF'
+    city,day,sold,price
+    Bern,2026-01-05,3,1.50
+    Basel,2026-01-05,1,2.25
+    Bern,2026-02-01,2,0.80
+    Zug,2026-02-03,7,0.80
+    EOF
+    ```
+  </Step>
+  <Step title="Write the queries">
+    Save this as `sales.sql`:
+
+    ```sql
+    CREATE TABLE sales (city VARCHAR, day DATE, sold BIGINT, price DECIMAL(10,2));
+    COPY sales FROM 'sales.csv' (HEADER);
+
+    SELECT city, count(*) AS n, sum(sold * price) AS revenue
+    FROM sales
+    GROUP BY city
+    ORDER BY revenue DESC;
+    ```
+  </Step>
+  <Step title="Run them">
+    ```sh
+    ./zig-out/bin/pintaildb sales.sql
+    ```
+
+    ```text
+    city,n,revenue
+    Bern,2,6.10
+    Zug,1,5.60
+    Basel,1,2.25
+    ```
+  </Step>
+</Steps>
+
+<Note>
+  Tables live in memory and are gone when the program ends, so each run starts with `CREATE TABLE` and `COPY`.
+</Note>
+
+For a short query, pass the SQL with `-c` in place of a file. [Command line](/reference/cli) has the other options, and [`SELECT`](/reference/select) shows joins and subqueries.

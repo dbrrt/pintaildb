@@ -1,0 +1,40 @@
+---
+title: Limits
+description: What pintaildb cannot do yet, and where it differs from DuckDB.
+icon: construction
+---
+
+## Not supported yet
+
+Each of these gives an error.
+
+| Area | Missing |
+| --- | --- |
+| Queries | `UNION`, `INTERSECT`, `EXCEPT`, window functions, `WITH RECURSIVE`, `VALUES`, `GROUP BY ALL` |
+| Joins | `RIGHT` and `FULL` joins, `USING`, `NATURAL`, a join on the right side of a `LEFT JOIN` |
+| Subqueries | `IN (SELECT ...)` and `EXISTS` inside of `OR` or outside of `WHERE`; a correlated subquery with groups or `LIMIT`, or one that gives a value without an aggregate |
+| Expressions | `%`, <code>\|\|</code>, `::`, `ILIKE`, `LIKE ... ESCAPE`, `/* */` comments, casts from and to strings, months added to a column, `<` between two string columns |
+| Functions | All but the ones in [Expressions and functions](/reference/expressions) |
+| Aggregates | `DISTINCT` next to other aggregates |
+| Changing data | `INSERT`, `UPDATE`, `DELETE`, `DROP`, transactions |
+| Types | `TIMESTAMP`, `TIME`, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
+| Files | Parquet, JSON, writing files, reading a file without `COPY`, and storing a database on disk |
+
+Tables have to fit in memory, and so do the groups and join tables of a query.
+
+## Different from DuckDB
+
+These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1.
+
+| Case | pintaildb | DuckDB |
+| --- | --- | --- |
+| CSV number with more decimals than its column | An error | Rounds it |
+| Spaces around a number in CSV | An error | Ignores them |
+| `1e3` in CSV for an integer column | An error | Reads 1000 |
+| A string compared with a number, `sold = '2'` | An error | Converts the string |
+| A date plus an interval | A `DATE` | A `TIMESTAMP` |
+| A sum or product that needs more than 64 bits | An error | Uses up to 128 bits for `DECIMAL` and for sums |
+| Arithmetic on small integers, such as `INTEGER * INTEGER` | Computes with 64 bits | An error if the result does not fit the type |
+| Names of columns without `AS` | The text you wrote | A normalized form, such as `count_star()` |
+
+If you find another difference, please [open an issue](https://github.com/dbrrt/pintaildb/issues).

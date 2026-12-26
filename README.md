@@ -1,12 +1,27 @@
-# pintaildb
+<p align="center"><img src="docs/logo.svg" alt="" width="80" height="80" /></p>
 
-An analytical SQL database in pure Zig, meant as an alternative to DuckDB. It has no dependency but the Zig standard library.
+<h1 align="center">pintaildb</h1>
+
+<p align="center">
+<b>An analytical SQL database in pure Zig, meant as an alternative to DuckDB.</b>
+</p>
+
+<p align="center">
+  <a href="#try-it">Try it</a> ·
+  <a href="#what-works">What works</a> ·
+  <a href="#use-it-from-zig">Use it from Zig</a> ·
+  <a href="#benchmark">Benchmark</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#development">Development</a>
+</p>
+
+pintaildb runs inside your program or from the command line. It has no dependency but the Zig standard library.
 
 It is young: it answers analytical queries over tables in memory, among them all 22 queries of TPC-H, and does not store anything on disk yet.
 
 ## Try it
 
-You need Zig 0.16.0.
+You need [Zig 0.16.0](https://ziglang.org/download/).
 
 ```sh
 zig build -Doptimize=ReleaseFast
@@ -17,7 +32,7 @@ printf 'city,sold,price\nBern,3,1.50\nBasel,1,2.25\nBern,2,0.80\n' > sales.csv
   SELECT city, count(*) AS n, sum(sold * price) AS revenue FROM sales GROUP BY city ORDER BY revenue DESC"
 ```
 
-```
+```text
 city,n,revenue
 Bern,2,6.10
 Basel,1,2.25
@@ -31,7 +46,28 @@ Basel,1,2.25
 - `INSERT`, `CREATE TABLE AS`, `VALUES`, and `SET threads`
 - `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `||`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `extract`, and the aggregates `count`, `sum`, `avg`, `min` and `max`
 
-Not yet: right and full joins, window functions, `UPDATE` and `DELETE`, timestamps, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows.
+Not yet: right and full joins, window functions, `UPDATE` and `DELETE`, timestamps, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
+
+## Use it from Zig
+
+```sh
+zig fetch --save git+https://github.com/dbrrt/pintaildb
+```
+
+Import the module `pintaildb` in your `build.zig`, then run statements one by one:
+
+```zig
+var db: pintaildb.Database = .{ .gpa = gpa, .io = io, .threads = 4 };
+defer db.deinit();
+
+var parser = try db.parser(arena, "CREATE TABLE ...; COPY ...; SELECT ...");
+while (try parser.next()) |statement| {
+    const result = try db.execute(arena, statement) orelse continue;
+    try result.writeCsv(writer);
+}
+```
+
+After `error.Sql`, `db.diag.message` says what went wrong. [The guide](docs/zig.mdx) has a complete program.
 
 ## Benchmark
 
@@ -125,6 +161,22 @@ uv run bench/run.py                              # against DuckDB
 uv run bench/run.py --suite tpch                 # all 22 TPC-H queries
 uv run bench/run.py --against path/to/pintaildb  # against another build
 ```
+
+## Documentation
+
+The documentation is in [`docs/`](docs), as a site built with [OpenMint](https://github.com/dbrrt/openmint):
+
+- [Quickstart](docs/quickstart.mdx)
+- Reference: [tables and CSV](docs/reference/tables.mdx), [`SELECT`](docs/reference/select.mdx), [expressions and functions](docs/reference/expressions.mdx), [data types](docs/reference/types.mdx), [command line](docs/reference/cli.mdx)
+- [How it works](docs/project/internals.mdx)
+
+To read it as a site on <http://localhost:3000>, install `omint` and run:
+
+```sh
+omint dev docs
+```
+
+The home page is in [`site/`](site), plain HTML and CSS. A push to `main` publishes both to GitHub Pages.
 
 ## Development
 

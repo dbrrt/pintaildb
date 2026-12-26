@@ -1,0 +1,73 @@
+---
+title: How it works
+description: From SQL text and CSV to a result.
+icon: cog
+---
+
+```mermaid
+flowchart LR
+  SQL[SQL text] --> Parser --> Planner --> Scan
+  CSV[CSV file] --> Loader --> Columns --> Scan
+  Scan[Scan, filter, join] --> Group[Group or collect] --> Result
+  Group --> Planner
+```
+
+| File | What is in it |
+| --- | --- |
+| `src/root.zig` | `Database`, the public API |
+| `src/sql.zig` | The parser |
+| `src/plan.zig` | The planner, from the syntax tree to pipelines |
+| `src/vector.zig` | Expressions, computed for a vector of rows at a time |
+| `src/run.zig` | Pipelines: scans, joins, groups and sorting |
+| `src/table.zig` | Columns in memory, and the parsing of decimals and dates |
+| `src/csv.zig` | The CSV loader |
+| `src/pool.zig`, `src/memory.zig` | Threads and large blocks of memory, both used again |
+| `src/main.zig` | The command line |
+
+## Values
+
+Every value in a table is an integer:
+
+- A decimal is stored without its point: `1.50` in a `DECIMAL(10,2)` is 150.
+- A date is the number of days since 1970-01-01.
+- A string is a position in the dictionary of its column, which holds each different string once. If the strings of a large column hardly repeat, they are stored in the order of the rows instead, and a query looks for equal ones only when it has to.
+- A `DOUBLE` is stored as its 64 bits.
+
+A column uses the narrowest of 8, 16, 32 or 64 bits that holds all its values, and remembers the smallest and the largest. That range can answer a condition before any row is read. For example, `sold < 100` is always true when the largest value is 7. It also shows which calculations cannot overflow, so only the others are checked.
+
+`NULL` is one bit per row, which a column has only if it contains any.
+
+## Loading
+
+The loader cuts the file into blocks of 1 MiB, and threads take them in turn. A block owns the lines that start inside it, so threads do not have to agree on where lines begin. The rows are added to the table only when every block was read without an error.
+
+A quoted field can hold line breaks. When the first one appears, the load starts again: threads count the quotes of all blocks to learn which blocks begin inside of a quoted field.
+
+## Planning
+
+Planning and running take turns. Subqueries and the small sides of joins run first, and what comes after is planned with their real sizes instead of estimates.
+
+- The largest table of a query is scanned. The others become join tables that it looks up.
+- `EXISTS` and `IN` with a subquery become joins.
+- A correlated subquery reads only the keys that the query around it still has.
+- A condition on a string, such as `LIKE`, is decided once for each stored string, not for each row. That saves the most when strings repeat.
+
+## Running a query
+
+Threads take 16,384 rows at a time and work through them in vectors of 2,048. A filter makes one bit per row, and equal expressions are computed once per vector. Expressions do not allocate memory while they run.
+
+### Joins
+
+If the key is one integer from a range that is not too wide, a join table is a bitmap with one bit for each possible key. Most lookups then stay in the processor cache. Other keys use a hash table.
+
+### Groups
+
+Each thread groups its rows on its own, in one of three ways:
+
+| Keys | How a group is found |
+| --- | --- |
+| Few possible values | Its position follows from the key, without a hash table |
+| Many possible values, in roughly sorted data | The same, in pages that are made when a key needs them |
+| Anything else | A hash table. If keys hardly repeat, rows skip it and are only sorted into 128 partitions |
+
+Threads then merge the groups, one partition at a time. With a `LIMIT`, each keeps only the best rows it has seen.

@@ -1,0 +1,49 @@
+---
+title: pintaildb
+sidebarTitle: Introduction
+description: An analytical SQL database in pure Zig. It loads CSV files into memory and answers queries on all threads.
+icon: house
+mode: wide
+hideFooterPagination: true
+---
+
+# An analytical database in pure Zig
+
+pintaildb loads CSV files into memory and answers analytical SQL on all threads. It runs inside your program or from the command line, and needs nothing but the Zig standard library.
+
+```sql
+CREATE TABLE sales (city VARCHAR, day DATE, sold BIGINT, price DECIMAL(10,2));
+COPY sales FROM 'sales.csv' (HEADER);
+
+SELECT city, count(*) AS n, sum(sold * price) AS revenue
+FROM sales
+WHERE day >= DATE '2026-01-01'
+GROUP BY city
+ORDER BY revenue DESC;
+```
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build pintaildb and run a first query.
+  </Card>
+  <Card title="Use it from Zig" icon="package" href="/zig">
+    Add the database to your own program as a module.
+  </Card>
+  <Card title="SQL reference" icon="book-open" href="/reference/select">
+    Joins, subqueries, groups and everything else that works today.
+  </Card>
+  <Card title="Benchmark" icon="gauge" href="/project/benchmark">
+    Where it is faster than DuckDB, and where it is not.
+  </Card>
+</Columns>
+
+<Warning>
+  pintaildb is at version 0.0.1. It answers all 22 queries of TPC-H, but it keeps tables in memory only: nothing is stored on disk yet. [Limits](/reference/limits) lists what else is missing.
+</Warning>
+
+## What it aims for
+
+- **Zig all the way down.** The engine links no C or C++ code. One `zig build` makes the program and the library.
+- **The same answers as DuckDB.** DuckDB is the reference for results. The known differences are [listed](/reference/limits#different-from-duckdb).
+- **An error before a wrong answer.** SQL that is not supported is refused, and arithmetic that overflows is reported.
+- **Measured speed.** Every performance number comes from a script in the repository that compares the results before it prints a time.

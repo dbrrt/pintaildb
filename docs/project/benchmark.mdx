@@ -1,0 +1,71 @@
+---
+title: Benchmark
+description: pintaildb against DuckDB on TPC-H lineitem, and how to run it yourself.
+icon: gauge
+---
+
+pintaildb 0d6f393 against DuckDB 2.0.1, on 6 million rows of TPC-H `lineitem` (scale factor 1) in memory. Lower is better. "Won" means that the whole 95% confidence interval is below 1, "open" that it is above.
+
+| Measured | Threads | pintaildb, ms | DuckDB, ms | pintaildb / DuckDB (95% interval) | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| TPC-H Q1: 8 aggregates, 4 groups | 1 | 77.0 | 231.9 | 0.33 (0.25 to 0.35) | won |
+| TPC-H Q1: 8 aggregates, 4 groups | 8 | 32.4 | 96.9 | 0.33 (0.31 to 0.38) | won |
+| TPC-H Q6: selective filter, 1 sum | 1 | 4.6 | 24.4 | 0.19 (0.16 to 0.20) | won |
+| TPC-H Q6: selective filter, 1 sum | 8 | 4.6 | 13.3 | 0.35 (0.34 to 0.36) | won |
+| Full scan: count, sum, min, max | 1 | 1.1 | 10.0 | 0.11 (0.09 to 0.13) | won |
+| Full scan: count, sum, min, max | 8 | 3.7 | 6.3 | 0.59 (0.51 to 0.63) | won |
+| Group by l_partkey | 1 | 39.3 | 171.5 | 0.23 (0.22 to 0.28) | won |
+| Group by l_partkey | 8 | 44.2 | 179.9 | 0.25 (0.23 to 0.28) | won |
+| Group by l_orderkey | 1 | 126.2 | 200.2 | 0.63 (0.56 to 0.70) | won |
+| Group by l_orderkey | 8 | 76.6 | 78.0 | 0.98 (0.88 to 1.17) | tie |
+| Group by l_partkey, l_shipdate | 1 | 367.0 | 771.1 | 0.48 (0.38 to 0.56) | won |
+| Group by l_partkey, l_shipdate | 8 | 228.4 | 286.7 | 0.80 (0.75 to 0.85) | won |
+| Load the CSV | 1 | 1003.9 | 2916.2 | 0.34 (0.28 to 0.37) | won |
+| Load the CSV | 8 | 463.6 | 1256.9 | 0.37 (0.34 to 0.43) | won |
+| Peak memory, MB | 1 | 373.5 | 1183.5 | 0.32 (0.27 to 0.33) | won |
+| Peak memory, MB | 8 | 399.2 | 983.5 | 0.41 (0.32 to 0.41) | won |
+
+<Warning>
+  These numbers are provisional. They were measured on 2026-12-26 on a laptop (Intel Core Ultra 7 165H, Linux) that was busy with other programs.
+</Warning>
+
+## All 22 TPC-H queries
+
+The table above has six queries on one table, which suit pintaildb well. **On the whole of TPC-H, DuckDB is still faster more often than not.** Of 44 measurements, 22 queries on 1 and on 8 threads:
+
+| Result | Measurements |
+| --- | ---: |
+| pintaildb is faster | 12 |
+| Too close to call | 5 |
+| DuckDB is faster | 27 |
+
+Joins and loading long strings are where most of the work is left.
+
+## How to read them
+
+- Both programs load the same CSV file, with 9 of the 16 `lineitem` columns, and run the same SQL. The script stops if any result differs.
+- A time covers parsing, planning, running and handing over the result. Memory is the peak of the whole script.
+- The two programs take turns, so that a busy moment does not hit only one of them.
+- Everything is in memory. The numbers say nothing about storage on disk, which pintaildb does not have yet.
+
+## Run it yourself
+
+You need [uv](https://docs.astral.sh/uv/), which downloads the pinned DuckDB version. The first run also generates the data.
+
+```sh
+uv run bench/run.py                              # against DuckDB
+uv run bench/run.py --suite tpch                 # all 22 TPC-H queries
+uv run bench/run.py --against path/to/pintaildb  # against another build
+```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--suite` | `lineitem` | `lineitem` for the six queries above, `tpch` for all 22 of TPC-H |
+| `--sf` | `1` | TPC-H scale factor. 1 is 6 million rows |
+| `--threads` | `1 8` | Thread counts to measure |
+| `--rounds` | `3` | How often the two programs take turns |
+| `--runs` | `5` | Runs of each query in a round |
+| `--record <file>` | | Saves the raw times. Needs an idle machine and a clean commit |
+| `--ratchet <file>` | | Fails when a measurement won in that file is no longer won |
+
+The queries are in [`bench/run.py`](https://github.com/dbrrt/pintaildb/blob/main/bench/run.py).

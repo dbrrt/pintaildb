@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 24">
+  <title>pintaildb</title>
+  <rect width="24" height="24" rx="5.5" fill="#7A4326"/>
+  <path fill="#FFFFFF" d="M4.5 13h2.6v6H4.5zM8.7 10h2.6v9H8.7zM12.9 7h2.6v12h-2.6z"/>
+  <path fill="#F0B98F" d="M17.1 19V9.5L19.7 3v16z"/>
+  <text x="32" y="17.5" font-family="Inter, system-ui, sans-serif" font-size="16" font-weight="650" letter-spacing="-0.2" fill="#24150D">pintaildb</text>
+</svg>

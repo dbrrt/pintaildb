@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pintaildb: an analytical SQL database in pure Zig</title>
+<meta name="description" content="pintaildb loads CSV files into memory and answers analytical SQL on all threads, inside your Zig program or from the command line.">
+<meta property="og:title" content="pintaildb">
+<meta property="og:description" content="An analytical SQL database in pure Zig.">
+<meta property="og:url" content="https://dbrrt.github.io/pintaildb/">
+<link rel="canonical" href="https://dbrrt.github.io/pintaildb/">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap top">
+  <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">pintaildb</a>
+  <nav aria-label="Main">
+    <a href="docs/">Docs</a>
+    <a href="#benchmark">Benchmark</a>
+    <a href="https://github.com/dbrrt/pintaildb">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="wrap hero">
+    <div class="pitch">
+      <h1>Analytical SQL, in pure Zig</h1>
+      <p>pintaildb loads CSV files into memory and answers queries on all threads. It runs inside your program or from the command line, with no dependency but the Zig standard library.</p>
+      <p class="actions"><a class="button" href="docs/quickstart/">Run a first query</a> <a href="docs/">Read the docs</a></p>
+    </div>
+    <svg class="tail" viewBox="0 0 300 330" aria-hidden="true">
+      <g class="c1"><path d="M0 330V210h54v120z"/></g>
+      <g class="c2"><path d="M66 330V160h54v170z"/></g>
+      <g class="c3"><path d="M132 330V110h54v220z"/></g>
+      <g class="c4"><path d="M198 330V150L252 0v330z"/></g>
+      <path class="cuts" d="M0 240h252M0 270h252M0 300h252M66 210h186M66 180h186M132 150h120M132 120h120"/>
+    </svg>
+    <div class="demo">
+      <figure class="query">
+        <figcaption>sales.sql</figcaption>
+<pre><code><b>CREATE TABLE</b> sales (
+  city <b>VARCHAR</b>, day <b>DATE</b>,
+  sold <b>BIGINT</b>, price <b>DECIMAL</b>(10,2)
+);
+<b>COPY</b> sales <b>FROM</b> 'sales.csv' (<b>HEADER</b>);
+
+<b>SELECT</b> city, count(*) <b>AS</b> n,
+       sum(sold * price) <b>AS</b> revenue
+<b>FROM</b> sales
+<b>GROUP BY</b> city
+<b>ORDER BY</b> revenue <b>DESC</b>;</code></pre>
+      </figure>
+      <figure class="answer">
+        <figcaption>pintaildb sales.sql</figcaption>
+        <table>
+          <thead><tr><th scope="col">city</th><th scope="col">n</th><th scope="col">revenue</th></tr></thead>
+          <tbody>
+            <tr><td>Bern</td><td>2</td><td>6.10</td></tr>
+            <tr><td>Zug</td><td>1</td><td>5.60</td></tr>
+            <tr><td>Basel</td><td>1</td><td>2.25</td></tr>
+          </tbody>
+        </table>
+        <p>The program prints this as CSV. Decimals stay exact.</p>
+      </figure>
+    </div>
+  </section>
+
+  <section class="wrap state" aria-labelledby="state">
+    <h2 id="state">Young, and clear about it</h2>
+    <p class="lead">Version 0.0.1 answers all 22 queries of TPC-H with the same results as DuckDB. What it cannot do gives an error that names it, never a guess.</p>
+    <div class="two">
+      <div>
+        <h3>Works today</h3>
+        <ul>
+          <li>Inner and left joins, on several tables</li>
+          <li>Subqueries, also correlated, and <code>WITH</code></li>
+          <li><code>GROUP BY</code>, <code>HAVING</code>, <code>DISTINCT</code>, <code>ORDER BY</code>, <code>LIMIT</code></li>
+          <li>Integers, decimals, doubles, booleans, dates, text and <code>NULL</code></li>
+          <li>CSV files with quoted fields, loaded on all threads</li>
+        </ul>
+        <p><a href="docs/reference/select/">SQL reference</a></p>
+      </div>
+      <div class="missing">
+        <h3>Not yet</h3>
+        <ul>
+          <li>Storage on disk: tables live in memory</li>
+          <li><code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code></li>
+          <li>Window functions and <code>UNION</code></li>
+          <li>Right and full joins</li>
+          <li>Parquet and JSON files</li>
+        </ul>
+        <p><a href="docs/reference/limits/">All limits, and differences from DuckDB</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap bench" id="benchmark" aria-labelledby="bench-title">
+    <h2 id="bench-title">Measured against DuckDB</h2>
+    <p class="lead">Time and memory as a share of what DuckDB 2.0.1 needs, on 6 million rows of TPC-H <code>lineitem</code>. Further left is better.</p>
+    <div class="panel">
+      <p class="legend"><span class="k1">1 thread</span><span class="k8">8 threads</span><span class="ki">95% interval</span></p>
+      <div class="chart">
+        <div class="row">
+          <p><strong>TPC-H Q1</strong> <span>8 aggregates, 4 groups</span></p>
+          <div class="plot">
+            <span class="lane t1" tabindex="0" role="img" aria-label="1 thread: 77.0 against 231.9 ms, ratio 0.33 (0.25 to 0.35)" style="--lo:20.0%;--w:8.0%;--r:26.4%"><i></i><b></b><em aria-hidden="true">1 thread: 77.0 against 231.9 ms, ratio 0.33 (0.25 to 0.35)</em></span>
+            <span class="lane t8" tabindex="0" role="img" aria-label="8 threads: 32.4 against 96.9 ms, ratio 0.33 (0.31 to 0.38)" style="--lo:24.8%;--w:5.6%;--r:26.4%"><i></i><b></b><em aria-hidden="true">8 threads: 32.4 against 96.9 ms, ratio 0.33 (0.31 to 0.38)</em></span>
+          </div>
+        </div>
+        <div class="row">
+          <p><strong>TPC-H Q6</strong> <span>selective filter, 1 sum</span></p>
+          <div class="plot">
+            <span class="lane t1" tabindex="0" role="img" aria-label="1 thread: 4.6 against 24.4 ms, ratio 0.19 (0.16 to 0.20)" style="--lo:12.8%;--w:3.2%;--r:15.2%"><i></i><b></b><em aria-hidden="true">1 thread: 4.6 against 24.4 ms, ratio 0.19 (0.16 to 0.20)</em></span>
+            <span class="lane t8" tabindex="0" role="img" aria-label="8 threads: 4.6 against 13.3 ms, ratio 0.35 (0.34 to 0.36)" style="--lo:27.2%;--w:1.6%;--r:28.0%"><i></i><b></b><em aria-hidden="true">8 threads: 4.6 against 13.3 ms, ratio 0.35 (0.34 to 0.36)</em></span>
+          </div>
+        </div>
+        <div class="row">
+          <p><strong>Full scan</strong> <span>count, sum, min, max</span></p>
+          <div class="plot">
+            <span class="lane t1" tabindex="0" role="img" aria-label="1 thread: 1.1 against 10.0 ms, ratio 0.11 (0.09 to 0.13)" style="--lo:7.2%;--w:3.2%;--r:8.8%"><i></i><b></b><em aria-hidden="true">1 thread: 1.1 against 10.0 ms, ratio 0.11 (0.09 to 0.13)</em></span>
+            <span class="lane t8" tabindex="0" role="img" aria-label="8 threads: 3.7 against 6.3 ms, ratio 0.59 (0.51 to 0.63)" style="--lo:40.8%;--w:9.6%;--r:47.2%"><i></i><b></b><em aria-hidden="true">8 threads: 3.7 against 6.3 ms, ratio 0.59 (0.51 to 0.63)</em></span>
+          </div>
+        </div>
+        <div class="row">
+          <p><strong>Group by part</strong> <span>l_partkey</span></p>
+          <div class="plot">
+            <span class="lane t1" tabindex="0" role="img" aria-label="1 thread: 39.3 against 171.5 ms, ratio 0.23 (0.22 to 0.28)" style="--lo:17.6%;--w:4.8%;--r:18.4%"><i></i><b></b><em aria-hidden="true">1 thread: 39.3 against 171.5 ms, ratio 0.23 (0.22 to 0.28)</em></span>
+            <span class="lane t8" tabindex="0" role="img" aria-label="8 threads: 44.2 against 179.9 ms, ratio 0.25 (0.23 to 0.28)" style="--lo:18.4%;--w:4.0%;--r:20.0%"><i></i><b></b><em aria-hidden="true">8 threads: 44.2 against 179.9 ms, ratio 0.25 (0.23 to 0.28)</em></span>
+          </div>
+        </div>
+        <div class="row">
+          <p><strong>Group by order</strong> <span>l_orderkey</span></p>
+          <div class="plot">
+            <span class="lane t1" tabindex="0" role="img" aria-label="1 thread: 126.2 against 200.2 ms, ratio 0.63 (0.56 to 0.70)" style="--lo:44.8%;--w:11.2%;--r:50.4%"><i></i><b></b><em aria-hidden="true">1 thread: 126.2 against 200.2 ms, ratio 0.63 (0.56 to 0.70)</em></span>
+            <span class="lane t8" tabindex="0" role="img" aria-label="8 threads: 76.6 against 78.0 ms, ratio 0.98 (0.88 to 1.17)" style="--lo:70.4%;--w:23.2%;--r:78.4%"><i></i><b></b><em aria-hidden="true">8 threads: 76.6 against 78.0 ms, ratio 0.98 (0.88 to 1.17)</em></span>
+          </div>
+        </div>
+        <div class="row">
+          <p><strong>Group by part and day</strong> <span>l_partkey, l_shipdate</span></p>
+          <div class="plot">
+            <span class="lane t1" tabindex="0" role="img" aria-label="1 thread: 367.0 against 771.1 ms, ratio 0.48 (0.38 to 0.56)" style="--lo:30.4%;--w:14.4%;--r:38.4%"><i></i><b></b><em aria-hidden="true">1 thread: 367.0 against 771.1 ms, ratio 0.48 (0.38 to 0.56)</em></span>
+            <span class="lane t8" tabindex="0" role="img" aria-label="8 threads: 228.4 against 286.7 ms, ratio 0.80 (0.75 to 0.85)" style="--lo:60.0%;--w:8.0%;--r:64.0%"><i></i><b></b><em aria-hidden="true">8 threads: 228.4 against 286.7 ms, ratio 0.80 (0.75 to 0.85)</em></span>
+          </div>
+        </div>
+        <div class="row">
+          <p><strong>Load the CSV</strong> <span>6 million rows</span></p>
+          <div class="plot">
+            <span class="lane t1" tabindex="0" role="img" aria-label="1 thread: 1003.9 against 2916.2 ms, ratio 0.34 (0.28 to 0.37)" style="--lo:22.4%;--w:7.2%;--r:27.2%"><i></i><b></b><em aria-hidden="true">1 thread: 1003.9 against 2916.2 ms, ratio 0.34 (0.28 to 0.37)</em></span>
+            <span class="lane t8" tabindex="0" role="img" aria-label="8 threads: 463.6 against 1256.9 ms, ratio 0.37 (0.34 to 0.43)" style="--lo:27.2%;--w:7.2%;--r:29.6%"><i></i><b></b><em aria-hidden="true">8 threads: 463.6 against 1256.9 ms, ratio 0.37 (0.34 to 0.43)</em></span>
+          </div>
+        </div>
+        <div class="row">
+          <p><strong>Peak memory</strong> <span>whole script, in MB</span></p>
+          <div class="plot">
+            <span class="lane t1" tabindex="0" role="img" aria-label="1 thread: 373.5 against 1183.5 MB, ratio 0.32 (0.27 to 0.33)" style="--lo:21.6%;--w:4.8%;--r:25.6%"><i></i><b></b><em aria-hidden="true">1 thread: 373.5 against 1183.5 MB, ratio 0.32 (0.27 to 0.33)</em></span>
+            <span class="lane t8" tabindex="0" role="img" aria-label="8 threads: 399.2 against 983.5 MB, ratio 0.41 (0.32 to 0.41)" style="--lo:25.6%;--w:7.2%;--r:32.8%"><i></i><b></b><em aria-hidden="true">8 threads: 399.2 against 983.5 MB, ratio 0.41 (0.32 to 0.41)</em></span>
+          </div>
+        </div>
+        <div class="row axis" aria-hidden="true"><p></p><div class="plot"><span style="left:0">0</span><span style="left:40%">0.5</span><span class="one" style="left:80%">1 = DuckDB</span></div></div>
+      </div>
+      <details>
+        <summary>Show the numbers as a table</summary>
+        <div class="scroll"><table>
+          <thead><tr><th scope="col">Measured</th><th scope="col">Threads</th><th scope="col">pintaildb</th><th scope="col">DuckDB</th><th scope="col">Ratio (95% interval)</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">TPC-H Q1</th><td>1</td><td>77.0</td><td>231.9</td><td>0.33 (0.25 to 0.35)</td></tr>
+            <tr><th scope="row">TPC-H Q1</th><td>8</td><td>32.4</td><td>96.9</td><td>0.33 (0.31 to 0.38)</td></tr>
+            <tr><th scope="row">TPC-H Q6</th><td>1</td><td>4.6</td><td>24.4</td><td>0.19 (0.16 to 0.20)</td></tr>
+            <tr><th scope="row">TPC-H Q6</th><td>8</td><td>4.6</td><td>13.3</td><td>0.35 (0.34 to 0.36)</td></tr>
+            <tr><th scope="row">Full scan</th><td>1</td><td>1.1</td><td>10.0</td><td>0.11 (0.09 to 0.13)</td></tr>
+            <tr><th scope="row">Full scan</th><td>8</td><td>3.7</td><td>6.3</td><td>0.59 (0.51 to 0.63)</td></tr>
+            <tr><th scope="row">Group by part</th><td>1</td><td>39.3</td><td>171.5</td><td>0.23 (0.22 to 0.28)</td></tr>
+            <tr><th scope="row">Group by part</th><td>8</td><td>44.2</td><td>179.9</td><td>0.25 (0.23 to 0.28)</td></tr>
+            <tr><th scope="row">Group by order</th><td>1</td><td>126.2</td><td>200.2</td><td>0.63 (0.56 to 0.70)</td></tr>
+            <tr><th scope="row">Group by order</th><td>8</td><td>76.6</td><td>78.0</td><td>0.98 (0.88 to 1.17)</td></tr>
+            <tr><th scope="row">Group by part and day</th><td>1</td><td>367.0</td><td>771.1</td><td>0.48 (0.38 to 0.56)</td></tr>
+            <tr><th scope="row">Group by part and day</th><td>8</td><td>228.4</td><td>286.7</td><td>0.80 (0.75 to 0.85)</td></tr>
+            <tr><th scope="row">Load the CSV</th><td>1</td><td>1003.9</td><td>2916.2</td><td>0.34 (0.28 to 0.37)</td></tr>
+            <tr><th scope="row">Load the CSV</th><td>8</td><td>463.6</td><td>1256.9</td><td>0.37 (0.34 to 0.43)</td></tr>
+            <tr><th scope="row">Peak memory</th><td>1</td><td>373.5</td><td>1183.5</td><td>0.32 (0.27 to 0.33)</td></tr>
+            <tr><th scope="row">Peak memory</th><td>8</td><td>399.2</td><td>983.5</td><td>0.41 (0.32 to 0.41)</td></tr>
+          </tbody>
+        </table></div>
+        <p>Milliseconds, and megabytes for peak memory.</p>
+      </details>
+    </div>
+
+    <div class="whole">
+      <h3>On the whole of TPC-H, DuckDB still wins more often</h3>
+      <p>The chart shows queries on one table, which suit pintaildb well. These are all 22 queries, each on 1 and on 8 threads. Joins and loading long strings are where most of the work is left.</p>
+      <div class="split" role="img" aria-label="Of 44 measurements, pintaildb is faster in 12, 5 are too close to call, and DuckDB is faster in 27"><span class="us" style="flex:12">12</span><span class="tie" style="flex:5">5</span><span class="duck" style="flex:27">27</span></div>
+      <p class="legend"><span class="us">pintaildb is faster</span><span class="tie">Too close to call</span><span class="duck">DuckDB is faster</span></p>
+      <p class="note">Provisional: measured on 2026-12-26 on a laptop that was busy with other programs. The script checks that both give the same results before it prints a time. <a href="docs/project/benchmark/">Method, and how to run it yourself</a></p>
+    </div>
+  </section>
+
+  <section class="wrap zig" aria-labelledby="zig">
+    <div>
+      <h2 id="zig">A module in your build</h2>
+      <p>There is no server to start and no C library to link. Add the dependency, import the module, and run statements one by one.</p>
+      <pre class="line"><code>zig fetch --save git+https://github.com/dbrrt/pintaildb</code></pre>
+      <p><a href="docs/zig/">The guide has a complete program</a></p>
+    </div>
+<pre class="code"><code><b>var</b> db: pintaildb.Database = .{
+    .gpa = gpa, .io = io, .threads = 4,
+};
+<b>defer</b> db.deinit();
+
+<b>var</b> parser = <b>try</b> db.parser(arena, script);
+<b>while</b> (<b>try</b> parser.next()) |statement| {
+    <b>const</b> result = <b>try</b> db.execute(arena, statement)
+        <b>orelse continue</b>;
+    <b>try</b> result.writeCsv(writer);
+}</code></pre>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>pintaildb 0.0.1</p>
+  <nav aria-label="Footer">
+    <a href="docs/quickstart/">Quickstart</a>
+    <a href="docs/project/internals/">How it works</a>
+    <a href="docs/project/development/">Development</a>
+    <a href="https://github.com/dbrrt/pintaildb/issues">Issues</a>
+  </nav>
+</footer>
+</body>
+</html>

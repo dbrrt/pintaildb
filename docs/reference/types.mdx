@@ -1,0 +1,28 @@
+---
+title: Data types
+description: The column types and what fits in them.
+icon: binary
+---
+
+| Type | Holds | In a query |
+| --- | --- | --- |
+| `TINYINT`, `SMALLINT`, `INTEGER` or `INT`, `BIGINT` | Whole numbers of 8, 16, 32 and 64 bits | `42` |
+| `DECIMAL(p,s)` | Exact numbers of `p` digits, `s` of them after the point. `p` goes from 1 to 18 | `1.50` |
+| `DOUBLE` | Floating-point numbers of 64 bits | `1.5e3` |
+| `BOOLEAN` | True or false | `TRUE` |
+| `DATE` | Days, from year 1 to 9999 | `DATE '2026-01-31'` |
+| `VARCHAR` or `TEXT` | Text of any length | `'Bern'` |
+
+Other types are refused. A length, as in `VARCHAR(20)`, is accepted and not enforced, as in DuckDB.
+
+You do not have to pick the smallest integer type to save memory. pintaildb looks at the values and stores each column as [narrow as they allow](/project/internals#values).
+
+## Decimals
+
+`DECIMAL` needs its precision. `DECIMAL(5)` has no digits after the point.
+
+A product has the digits after the point of both sides together: `DECIMAL(10,2)` times `DECIMAL(10,2)` has 4. More than 18 is refused. Decimals become floating-point numbers only with `/`, `avg`, a cast, or a `DOUBLE` on the other side.
+
+## NULL
+
+Every column can hold `NULL`, unless it is declared `NOT NULL`. In CSV, an empty field is `NULL`. Results print it as `NULL`.

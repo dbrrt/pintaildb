@@ -1,0 +1,87 @@
+---
+title: Query with SELECT
+sidebarTitle: SELECT
+description: Joins, subqueries, groups, order and limit.
+icon: search
+---
+
+```sql
+SELECT s.city, sum(s.sold) AS sold, count(*) AS n
+FROM sales AS s
+JOIN shops ON shops.city = s.city
+WHERE s.day BETWEEN DATE '2026-01-01' AND DATE '2026-01-31'
+GROUP BY s.city
+HAVING sum(s.sold) > 1
+ORDER BY sold DESC, s.city
+LIMIT 10;
+```
+
+The clauses come in this order: `WITH`, `SELECT`, `FROM`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`. Only `SELECT` is required. [Expressions and functions](/reference/expressions) has what can stand inside them.
+
+## The SELECT list
+
+Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` names an item, and the word `AS` can be left out. Without a name, the text of the item is its name.
+
+`SELECT DISTINCT` drops repeated rows.
+
+## FROM and joins
+
+| Written as | Gives |
+| --- | --- |
+| `a JOIN b ON ...`, `a INNER JOIN b ON ...` | The pairs of rows that match |
+| `a LEFT JOIN b ON ...` | The same, and the rows of `a` without a match, with `NULL` for `b` |
+| `a, b` or `a CROSS JOIN b` | All pairs. Conditions in `WHERE` can join them |
+| `(SELECT ...) AS x` | The result of a subquery |
+
+A table can get another name with `AS`, also with new names for its columns: `sales AS s (place, day)`. The order in which you write inner joins does not matter for speed: pintaildb scans the largest table and looks up the others.
+
+A query can join up to 64 tables. The right side of a `LEFT JOIN` must be one table or subquery, not another join. `USING` is not supported.
+
+## Subqueries
+
+| Where | Example |
+| --- | --- |
+| As a value | `WHERE sold > (SELECT avg(sold) FROM sales)` |
+| In a list | `WHERE city IN (SELECT city FROM shops)`, also with `NOT IN` |
+| As a test | `WHERE EXISTS (SELECT 1 FROM shops WHERE shops.city = sales.city)`, also with `NOT EXISTS` |
+
+A subquery can use columns of the query around it, as the last example does. If such a subquery stands for a value, it must be an aggregate, such as the average of each city:
+
+```sql
+SELECT city, sold
+FROM sales
+WHERE sold > (SELECT avg(sold) FROM sales AS s WHERE s.city = sales.city);
+```
+
+`IN` with a subquery and `EXISTS` must be conditions of `WHERE` on their own, joined to others by `AND`. Inside of `OR` they are refused.
+
+A subquery that stands for a value and gives more than one row is an error.
+
+## WITH
+
+Names a subquery, so that you can use it like a table:
+
+```sql
+WITH busy AS (
+  SELECT city, sum(sold) AS sold FROM sales GROUP BY city
+)
+SELECT busy.city, busy.sold, shops.manager
+FROM busy
+JOIN shops ON shops.city = busy.city;
+```
+
+`WITH RECURSIVE` is not supported.
+
+## GROUP BY and HAVING
+
+`GROUP BY` takes up to 64 columns or expressions. It can also name an item of the `SELECT` list, or give its position: `GROUP BY 1`. Rows with `NULL` form a group of their own.
+
+Everything in the `SELECT` list must then be a key, an aggregate, or made of these. `HAVING` keeps only some of the groups.
+
+## ORDER BY, LIMIT and OFFSET
+
+`ORDER BY` takes names or positions from the `SELECT` list, or other expressions, each with `ASC` or `DESC`. The default is `ASC`. `NULL` comes last in both directions, unless you write `NULLS FIRST`.
+
+Without `ORDER BY`, the rows come in any order, which can change between runs.
+
+`LIMIT 10 OFFSET 20` skips 20 rows and returns the next 10. Both take whole numbers.

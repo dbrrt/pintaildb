@@ -1,0 +1,52 @@
+---
+title: Create and load tables
+sidebarTitle: Tables and CSV
+description: CREATE TABLE and COPY.
+icon: table
+---
+
+## CREATE TABLE
+
+```sql
+CREATE TABLE sales (
+  city  VARCHAR NOT NULL,
+  day   DATE,
+  sold  BIGINT,
+  price DECIMAL(10,2)
+);
+```
+
+[Data types](/reference/types) lists the types. A `NOT NULL` column refuses files with empty fields. There are no other constraints, such as `PRIMARY KEY`.
+
+Names of tables and columns are not case-sensitive. They start with a letter or `_`, and go on with letters, digits and `_`. Other names go in double quotes: `"unit price"`.
+
+## COPY
+
+```sql
+COPY sales FROM 'sales.csv' (HEADER, DELIMITER ';');
+```
+
+| Option | What it does |
+| --- | --- |
+| `HEADER` | Skips the first line. Columns are matched by position, not by name |
+| `DELIMITER 'x'` | The byte between fields. The default is a comma. Letters, digits, `-`, `.`, `"` and line breaks are refused |
+
+A relative path starts at the folder you run the program from. A second `COPY` adds rows to the ones already there.
+
+### What the file must look like
+
+- Every line has one field for each column, in the order of `CREATE TABLE`.
+- Lines end with `\n` or `\r\n`. The last line may go without.
+- A field can be in double quotes. It may then contain delimiters and line breaks, and a quote inside is doubled: `"say ""hi"""`.
+- An empty field is `NULL`, with quotes or without.
+- Dates are written `YYYY-MM-DD`.
+- A decimal has no more digits after the point than its column.
+- There are no spaces around numbers and dates.
+
+When a line does not fit, the error names the line and the column, and no row of the file is added:
+
+```text
+line 2: no valid value for price, or too many fields
+```
+
+A file with quoted fields loads more slowly, because pintaildb first has to find out which line breaks are inside of quotes.

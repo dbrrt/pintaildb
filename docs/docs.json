@@ -1,0 +1,37 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "pintaildb",
+  "description": "An analytical SQL database in pure Zig.",
+  "theme": "aspen",
+  "version": 2,
+  "colors": { "primary": "#8A4B2A", "light": "#E3A57C" },
+  "icons": { "library": "lucide" },
+  "logo": { "light": "/logo/light.svg", "dark": "/logo/dark.svg" },
+  "favicon": "/logo.svg",
+  "seo": { "metatags": { "canonical": "https://dbrrt.github.io/pintaildb/docs" } },
+  "navbar": {
+    "links": [
+      { "label": "Home", "href": "https://dbrrt.github.io/pintaildb/" },
+      { "type": "github", "href": "https://github.com/dbrrt/pintaildb" }
+    ]
+  },
+  "footer": { "socials": { "github": "https://github.com/dbrrt/pintaildb" } },
+  "navigation": {
+    "groups": [
+      { "group": "Getting started", "pages": ["index", "quickstart", "zig"] },
+      {
+        "group": "Reference",
+        "pages": [
+          "reference/tables",
+          "reference/select",
+          "reference/expressions",
+          "reference/types",
+          "reference/cli",
+          "reference/limits"
+        ]
+      },
+      { "group": "Project", "pages": ["project/benchmark", "project/internals", "project/development"] }
+    ]
+  },
+  "contextual": { "options": ["copy", "view", "chatgpt", "claude"] }
+}

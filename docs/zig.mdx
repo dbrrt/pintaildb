@@ -1,0 +1,82 @@
+---
+title: Use it from Zig
+description: Add pintaildb to a Zig program and run SQL in the same process.
+icon: package
+---
+
+pintaildb is a Zig module. It runs inside your program, with no server.
+
+## Add the dependency
+
+```sh
+zig fetch --save git+https://github.com/dbrrt/pintaildb
+```
+
+This records the current commit in your `build.zig.zon`. Then import the module in `build.zig`:
+
+```zig
+const pintaildb = b.dependency("pintaildb", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("pintaildb", pintaildb.module("pintaildb"));
+```
+
+## Run a script
+
+This program reads `sales.csv` from the [quickstart](/quickstart) and prints the result as CSV.
+
+```zig
+const std = @import("std");
+const pintaildb = @import("pintaildb");
+
+const script =
+    \\CREATE TABLE sales (city VARCHAR, day DATE, sold BIGINT, price DECIMAL(10,2));
+    \\COPY sales FROM 'sales.csv' (HEADER);
+    \\SELECT city, sum(sold * price) AS revenue FROM sales GROUP BY city ORDER BY revenue DESC;
+;
+
+pub fn main(init: std.process.Init) !void {
+    var db: pintaildb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = 4 };
+    defer db.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(init.gpa);
+    defer arena.deinit();
+
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+
+    run(&db, arena.allocator(), &stdout.interface) catch |e| {
+        if (e == error.Sql) std.debug.print("{s}\n", .{db.diag.message});
+        return e;
+    };
+    try stdout.interface.flush();
+}
+
+fn run(db: *pintaildb.Database, arena: std.mem.Allocator, out: *std.Io.Writer) !void {
+    var parser = try db.parser(arena, script);
+    while (try parser.next()) |statement| {
+        const result = try db.execute(arena, statement) orelse continue;
+        try result.writeCsv(out);
+    }
+}
+```
+
+## The parts
+
+| Name | What it does |
+| --- | --- |
+| `Database` | Holds the tables. Set `gpa`, `io` and `threads`, which is 1 by default |
+| `db.allocator()` | Your `gpa`, but large blocks are used again. An arena on it makes repeated queries faster |
+| `db.parser(arena, text)` | Starts reading SQL text |
+| `parser.next()` | The next statement, or `null` at the end |
+| `db.execute(arena, statement)` | Runs a statement. A `SELECT` returns a `Result`, the others return `null` |
+| `result.writeCsv(writer)` | Writes the column names and the rows as CSV |
+| `result.table` | The same data as columns in memory. [How values are stored](/project/internals#values) says how to read them |
+| `db.diag.message` | What went wrong, after `error.Sql` |
+| `db.deinit()` | Frees the tables and ends the threads |
+
+<Warning>
+  A result is valid until you free its arena or change a table. Its strings can belong to a table and are not copied.
+</Warning>
+
+Run one statement at a time on a `Database`. It uses its own threads for loading and for queries.
+
+The API is young and will change. Keep the commit in `build.zig.zon` fixed, and update it on purpose.
