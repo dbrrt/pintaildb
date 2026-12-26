@@ -33,13 +33,24 @@
     <button type="button" data-sql="SELECT 42 AS answer">Answer</button>
     <button type="button" data-sql="SELECT city, sum(sold * price) AS revenue FROM sales GROUP BY city ORDER BY revenue DESC">Sales</button>
     <button type="button" data-sql="SELECT * FROM missing">Bad query</button>
+    <button type="button" data-sql="SELECT NULL AS empty, '' AS blank, 7 AS n">Nulls</button>
   </p>
   <label class="sr-only" for="sql">SQL</label>
   <textarea id="sql" spellcheck="false">SELECT 42 AS answer</textarea>
   <p class="actions">
     <button type="button" class="button" id="run">Run</button>
     <button type="button" id="retry" hidden>Retry</button>
+    <button type="button" id="csv" hidden>Download CSV</button>
   </p>
+  <p class="upload">
+    <label for="file">Upload a CSV</label>
+    <input id="file" type="file" accept=".csv,text/csv">
+    <span id="file-note" class="note">Then query it as <code>FROM 'name.csv'</code>.</span>
+  </p>
+  <div id="history" class="history" hidden>
+    <p>Recent queries</p>
+    <ol id="history-list"></ol>
+  </div>
   <div id="out" class="out" aria-live="polite"></div>
 </main>
 
@@ -47,6 +58,7 @@
   <div class="wrap foot">
     <p>scaupdb 0.0.1</p>
     <nav aria-label="Footer">
+      <a href="../docs/playground/">Playground docs</a>
       <a href="../docs/project/waves/">Browser waves</a>
       <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
     </nav>

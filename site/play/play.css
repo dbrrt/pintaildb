@@ -10,8 +10,24 @@
 }
 .play .actions { justify-content: flex-start; }
 .play .actions button.button { cursor: pointer; font: inherit; }
+.upload { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; margin-top: 1rem; }
+.upload .note { margin: 0; }
+.history { margin-top: 1.2rem; }
+.history p { color: var(--muted); font-size: 13px; }
+.history ol { margin: .4rem 0 0; padding: 0; list-style: none; }
+.history button {
+  display: block; width: 100%; margin-top: .35rem; padding: .45rem .7rem; text-align: left;
+  border-radius: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font: 13px/1.4 "Commit Mono", ui-monospace, monospace;
+}
 .out { margin-top: 1.2rem; overflow-x: auto; }
 .out table { margin-top: 0; }
+.out th .type { display: block; color: var(--muted); font-weight: 400; font-size: 12px; }
 .out .fail { color: #9a2f2f; }
 @media (prefers-color-scheme: dark) { .out .fail { color: #f0a0a0; } }
-.play .time { margin-top: .6rem; color: var(--muted); font-size: 13px; }
+.play .time, .play .cap { margin-top: .6rem; color: var(--muted); font-size: 13px; }
+@media (max-width: 40rem) {
+  .play { padding-top: 1.5rem; }
+  .play textarea { min-height: 8rem; }
+  .out th, .out td { white-space: nowrap; }
+}

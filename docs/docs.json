@@ -19,7 +19,7 @@
   "footer": { "socials": { "github": "https://github.com/dbrrt/scaupdb" } },
   "navigation": {
     "groups": [
-      { "group": "Getting started", "pages": ["index", "quickstart", "zig"] },
+      { "group": "Getting started", "pages": ["index", "quickstart", "zig", "playground"] },
       {
         "group": "Reference",
         "pages": [

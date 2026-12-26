@@ -1,0 +1,27 @@
+---
+title: Playground
+description: Run DuckDB in the browser. scaupdb is not in this shell yet.
+icon: play
+---
+
+The [playground](https://dbrrt.github.io/scaupdb/play/) runs DuckDB-Wasm 1.32.0 in the page. It is a shell for SQL in the browser. scaupdb itself still runs from the command line or from a Zig program.
+
+Queries, uploaded CSV files and results stay in the browser. The page loads the pinned script `https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm` from jsDelivr, and that script loads the matching Wasm worker. It does not send the SQL or the file to a server.
+
+GitHub Pages cannot send the headers that threads need, so this shell uses one thread.
+
+## What the shell can do
+
+- Run the editor with the button, or with Ctrl+Enter or Cmd+Enter.
+- Show the result as a table, with the column types, `NULL` as `NULL`, and the time in milliseconds.
+- Show at most 200 rows, and say when the result is longer.
+- Download the result as CSV.
+- Upload a CSV and query it by the file name, as in `FROM 'sales.csv'`.
+- Keep recent queries, put the SQL in the URL, and restore the editor after a reload of the tab.
+- Show a SQL error in the page.
+
+The sample table `sales` is already in memory.
+
+## What it is not
+
+This page does not run scaupdb. The engine uses threads, files and `std.Io`, and those do not yet have a browser build. The later [browser waves](/project/waves) add a scaupdb module beside DuckDB.
