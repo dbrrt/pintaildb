@@ -2,9 +2,10 @@
 # requires-python = ">=3.10"
 # dependencies = ["duckdb==2.0.1"]
 # ///
-"""The scoreboard: pintaildb against DuckDB on TPC-H lineitem, as a Markdown table.
+"""The scoreboard: pintaildb against DuckDB on TPC-H data, as a Markdown table.
 
     uv run bench/run.py [--sf 1] [--threads 1 8] [--rounds 3] [--runs 5]
+    uv run bench/run.py --suite tpch                       (the 22 queries, all tables)
     uv run bench/run.py --against <older pintaildb binary>
     uv run bench/run.py --record bench/results/<name>.json     (idle machine only)
     uv run bench/run.py --ratchet bench/results/<name>.json
@@ -15,8 +16,9 @@ running and handing over the result. Rounds alternate between the programs, so t
 moment does not hit only one of them. A cell is won when the whole 95% confidence interval
 of the time ratio is below 1. DuckDB is only needed here, never by pintaildb itself.
 """
-import argparse, csv, io, json, math, os, pathlib, platform, random, statistics, subprocess, sys, tempfile, time
+import argparse, csv, io, json, math, os, pathlib, platform, random, re, statistics, subprocess, sys, tempfile, time
 import duckdb
+import tpch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 COLUMNS = [
@@ -48,21 +50,6 @@ QUERIES = {
         SELECT l_partkey, l_shipdate, count(*) AS n, sum(l_extendedprice) AS s FROM lineitem
         GROUP BY l_partkey, l_shipdate ORDER BY s DESC, l_partkey, l_shipdate LIMIT 10""",
 }
-
-
-def same(ours, theirs):
-    if len(ours) != len(theirs):
-        return False
-    for a, b in zip(ours, theirs):
-        if len(a) != len(b):
-            return False
-        for x, y in zip(a, b):
-            if isinstance(y, float):
-                if not math.isclose(float(x), y, rel_tol=1e-12):
-                    return False
-            elif x != str(y):
-                return False
-    return True
 
 
 def cpu():
@@ -122,48 +109,72 @@ def run_pintaildb(binary, script, threads, runs):
     selects = [int(t) / 1e6 for s, t in timed if s == "select"]
     rows = list(csv.reader(io.StringIO(out)))
     return {
-        "load": [int(t) / 1e6 for s, t in timed if s == "copy"],
+        "load": [sum(int(t) / 1e6 for s, t in timed if s == "copy")],
         "times": [selects[i:i + runs] for i in range(0, len(selects), runs)],
         "rows": rows, "memory": memory,
     }
 
 
-def run_duckdb(script, threads, runs):
-    out, _, memory = measure([sys.executable, __file__, "--duckdb-worker", script, "--threads", threads, "--runs", runs])
+def run_duckdb(suite, script, threads, runs):
+    out, _, memory = measure([sys.executable, __file__, "--duckdb-worker", script, "--suite", suite, "--threads", threads, "--runs", runs])
     return json.loads(out) | {"memory": memory}
 
 
-def duckdb_worker(script, threads, runs):
+def duckdb_worker(suite, script, threads, runs):
     con = duckdb.connect()
     con.execute(f"SET threads={threads}")
-    create, copy, *_ = pathlib.Path(script).read_text().split(";")
-    con.execute(create)
-    begin = time.perf_counter()
-    con.execute(copy)
-    answer = {"load": [(time.perf_counter() - begin) * 1e3], "times": [], "results": []}
-    for query in QUERIES.values():
+    answer = {"load": [0], "times": [], "results": []}
+    for statement in pathlib.Path(script).read_text().split(";\n"):
+        begin = time.perf_counter()
+        if statement.startswith("COPY"):
+            con.execute(statement)
+            answer["load"][0] += (time.perf_counter() - begin) * 1e3
+        elif statement.startswith("CREATE"):
+            con.execute(statement)
+    for query in queries_of(suite).values():
         times = []
         for _ in range(runs):
             begin = time.perf_counter()
             result = con.execute(query).fetchall()
             times.append((time.perf_counter() - begin) * 1e3)
         answer["times"].append(times)
-        answer["results"].append([[v if isinstance(v, float) else str(v) for v in row] for row in result])
+        answer["results"].append([[v if isinstance(v, float) else tpch.text(v) for v in row] for row in result])
     print(json.dumps(answer))
 
 
-def check(ours, theirs):
+def queries_of(suite):
+    return QUERIES if suite == "lineitem" else {f"TPC-H {name}": q for name, q in tpch.queries().items()}
+
+
+def check(queries, ours, theirs):
     rows = ours["rows"]
-    for name, result in zip(QUERIES, theirs["results"]):
+    for name, result in zip(queries, theirs["results"]):
         mine, rows = rows[1:1 + len(result)], rows[1 + len(result):]
-        if not same(mine, result):
-            sys.exit(f"{name}: the results differ\npintaildb {mine}\nduckdb    {result}")
+        if not tpch.same(mine, result):
+            sys.exit(f"{name}: the results differ\npintaildb {mine[:3]}\nduckdb    {result[:3]}")
     if rows:
         sys.exit(f"pintaildb printed rows that DuckDB does not have: {rows[:3]}")
 
 
+def lineitem(sf):
+    """The SQL that loads the 9 columns of lineitem that the small suite needs."""
+    data = ROOT / "bench" / "data"
+    data.mkdir(exist_ok=True)
+    path = data / f"lineitem-sf{sf:g}.csv"
+    if not path.exists():
+        part = path.with_suffix(".part")
+        gen = duckdb.connect()
+        gen.execute(f"INSTALL tpch; LOAD tpch; CALL dbgen(sf={sf})")
+        gen.execute(f"COPY (SELECT {', '.join(c for c, _ in COLUMNS)} FROM lineitem) TO '{part}' (HEADER, DELIMITER '|')")
+        gen.close()
+        part.rename(path)
+    return ("CREATE TABLE lineitem (" + ", ".join(f"{c} {t} NOT NULL" for c, t in COLUMNS) + ");\n"
+            f"COPY lineitem FROM '{path}' (HEADER, DELIMITER '|');\n")
+
+
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--suite", choices=["lineitem", "tpch"], default="lineitem")
     p.add_argument("--sf", type=float, default=1)
     p.add_argument("--threads", type=int, nargs="+", default=[1, 8])
     p.add_argument("--rounds", type=int, default=3)
@@ -174,42 +185,33 @@ def main():
     p.add_argument("--duckdb-worker", help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.duckdb_worker:
-        return duckdb_worker(a.duckdb_worker, a.threads[0], a.runs)
+        return duckdb_worker(a.suite, a.duckdb_worker, a.threads[0], a.runs)
 
     subprocess.run(["zig", "build", "-Doptimize=ReleaseFast"], cwd=ROOT, check=True)
     binary = ROOT / "zig-out/bin/pintaildb"
-    data = ROOT / "bench" / "data"
-    data.mkdir(exist_ok=True)
-    path = data / f"lineitem-sf{a.sf:g}.csv"
-    if not path.exists():
-        part = path.with_suffix(".part")
-        gen = duckdb.connect()
-        gen.execute(f"INSTALL tpch; LOAD tpch; CALL dbgen(sf={a.sf})")
-        gen.execute(f"COPY (SELECT {', '.join(c for c, _ in COLUMNS)} FROM lineitem) TO '{part}' (HEADER, DELIMITER '|')")
-        gen.close()
-        part.rename(path)
-    with open(path, "rb") as f:  # both programs read it from the page cache
-        while f.read(1 << 24):
-            pass
-    create = "CREATE TABLE lineitem (" + ", ".join(f"{c} {t} NOT NULL" for c, t in COLUMNS) + ");"
-    copy = f"COPY lineitem FROM '{path}' (HEADER, DELIMITER '|');"
-    script = data / "queries.sql"
-    script.write_text(create + copy + ";\n".join(QUERIES.values()) + ";\n")
+    queries = queries_of(a.suite)
+    prepare = lineitem(a.sf) if a.suite == "lineitem" else (tpch.generate(a.sf) / "load.sql").read_text()
+    for path in re.findall(r"FROM '([^']+)'", prepare):
+        with open(path, "rb") as f:  # both programs read it from the page cache
+            while f.read(1 << 24):
+                pass
+    script = ROOT / "bench" / "data" / f"{a.suite}.sql"
+    script.write_text(prepare + ";\n".join(queries.values()) + ";\n")
 
     cells, load = {}, []
     for threads in a.threads:
         for turn in range(a.rounds):
             load.append(busy())
             runs = [lambda: run_pintaildb(binary, script, threads, a.runs),
-                    lambda: run_pintaildb(a.against, script, threads, a.runs) if a.against else run_duckdb(script, threads, a.runs)]
+                    lambda: run_pintaildb(a.against, script, threads, a.runs) if a.against else run_duckdb(a.suite, script, threads, a.runs)]
             order = (0, 1) if turn % 2 == 0 else (1, 0)
             done = {i: runs[i]() for i in order}
             if a.against and done[0]["rows"] != done[1]["rows"]:
                 sys.exit("the two binaries give different results")
             if not a.against:
-                check(done[0], done[1])
+                check(queries, done[0], done[1])
             for side in (0, 1):
-                for name, times in zip(QUERIES, done[side]["times"]):
+                for name, times in zip(queries, done[side]["times"]):
                     cells.setdefault((name, threads), ([], []))[side].extend(times)
                 cells.setdefault(("Load the CSV", threads), ([], []))[side].extend(done[side]["load"])
                 cells.setdefault(("Peak memory, MB", threads), ([], []))[side].append(done[side]["memory"])
@@ -222,7 +224,7 @@ def main():
     print(f"{cpu()}; pintaildb {commit}; DuckDB {duckdb.__version__}; scale factor {a.sf:g}; {state}\n")
     print(f"| Measured | Threads | pintaildb | {other} | pintaildb / {other} (95% interval) | |\n| --- | ---: | ---: | ---: | ---: | --- |")
     verdicts = {}
-    for name in [*QUERIES, "Load the CSV", "Peak memory, MB"]:
+    for name in [*queries, "Load the CSV", "Peak memory, MB"]:
         for threads in a.threads:
             ours, theirs = cells[name, threads]
             ratio, low, high = interval(ours, theirs)

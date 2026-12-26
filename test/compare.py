@@ -1,0 +1,306 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["duckdb==2.0.1"]
+# ///
+"""Runs small queries on tables full of NULL in pintaildb and in DuckDB, and compares the results.
+
+    uv run test/compare.py [--random 400] [--seed 1] [--binary zig-out/bin/pintaildb]
+
+A query that pintaildb refuses is counted, but is not an error. A crash or another result is.
+"""
+import argparse, collections, concurrent.futures, csv, io, math, pathlib, random, subprocess, sys, tempfile
+import duckdb
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCHEMA = {
+    "t": [("id", "BIGINT"), ("a", "INTEGER"), ("b", "BIGINT"), ("p", "DECIMAL(9,2)"), ("d", "DATE"), ("s", "VARCHAR"), ("x", "DOUBLE"), ("ok", "BOOLEAN")],
+    "u": [("id", "BIGINT"), ("a", "INTEGER"), ("q", "DECIMAL(9,3)"), ("d", "DATE"), ("s", "VARCHAR")],
+    "v": [("a", "INTEGER"), ("s", "VARCHAR"), ("n", "BIGINT")],
+}
+ROWS = {"t": 300, "u": 60, "v": 9}
+WORDS = ["", "a", "ab", "abc", "b", "ba", "Zürich", "é", "a,b", 'say "hi"', "x\ny", "%", "a_c"]
+FIXED = """
+SELECT * FROM v
+SELECT count(*), count(a), count(DISTINCT a), sum(a), avg(a), min(a), max(a) FROM t
+SELECT a, count(*) FROM t GROUP BY a
+SELECT a, s, count(*), sum(p), min(s), max(d) FROM t GROUP BY a, s
+SELECT s, count(DISTINCT a), sum(DISTINCT a) FROM t GROUP BY s
+SELECT DISTINCT a FROM t
+SELECT DISTINCT a, s FROM t ORDER BY a DESC, s NULLS FIRST
+SELECT id, a FROM t ORDER BY a, id LIMIT 7 OFFSET 5
+SELECT id, x FROM t ORDER BY x DESC NULLS LAST, id
+SELECT a FROM t WHERE a = NULL
+SELECT id FROM t WHERE NOT (a > 2 AND b < 3)
+SELECT id FROM t WHERE (a > 2) IS NULL
+SELECT id FROM t WHERE a IN (1, 2, NULL)
+SELECT id FROM t WHERE a NOT IN (1, 2, NULL)
+SELECT id FROM t WHERE a NOT IN (1, 2)
+SELECT id FROM t WHERE s LIKE 'a%'
+SELECT id FROM t WHERE s NOT LIKE '%b%'
+SELECT id FROM t WHERE s LIKE '_'
+SELECT id FROM t WHERE s LIKE '%_c'
+SELECT id FROM t WHERE s < 'ab'
+SELECT id FROM t WHERE 'ab' >= s
+SELECT id, coalesce(a, b, 0) FROM t
+SELECT id, coalesce(s, 'none') FROM t
+SELECT id, CASE WHEN a > 2 THEN 'big' WHEN a IS NULL THEN 'unknown' END FROM t
+SELECT id, CASE a WHEN 1 THEN p WHEN 2 THEN 0 ELSE NULL END FROM t
+SELECT id, a + b, a - p, p * p, a / b, -a, x * a FROM t
+SELECT id, year(d), month(d), extract(day FROM d) FROM t
+SELECT id, substring(s, 1, 1), substring(s FROM 2 FOR 2) FROM t
+SELECT t.id, u.id FROM t JOIN u ON t.a = u.a
+SELECT t.id, u.id FROM t JOIN u ON t.a = u.a AND t.s = u.s
+SELECT t.id, u.id FROM t LEFT JOIN u ON t.a = u.a AND u.q > 2
+SELECT t.id, u.id FROM t LEFT JOIN u ON t.a = u.a AND t.b > 2
+SELECT t.id, u.id FROM t LEFT JOIN u ON t.s = u.s WHERE u.id IS NULL
+SELECT t.id, u.id, v.n FROM t LEFT JOIN u ON t.a = u.a LEFT JOIN v ON u.s = v.s
+SELECT t.a, count(u.id) FROM t LEFT JOIN u ON t.id = u.id GROUP BY t.a
+SELECT u.id, v.n FROM u, v
+SELECT u.id, v.n FROM u, v WHERE u.a < v.a
+SELECT x.id, y.id FROM u x JOIN u y ON x.a = y.a WHERE x.id < y.id
+SELECT count(*) FROM t, u, v WHERE t.a = u.a AND u.a = v.a AND t.s = v.s
+SELECT id FROM t WHERE EXISTS (SELECT * FROM u WHERE u.a = t.a)
+SELECT id FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE u.a = t.a AND u.id <> t.id)
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.q > t.p)
+SELECT id FROM t WHERE a IN (SELECT a FROM u)
+SELECT id FROM t WHERE a NOT IN (SELECT a FROM u)
+SELECT id FROM t WHERE a NOT IN (SELECT a FROM u WHERE a IS NOT NULL)
+SELECT id FROM t WHERE a NOT IN (SELECT a FROM u WHERE a > 100)
+SELECT id FROM t WHERE s IN (SELECT s FROM v GROUP BY s HAVING count(*) > 1)
+SELECT id FROM t WHERE p > (SELECT avg(q) FROM u)
+SELECT id FROM t WHERE p > (SELECT avg(q) FROM u WHERE u.a = t.a)
+SELECT id FROM t WHERE p > (SELECT max(q) FROM u WHERE u.a > 100)
+SELECT id, (SELECT max(q) FROM u WHERE u.a = t.a) FROM t
+SELECT (SELECT count(*) FROM u), (SELECT max(a) FROM v)
+SELECT a, sum(p) AS total FROM t GROUP BY a HAVING sum(p) > 10 ORDER BY total DESC
+SELECT sum(p) FROM t HAVING count(*) > 1000
+SELECT a + 1 AS k, count(*) FROM t GROUP BY k ORDER BY k
+SELECT a, count(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 3
+WITH g AS (SELECT a, sum(b) AS n FROM t GROUP BY a) SELECT g.a, n, u.id FROM g JOIN u ON g.a = u.a
+WITH g(k) AS (SELECT a FROM t), h AS (SELECT k FROM g WHERE k > 1) SELECT count(*), sum(k) FROM h
+SELECT k, count(*) FROM (SELECT a AS k, b FROM t WHERE b > 0) AS z GROUP BY k
+SELECT count(*), sum(p), min(d), max(s) FROM t WHERE a > 1000
+SELECT a, sum(p) FROM t WHERE a > 1000 GROUP BY a
+SELECT id FROM t WHERE ok
+SELECT id FROM t WHERE NOT ok OR ok IS NULL
+SELECT ok, count(*) FROM t GROUP BY ok
+SELECT id, a > 2, ok AND a > 2 FROM t
+SELECT x, count(*) FROM t GROUP BY x
+SELECT id FROM t WHERE x > a
+SELECT id FROM t WHERE d BETWEEN DATE '2024-02-01' AND DATE '2024-03-01'
+SELECT id FROM t WHERE d < DATE '2024-03-31' - INTERVAL 1 MONTH
+SELECT 1 + 2, 'x', NULL, 1.50, true
+SELECT cast(a AS DOUBLE), cast(p AS DECIMAL(18,4)), cast(a AS BIGINT) FROM t
+SELECT cast(p AS DECIMAL(12,1)) FROM t
+SELECT t.id, u.q FROM t JOIN u ON t.p = u.q
+SELECT min(x), max(x), sum(x), avg(x) FROM t
+SELECT sum(CASE WHEN a > 2 THEN 1 ELSE 0 END), sum(CASE WHEN a > 2 THEN p END) FROM t
+SELECT s, sum(p) FROM t GROUP BY s ORDER BY s DESC LIMIT 4
+SELECT s, a, id FROM t ORDER BY s, a DESC, id LIMIT 20
+""".strip().split("\n")
+
+
+class Maker:
+    """Makes random queries that DuckDB accepts, for the most part."""
+    COLUMNS = {
+        "number": {"t": ["id", "a", "b", "p"], "u": ["id", "a", "q"], "v": ["a", "n"]},
+        "date": {"t": ["d"], "u": ["d"], "v": []},
+        "text": {"t": ["s"], "u": ["s"], "v": ["s"]},
+    }
+
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+
+    def column(self, kind, tables):
+        options = [f"{alias}.{c}" for alias, t in tables for c in self.COLUMNS[kind][t]]
+        return self.r.choice(options) if options else "NULL"
+
+    def number(self, tables, depth=2):
+        r = self.r
+        k = r.random()
+        if depth == 0 or k < 0.5:
+            return self.column("number", tables)
+        if k < 0.65:
+            return r.choice(["0", "1", "2", "-3", "2.5", "10", "NULL"])
+        if k < 0.85:
+            return f"({self.number(tables, depth - 1)} {r.choice('+-*')} {self.number(tables, depth - 1)})"
+        if k < 0.93:
+            return f"CASE WHEN {self.condition(tables, depth - 1)} THEN {self.number(tables, depth - 1)} ELSE {self.number(tables, depth - 1)} END"
+        return f"coalesce({self.number(tables, depth - 1)}, {self.number(tables, depth - 1)})"
+
+    def condition(self, tables, depth=2, queries=False):
+        r = self.r
+        k = r.random()
+        if depth > 0 and k < 0.4:
+            a, b = self.condition(tables, depth - 1), self.condition(tables, depth - 1)
+            return r.choice([f"({a} AND {b})", f"({a} OR {b})", f"NOT ({a})", f"({a} OR {b})"])
+        op = r.choice(["=", "<>", "<", "<=", ">", ">="])
+        if k < 0.65:
+            return f"{self.number(tables, 1)} {op} {self.number(tables, 1)}"
+        if k < 0.72:
+            return f"{self.number(tables, 1)} IS {r.choice(['', 'NOT '])}NULL"
+        if k < 0.79:
+            return f"{self.column('text', tables)} {op} '{r.choice(['a', 'ab', 'b', ''])}'"
+        if k < 0.85:
+            return f"{self.column('text', tables)} {r.choice(['', 'NOT '])}LIKE '{r.choice(['a%', '%b', '%b%', '_', 'a_%', '%'])}'"
+        if k < 0.92:
+            return f"{self.column('number', tables)} {r.choice(['', 'NOT '])}IN ({', '.join(r.choice(['1', '2', '3', '4', 'NULL']) for _ in range(3))})"
+        if k < 0.96 and tables[0][1] != "v":
+            return f"{self.column('date', tables)} {op} DATE '2024-02-{r.randint(1, 28):02}'"
+        return f"{self.number(tables, 1)} BETWEEN {r.randint(-3, 2)} AND {r.randint(2, 9)}"
+
+    def subquery(self, tables):
+        r = self.r
+        outer = self.column("number", tables)
+        inner = [("w", r.choice(["u", "v"]))]
+        own = self.column("number", inner)
+        name = inner[0][1] + " w"
+        where = self.condition(inner, 1)
+        k = r.random()
+        if k < 0.35:
+            extra = f" AND {self.column('number', inner)} <> {self.column('number', tables)}" if r.random() < 0.4 else ""
+            return f"{r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {name} WHERE {own} = {outer}{extra} AND {where})"
+        if k < 0.7:
+            return f"{outer} {r.choice(['', 'NOT '])}IN (SELECT {own} FROM {name} WHERE {where})"
+        link = f" WHERE {self.column('number', inner)} = {self.column('number', tables)}" if r.random() < 0.6 else f" WHERE {where}"
+        return f"{outer} {r.choice(['<', '>', '='])} (SELECT {r.choice(['min', 'max', 'sum', 'avg'])}({own}) FROM {name}{link})"
+
+    def select(self):
+        r = self.r
+        tables = [("t0", r.choice("tttuv"))]
+        source = f"{tables[0][1]} t0"
+        for i in range(r.choice([0, 0, 1, 1, 2])):
+            new = (f"t{i + 1}", r.choice("uuv"))
+            text = r.random() < 0.2
+            kind = "text" if text else "number"
+            on = f"{self.column(kind, tables)} = {self.column(kind, [new])}"
+            if r.random() < 0.3:
+                on += f" AND {self.condition(tables + [new], 1)}"
+            source += f" {r.choice(['JOIN', 'LEFT JOIN'])} {new[1]} {new[0]} ON {on}"
+            tables.append(new)
+        where = []
+        if r.random() < 0.6:
+            where.append(self.condition(tables))
+        if r.random() < 0.3:
+            where.append(self.subquery(tables))
+        tail = f" WHERE {' AND '.join(where)}" if where else ""
+        if r.random() < 0.5:
+            keys = [self.column(r.choice(["number", "text"]), tables) for _ in range(r.choice([0, 1, 1, 2]))]
+            aggregates = [r.choice(["count(*)", f"count({self.number(tables, 1)})", f"sum({self.number(tables, 1)})", f"min({self.number(tables, 1)})",
+                                    f"max({self.number(tables, 1)})", f"avg({self.column('number', tables)})", f"max({self.column('text', tables)})"]) for _ in range(r.choice([1, 2, 3]))]
+            query = f"SELECT {', '.join(keys + aggregates)} FROM {source}{tail}"
+            if keys:
+                query += f" GROUP BY {', '.join(keys)}"
+            if r.random() < 0.3:
+                query += f" HAVING count(*) {r.choice(['>', '<'])} 3"
+            return query
+        columns = [self.number(tables) for _ in range(2)] + [self.column("text", tables)]
+        if r.random() < 0.2:
+            return f"SELECT DISTINCT {', '.join(columns)} FROM {source}{tail}"
+        if r.random() < 0.3:
+            order = ", ".join(f"{i} {r.choice(['', 'DESC', 'NULLS FIRST'])}" for i in (1, 2, 3))
+            return f"SELECT {', '.join(columns)} FROM {source}{tail} ORDER BY {order} LIMIT {r.randint(0, 30)}"
+        return f"SELECT {', '.join(columns)} FROM {source}{tail}"
+
+
+def make_data(folder, seed):
+    r = random.Random(seed)
+    maybe = lambda v, p=0.15: None if r.random() < p else v
+    kinds = {
+        "id": lambda i: i, "a": lambda i: maybe(r.randint(0, 6)), "b": lambda i: maybe(r.randint(-9, 9)), "n": lambda i: r.randint(1, 5) * 10**9,
+        "p": lambda i: maybe(f"{r.randint(-500, 900) / 100:.2f}"), "q": lambda i: maybe(f"{r.randint(-50, 90) / 10:.3f}"),
+        "d": lambda i: maybe(f"2024-{r.randint(1, 4):02}-{r.randint(1, 28):02}"), "s": lambda i: maybe(r.choice(WORDS)),
+        "x": lambda i: maybe(r.choice([0.5, -1.25, 3.0, 1e10, 2.0])), "ok": lambda i: maybe(r.choice(["true", "false"])),
+    }
+    script = ""
+    for t, columns in SCHEMA.items():
+        with open(folder / f"{t}.csv", "w") as f:
+            f.write(",".join(c for c, _ in columns) + "\n")
+            for i in range(ROWS[t]):
+                values = [kinds[c](i) for c, _ in columns]
+                f.write(",".join("" if v is None else '"' + v.replace('"', '""') + '"' if c[0] == "s" else str(v) for v, c in zip(values, columns)) + "\n")
+        script += f"CREATE TABLE {t} ({', '.join(' '.join(c) for c in columns)});\nCOPY {t} FROM '{folder}/{t}.csv' (HEADER);\n"
+    return script
+
+
+def cell(v):
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)) or type(v).__name__ == "Decimal":
+        return number(float(v))
+    return str(v)
+
+
+def number(f):
+    return "0" if f == 0 else f"{f:.9g}"
+
+
+def ours(v, like):
+    if v != "NULL" and (isinstance(like, (int, float)) or type(like).__name__ == "Decimal") and not isinstance(like, bool):
+        return number(float(v))
+    return v
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--random", type=int, default=400)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--binary", default=str(ROOT / "zig-out/bin/pintaildb"))
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--refused", action="store_true", help="show what is refused")
+    a = p.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        load = make_data(pathlib.Path(folder), a.seed)
+        con = duckdb.connect()
+        con.execute(load)
+        maker = Maker(a.seed)
+        jobs = []
+        for query in FIXED + [maker.select() for _ in range(a.random)]:
+            try:
+                result = con.execute(query)
+                rows = result.fetchall()
+            except duckdb.Error as e:
+                continue
+            jobs.append((query, rows))
+
+        def check(job):
+            query, rows = job
+            out = subprocess.run([a.binary, "--threads", "2", "-c", load + query], capture_output=True, text=True, timeout=60)
+            if out.returncode:
+                crashed = out.returncode != 1 or "panic" in out.stderr
+                return ("crashed" if crashed else "refused"), query, out.stderr.strip()[:900 if crashed else 200]
+            mine = list(csv.reader(io.StringIO(out.stdout)))[1:]
+            sample = [next((r[i] for r in rows if r[i] is not None), None) for i in range(len(rows[0]))] if rows else []
+            try:
+                mine = [[ours(v, like) for v, like in zip(row, sample, strict=True)] for row in mine]
+            except ValueError as e:
+                return "wrong", query, str(e)
+            theirs = [[cell(v) for v in row] for row in rows]
+            if " ORDER BY " in query and mine == theirs:
+                return "equal", query, ""
+            if " ORDER BY " in query or sorted(mine) != sorted(theirs):
+                less = collections.Counter(map(tuple, theirs)) - collections.Counter(map(tuple, mine))
+                more = collections.Counter(map(tuple, mine)) - collections.Counter(map(tuple, theirs))
+                return "wrong", query, f"{len(mine)} rows for {len(theirs)}; missing {list(less.items())[:3]}; extra {list(more.items())[:3]}"
+            return "equal", query, ""
+
+        counts, reasons, shown = collections.Counter(), collections.Counter(), 0
+        with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+            for verdict, query, detail in pool.map(check, jobs):
+                counts[verdict] += 1
+                if verdict == "refused":
+                    reasons[detail] += 1
+                if verdict in ("wrong", "crashed") and shown < 8:
+                    shown += 1
+                    print(f"{verdict.upper()}: {query}\n    {detail}")
+        print(dict(counts))
+        if a.refused:
+            for reason, n in reasons.most_common(15):
+                print(f"  {n} x {reason}")
+        sys.exit(counts["wrong"] + counts["crashed"] > 0)
+
+
+if __name__ == "__main__":
+    main()

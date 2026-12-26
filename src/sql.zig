@@ -3,38 +3,98 @@ const std = @import("std");
 const table = @import("table.zig");
 const Allocator = std.mem.Allocator;
 
-pub const BinaryOp = enum { add, sub, mul, eq, ne, lt, le, gt, ge, @"and", @"or" };
+pub const BinaryOp = enum { add, sub, mul, div, eq, ne, lt, le, gt, ge, @"and", @"or" };
 pub const AggregateFn = enum { count, sum, avg, min, max };
 
 pub const Expr = union(enum) {
-    column: []const u8,
+    column: struct { table: ?[]const u8 = null, name: []const u8 },
+    null,
+    boolean: bool,
     /// An integer literal has scale 0.
     number: struct { value: i64, scale: u8 },
+    double: f64,
     date: i64,
     string: []const u8,
+    interval: struct { months: i64, days: i64 },
     binary: struct { op: BinaryOp, left: *const Expr, right: *const Expr },
+    not: *const Expr,
+    is_null: *const Expr,
+    between: struct { value: *const Expr, low: *const Expr, high: *const Expr },
+    case: struct { operand: ?*const Expr, branches: []const Branch, otherwise: ?*const Expr },
+    in_list: struct { value: *const Expr, items: []const *const Expr },
+    in_query: struct { value: *const Expr, query: *const Select },
+    exists: *const Select,
+    scalar: *const Select,
+    like: struct { value: *const Expr, pattern: *const Expr },
+    cast: struct { value: *const Expr, type: table.Type },
+    call: struct { name: []const u8, args: []const *const Expr },
     /// Only `count(*)` has no argument.
-    aggregate: struct { func: AggregateFn, arg: ?*const Expr },
+    aggregate: struct { func: AggregateFn, arg: ?*const Expr, distinct: bool = false },
+
+    pub const Branch = struct { condition: *const Expr, value: *const Expr };
 };
 
-pub const SelectItem = struct { expr: *const Expr, name: []const u8 };
-pub const OrderItem = struct {
-    key: union(enum) { position: usize, name: []const u8 },
-    descending: bool,
+/// Compares what expressions say, not where they are in memory. Names ignore case.
+pub fn equal(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    switch (@typeInfo(T)) {
+        .pointer => |p| {
+            if (p.size == .one) return if (p.child == Select) a == b else equal(a.*, b.*);
+            if (p.child == u8) return std.ascii.eqlIgnoreCase(a, b);
+            if (a.len != b.len) return false;
+            for (a, b) |x, y| if (!equal(x, y)) return false;
+            return true;
+        },
+        .optional => return if (a) |x| if (b) |y| equal(x, y) else false else b == null,
+        .@"struct" => |s| {
+            inline for (s.fields) |f| if (!equal(@field(a, f.name), @field(b, f.name))) return false;
+            return true;
+        },
+        .@"union" => {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            switch (a) {
+                // The case of strings matters.
+                inline else => |x, tag| if (T == Expr and tag == .string)
+                    return std.mem.eql(u8, x, b.string)
+                else
+                    return equal(x, @field(b, @tagName(tag))),
+            }
+        },
+        .void => return true,
+        else => return a == b,
+    }
+}
+
+pub const SelectItem = union(enum) {
+    expr: struct { expr: *const Expr, name: []const u8, named: bool },
+    /// `*` or `t.*`
+    star: ?[]const u8,
 };
+pub const OrderItem = struct { expr: *const Expr, descending: bool = false, nulls_first: bool = false };
+pub const JoinKind = enum { inner, left };
+pub const From = union(enum) {
+    table: struct { name: []const u8, alias: []const u8, columns: []const []const u8 },
+    query: struct { select: *const Select, alias: []const u8, columns: []const []const u8 },
+    join: struct { kind: JoinKind, left: *const From, right: *const From, on: ?*const Expr },
+};
+pub const With = struct { name: []const u8, columns: []const []const u8, select: *const Select };
 pub const Select = struct {
+    with: []const With = &.{},
+    distinct: bool = false,
     items: []const SelectItem,
-    from: []const u8,
-    where: ?*const Expr,
-    group_by: []const []const u8,
-    order_by: []const OrderItem,
-    limit: ?usize,
+    from: []const *const From = &.{},
+    where: ?*const Expr = null,
+    group_by: []const *const Expr = &.{},
+    having: ?*const Expr = null,
+    order_by: []const OrderItem = &.{},
+    limit: ?usize = null,
+    offset: usize = 0,
 };
-pub const ColumnDef = struct { name: []const u8, type: table.Type };
+pub const ColumnDef = struct { name: []const u8, type: table.Type, not_null: bool };
 pub const Statement = union(enum) {
     create_table: struct { name: []const u8, columns: []const ColumnDef },
     copy: struct { name: []const u8, path: []const u8, header: bool, delimiter: u8 },
-    select: Select,
+    select: *const Select,
 };
 
 pub const Error = error{Sql} || Allocator.Error;
@@ -51,11 +111,11 @@ pub const Diagnostic = struct {
 };
 
 const Token = struct {
-    tag: enum { word, number, string, symbol, end },
+    tag: enum { word, quoted, number, string, symbol, end },
     text: []const u8,
 };
 
-const max_depth = 200;
+const max_depth = 100;
 /// Long chains such as a + a + ... make deep trees without nesting.
 const max_operators = 2000;
 
@@ -79,11 +139,12 @@ pub const Parser = struct {
         while (try p.accept(";")) {}
         if (p.token.tag == .end) return null;
         p.operators = 0;
+        p.depth = 0;
         const statement: Statement = if (try p.accept("create"))
             try p.createTable()
         else if (try p.accept("copy"))
             try p.copy()
-        else if (try p.accept("select"))
+        else if (p.at("select") or p.at("with"))
             .{ .select = try p.select() }
         else
             return p.unexpected("CREATE TABLE, COPY or SELECT");
@@ -98,28 +159,41 @@ pub const Parser = struct {
         var columns: std.ArrayList(ColumnDef) = .empty;
         while (true) {
             const column = try p.identifier();
-            const kind: table.Type = if (try p.accept("bigint"))
-                .{ .kind = .bigint }
-            else if (try p.accept("date"))
-                .{ .kind = .date }
-            else if (try p.accept("varchar"))
-                .{ .kind = .varchar }
-            else if (try p.accept("decimal")) decimal: {
-                try p.expect("(");
-                const precision = try p.unsigned();
-                try p.expect(",");
-                const scale = try p.unsigned();
-                try p.expect(")");
-                if (precision < 1 or precision > 18 or scale > precision)
-                    return p.diag.fail("DECIMAL({d},{d}) is not supported: the precision goes up to 18", .{ precision, scale });
-                break :decimal .{ .kind = .decimal, .scale = @intCast(scale), .precision = @intCast(precision) };
-            } else return p.unexpected("BIGINT, DECIMAL, DATE or VARCHAR");
-            if (try p.accept("not")) try p.expect("null");
-            try columns.append(p.arena, .{ .name = column, .type = kind });
+            const t = try p.typeName();
+            var not_null = false;
+            if (try p.accept("not")) {
+                try p.expect("null");
+                not_null = true;
+            }
+            try columns.append(p.arena, .{ .name = column, .type = t, .not_null = not_null });
             if (!try p.accept(",")) break;
         }
         try p.expect(")");
         return .{ .create_table = .{ .name = name, .columns = columns.items } };
+    }
+
+    fn typeName(p: *Parser) Error!table.Type {
+        const simple = .{
+            .{ "bigint", .bigint, 64 },   .{ "int", .bigint, 32 },    .{ "integer", .bigint, 32 },
+            .{ "smallint", .bigint, 16 }, .{ "tinyint", .bigint, 8 }, .{ "date", .date, 64 },
+            .{ "varchar", .varchar, 64 }, .{ "text", .varchar, 64 },  .{ "boolean", .boolean, 64 },
+            .{ "double", .double, 64 },
+        };
+        inline for (simple) |t| if (try p.accept(t[0])) {
+            if (t[1] == .varchar and try p.accept("(")) { // the length means nothing, as in DuckDB
+                _ = try p.unsigned();
+                try p.expect(")");
+            }
+            return .{ .kind = t[1], .bits = t[2] };
+        };
+        if (!try p.accept("decimal")) return p.unexpected("a type that is supported");
+        try p.expect("(");
+        const precision = try p.unsigned();
+        const scale = if (try p.accept(",")) try p.unsigned() else 0;
+        try p.expect(")");
+        if (precision < 1 or precision > 18 or scale > precision)
+            return p.diag.fail("DECIMAL({d},{d}) is not supported: the precision goes up to 18", .{ precision, scale });
+        return .{ .kind = .decimal, .scale = @intCast(scale), .precision = @intCast(precision) };
     }
 
     fn copy(p: *Parser) Error!Statement {
@@ -144,84 +218,239 @@ pub const Parser = struct {
         return .{ .copy = .{ .name = name, .path = path, .header = header, .delimiter = delimiter } };
     }
 
-    fn select(p: *Parser) Error!Select {
-        var items: std.ArrayList(SelectItem) = .empty;
-        while (true) {
-            const start = p.pos - p.token.text.len;
-            const e = try p.expr();
-            const end = p.pos - p.token.text.len;
-            const name = if (try p.accept("as"))
-                try p.identifier()
-            else if (e.* == .column)
-                e.column
-            else
-                std.mem.trim(u8, p.source[start..end], " \t\r\n");
-            try items.append(p.arena, .{ .expr = e, .name = name });
-            if (!try p.accept(",")) break;
-        }
-        try p.expect("from");
-        const from = try p.identifier();
-        const where = if (try p.accept("where")) try p.expr() else null;
+    fn nest(p: *Parser) Error!void {
+        p.depth += 1;
+        if (p.depth > max_depth) return p.diag.fail("the query is nested too deeply", .{});
+    }
 
-        var group_by: std.ArrayList([]const u8) = .empty;
-        if (try p.accept("group")) {
-            try p.expect("by");
+    fn select(p: *Parser) Error!*const Select {
+        try p.nest();
+        defer p.depth -= 1;
+        var with: std.ArrayList(With) = .empty;
+        if (try p.accept("with")) {
+            if (p.at("recursive")) return p.diag.fail("WITH RECURSIVE is not supported yet", .{});
             while (true) {
-                try group_by.append(p.arena, try p.identifier());
+                const name = try p.identifier();
+                const columns = try p.columnNames();
+                try p.expect("as");
+                try p.expect("(");
+                const query = try p.select();
+                try p.expect(")");
+                try with.append(p.arena, .{ .name = name, .columns = columns, .select = query });
                 if (!try p.accept(",")) break;
             }
         }
+        try p.expect("select");
+        const distinct = try p.accept("distinct");
+        var items: std.ArrayList(SelectItem) = .empty;
+        while (true) {
+            try items.append(p.arena, try p.selectItem());
+            if (!try p.accept(",")) break;
+        }
+        var from: std.ArrayList(*const From) = .empty;
+        if (try p.accept("from")) while (true) {
+            try from.append(p.arena, try p.fromItem());
+            if (!try p.accept(",")) break;
+        };
+        const where = if (try p.accept("where")) try p.expr() else null;
+        var group_by: std.ArrayList(*const Expr) = .empty;
+        if (try p.accept("group")) {
+            try p.expect("by");
+            while (true) {
+                try group_by.append(p.arena, try p.expr());
+                if (!try p.accept(",")) break;
+            }
+        }
+        const having = if (try p.accept("having")) try p.expr() else null;
+        for ([_][]const u8{ "union", "intersect", "except", "window", "qualify" }) |word|
+            if (p.at(word)) return p.diag.fail("{s} is not supported yet", .{word});
         var order_by: std.ArrayList(OrderItem) = .empty;
         if (try p.accept("order")) {
             try p.expect("by");
             while (true) {
-                var item: OrderItem = .{ .key = undefined, .descending = false };
-                item.key = if (p.token.tag == .number)
-                    .{ .position = try p.unsigned() }
-                else
-                    .{ .name = try p.identifier() };
+                var item: OrderItem = .{ .expr = try p.expr() };
                 if (try p.accept("desc")) item.descending = true else _ = try p.accept("asc");
+                if (try p.accept("nulls")) {
+                    item.nulls_first = try p.accept("first");
+                    if (!item.nulls_first) try p.expect("last");
+                }
                 try order_by.append(p.arena, item);
                 if (!try p.accept(",")) break;
             }
         }
         const limit = if (try p.accept("limit")) try p.unsigned() else null;
-        return .{
+        const offset = if (try p.accept("offset")) try p.unsigned() else 0;
+        const result = try p.arena.create(Select);
+        result.* = .{
+            .with = with.items,
+            .distinct = distinct,
             .items = items.items,
-            .from = from,
+            .from = from.items,
             .where = where,
             .group_by = group_by.items,
+            .having = having,
             .order_by = order_by.items,
             .limit = limit,
+            .offset = offset,
         };
+        return result;
+    }
+
+    fn selectItem(p: *Parser) Error!SelectItem {
+        if (try p.accept("*")) return .{ .star = null };
+        const start = p.pos - p.token.text.len;
+        if (p.token.tag == .word) {
+            // t.* needs a look ahead.
+            const before = p.*;
+            const name = p.token.text;
+            try p.advance();
+            if (try p.accept(".") and try p.accept("*")) return .{ .star = name };
+            p.* = before;
+        }
+        const e = try p.expr();
+        const end = p.pos - p.token.text.len;
+        if (try p.accept("as")) return .{ .expr = .{ .expr = e, .name = try p.identifier(), .named = true } };
+        if ((p.token.tag == .word and !isReserved(p.token.text)) or p.token.tag == .quoted)
+            return .{ .expr = .{ .expr = e, .name = try p.identifier(), .named = true } };
+        const name = if (e.* == .column) e.column.name else std.mem.trim(u8, p.source[start..end], " \t\r\n");
+        return .{ .expr = .{ .expr = e, .name = name, .named = false } };
+    }
+
+    fn fromItem(p: *Parser) Error!*const From {
+        try p.nest();
+        defer p.depth -= 1;
+        var left = try p.fromPrimary();
+        while (true) {
+            var kind: JoinKind = .inner;
+            var condition = true;
+            if (try p.accept("left")) {
+                _ = try p.accept("outer");
+                kind = .left;
+            } else if (try p.accept("cross")) {
+                condition = false;
+            } else if (try p.accept("inner")) {} else if (p.at("join")) {} else {
+                for ([_][]const u8{ "right", "full", "natural", "asof", "semi", "anti", "positional" }) |word|
+                    if (p.at(word)) return p.diag.fail("{s} joins are not supported yet", .{word});
+                return left;
+            }
+            try p.expect("join");
+            const right = try p.fromPrimary();
+            var on: ?*const Expr = null;
+            if (condition) {
+                if (p.at("using")) return p.diag.fail("USING is not supported yet", .{});
+                try p.expect("on");
+                on = try p.expr();
+            }
+            p.operators += 1;
+            if (p.operators > max_operators) return p.diag.fail("the query has too many operators", .{});
+            const joined = try p.arena.create(From);
+            joined.* = .{ .join = .{ .kind = kind, .left = left, .right = right, .on = on } };
+            left = joined;
+        }
+    }
+
+    fn fromPrimary(p: *Parser) Error!*const From {
+        const item = try p.arena.create(From);
+        if (try p.accept("(")) {
+            if (!p.at("select") and !p.at("with")) {
+                const inner = try p.fromItem();
+                try p.expect(")");
+                return inner;
+            }
+            const query = try p.select();
+            try p.expect(")");
+            const as = try p.alias() orelse "";
+            item.* = .{ .query = .{ .select = query, .alias = as, .columns = try p.columnNames() } };
+        } else {
+            const name = try p.identifier();
+            const as = try p.alias() orelse name;
+            item.* = .{ .table = .{ .name = name, .alias = as, .columns = try p.columnNames() } };
+        }
+        return item;
+    }
+
+    fn alias(p: *Parser) Error!?[]const u8 {
+        if (try p.accept("as")) return try p.identifier();
+        if (p.token.tag == .quoted or (p.token.tag == .word and !isReserved(p.token.text))) return try p.identifier();
+        return null;
+    }
+
+    fn columnNames(p: *Parser) Error![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        if (try p.accept("(")) {
+            while (true) {
+                try names.append(p.arena, try p.identifier());
+                if (!try p.accept(",")) break;
+            }
+            try p.expect(")");
+        }
+        return names.items;
     }
 
     fn expr(p: *Parser) Error!*const Expr {
-        p.depth += 1;
+        try p.nest();
         defer p.depth -= 1;
-        if (p.depth > max_depth) return p.diag.fail("the expression is nested too deeply", .{});
         var left = try p.conjunction();
         while (try p.accept("or")) left = try p.binary(.@"or", left, try p.conjunction());
         return left;
     }
 
     fn conjunction(p: *Parser) Error!*const Expr {
-        var left = try p.comparison();
-        while (try p.accept("and")) left = try p.binary(.@"and", left, try p.comparison());
+        var left = try p.negation();
+        while (try p.accept("and")) left = try p.binary(.@"and", left, try p.negation());
         return left;
     }
 
+    fn negation(p: *Parser) Error!*const Expr {
+        if (!p.at("not")) return p.comparison();
+        try p.nest();
+        defer p.depth -= 1;
+        try p.advance();
+        return p.new(.{ .not = try p.negation() });
+    }
+
     fn comparison(p: *Parser) Error!*const Expr {
-        const left = try p.sum();
-        if (try p.accept("between")) {
-            const low = try p.sum();
-            try p.expect("and");
-            const high = try p.sum();
-            return p.binary(.@"and", try p.binary(.ge, left, low), try p.binary(.le, left, high));
+        var left = try p.sum();
+        while (true) {
+            if (try p.accept("is")) {
+                const not = try p.accept("not");
+                try p.expect("null");
+                left = try p.negateIf(not, try p.new(.{ .is_null = left }));
+                continue;
+            }
+            const not = try p.accept("not");
+            if (try p.accept("between")) {
+                const low = try p.sum();
+                try p.expect("and");
+                const high = try p.sum();
+                left = try p.new(.{ .between = .{ .value = left, .low = low, .high = high } });
+            } else if (try p.accept("like")) {
+                left = try p.new(.{ .like = .{ .value = left, .pattern = try p.sum() } });
+            } else if (try p.accept("in")) {
+                try p.expect("(");
+                if (p.at("select") or p.at("with")) {
+                    left = try p.new(.{ .in_query = .{ .value = left, .query = try p.select() } });
+                } else {
+                    var items: std.ArrayList(*const Expr) = .empty;
+                    while (true) {
+                        try items.append(p.arena, try p.expr());
+                        if (!try p.accept(",")) break;
+                    }
+                    left = try p.new(.{ .in_list = .{ .value = left, .items = items.items } });
+                }
+                try p.expect(")");
+            } else {
+                if (not) return p.unexpected("BETWEEN, LIKE or IN");
+                const ops = .{ .{ "=", .eq }, .{ "<>", .ne }, .{ "!=", .ne }, .{ "<=", .le }, .{ ">=", .ge }, .{ "<", .lt }, .{ ">", .gt } };
+                inline for (ops) |op| if (try p.accept(op[0])) return p.binary(op[1], left, try p.sum());
+                return left;
+            }
+            left = try p.negateIf(not, left);
         }
-        const ops = .{ .{ "=", .eq }, .{ "<>", .ne }, .{ "!=", .ne }, .{ "<=", .le }, .{ ">=", .ge }, .{ "<", .lt }, .{ ">", .gt } };
-        inline for (ops) |op| if (try p.accept(op[0])) return p.binary(op[1], left, try p.sum());
-        return left;
+    }
+
+    fn negateIf(p: *Parser, not: bool, e: *const Expr) Error!*const Expr {
+        return if (not) p.new(.{ .not = e }) else e;
     }
 
     fn sum(p: *Parser) Error!*const Expr {
@@ -237,67 +466,168 @@ pub const Parser = struct {
 
     fn product(p: *Parser) Error!*const Expr {
         var left = try p.primary();
-        while (try p.accept("*")) left = try p.binary(.mul, left, try p.primary());
-        return left;
+        while (true) {
+            if (try p.accept("*")) {
+                left = try p.binary(.mul, left, try p.primary());
+            } else if (try p.accept("/")) {
+                left = try p.binary(.div, left, try p.primary());
+            } else return left;
+        }
     }
 
     fn primary(p: *Parser) Error!*const Expr {
         if (try p.accept("(")) {
-            const inner = try p.expr();
+            const inner = if (p.at("select") or p.at("with"))
+                try p.new(.{ .scalar = try p.select() })
+            else
+                try p.expr();
             try p.expect(")");
             return inner;
         }
         if (try p.accept("-")) {
-            p.depth += 1;
+            try p.nest();
             defer p.depth -= 1;
-            if (p.depth > max_depth) return p.diag.fail("the expression is nested too deeply", .{});
             return p.binary(.sub, try p.new(.{ .number = .{ .value = 0, .scale = 0 } }), try p.primary());
         }
         switch (p.token.tag) {
             .number => {
                 const text = p.token.text;
+                try p.advance();
+                if (std.mem.indexOfAny(u8, text, "eE") != null) return p.new(.{ .double = std.fmt.parseFloat(f64, text) catch
+                    return p.diag.fail("the number {s} is not supported", .{text}) });
                 const parsed = table.parseDecimal(text) orelse
                     return p.diag.fail("the number {s} is not supported", .{text});
-                try p.advance();
                 return p.new(.{ .number = .{ .value = parsed.value, .scale = parsed.scale } });
             },
             .string => return p.new(.{ .string = try p.string() }),
+            .quoted => return p.columnOf(try p.identifier()),
             .word => {
+                if (try p.accept("case")) return p.case();
+                if (try p.accept("null")) return p.new(.null);
+                if (try p.accept("true")) return p.new(.{ .boolean = true });
+                if (try p.accept("false")) return p.new(.{ .boolean = false });
                 const name = try p.identifier();
-                if (std.ascii.eqlIgnoreCase(name, "date") and p.token.tag == .string) {
-                    const text = try p.string();
-                    return p.new(.{ .date = table.parseDate(text) orelse
-                        return p.diag.fail("'{s}' is not a date", .{text}) });
-                }
-                if (!try p.accept("(")) return p.new(.{ .column = name });
-                const func = for (std.enums.values(AggregateFn)) |f| {
-                    if (std.ascii.eqlIgnoreCase(name, @tagName(f))) break f;
-                } else return p.diag.fail("the function {s} is not supported", .{name});
-                const arg = if (func == .count and try p.accept("*")) null else try p.expr();
+                if (p.token.tag == .string and std.ascii.eqlIgnoreCase(name, "date")) return p.date(try p.string());
+                if (std.ascii.eqlIgnoreCase(name, "interval") and (p.token.tag == .string or p.token.tag == .number)) return p.interval();
+                if (!try p.accept("(")) return p.columnOf(name);
+                const e = try p.call(name);
                 try p.expect(")");
-                return p.new(.{ .aggregate = .{ .func = func, .arg = arg } });
+                return e;
             },
             else => return p.unexpected("an expression"),
         }
     }
 
+    fn columnOf(p: *Parser, name: []const u8) Error!*const Expr {
+        if (try p.accept(".")) return p.new(.{ .column = .{ .table = name, .name = try p.identifier() } });
+        return p.new(.{ .column = .{ .name = name } });
+    }
+
+    fn date(p: *Parser, text: []const u8) Error!*const Expr {
+        return p.new(.{ .date = table.parseDate(text) orelse return p.diag.fail("'{s}' is not a date", .{text}) });
+    }
+
+    fn interval(p: *Parser) Error!*const Expr {
+        const text = if (p.token.tag == .string) try p.string() else text: {
+            const t = p.token.text;
+            try p.advance();
+            break :text t;
+        };
+        var parts = std.mem.tokenizeScalar(u8, text, ' ');
+        const n = std.fmt.parseInt(i32, parts.next() orelse "", 10) catch
+            return p.diag.fail("the interval '{s}' is not supported", .{text});
+        var unit = parts.next() orelse unit: {
+            if (p.token.tag != .word) return p.unexpected("DAY, MONTH or YEAR");
+            const word = p.token.text;
+            try p.advance();
+            break :unit word;
+        };
+        if (std.ascii.endsWithIgnoreCase(unit, "s")) unit.len -= 1;
+        const units = .{ .{ "day", 0, 1 }, .{ "week", 0, 7 }, .{ "month", 1, 0 }, .{ "year", 12, 0 } };
+        inline for (units) |u| if (std.ascii.eqlIgnoreCase(unit, u[0]))
+            return p.new(.{ .interval = .{ .months = @as(i64, n) * u[1], .days = @as(i64, n) * u[2] } });
+        return p.diag.fail("intervals of {s} are not supported yet", .{unit});
+    }
+
+    fn case(p: *Parser) Error!*const Expr {
+        try p.nest();
+        defer p.depth -= 1;
+        const operand = if (p.at("when")) null else try p.expr();
+        var branches: std.ArrayList(Expr.Branch) = .empty;
+        while (try p.accept("when")) {
+            const condition = try p.expr();
+            try p.expect("then");
+            try branches.append(p.arena, .{ .condition = condition, .value = try p.expr() });
+        }
+        if (branches.items.len == 0) return p.unexpected("WHEN");
+        const otherwise = if (try p.accept("else")) try p.expr() else null;
+        try p.expect("end");
+        return p.new(.{ .case = .{ .operand = operand, .branches = branches.items, .otherwise = otherwise } });
+    }
+
+    /// What stands between the parentheses after a name.
+    fn call(p: *Parser, name: []const u8) Error!*const Expr {
+        const is = std.ascii.eqlIgnoreCase;
+        if (is(name, "exists")) return p.new(.{ .exists = try p.select() });
+        if (is(name, "cast")) {
+            const value = try p.expr();
+            try p.expect("as");
+            const t = try p.typeName();
+            if (t.kind == .date and value.* == .string) return p.date(value.string);
+            return p.new(.{ .cast = .{ .value = value, .type = t } });
+        }
+        var args: std.ArrayList(*const Expr) = .empty;
+        if (is(name, "extract")) {
+            if (p.token.tag != .word) return p.unexpected("YEAR, MONTH or DAY");
+            const part = p.token.text;
+            try p.advance();
+            try p.expect("from");
+            try args.append(p.arena, try p.expr());
+            return p.new(.{ .call = .{ .name = part, .args = args.items } });
+        }
+        for (std.enums.values(AggregateFn)) |f| if (is(name, @tagName(f))) {
+            if (f == .count and try p.accept("*")) return p.new(.{ .aggregate = .{ .func = f, .arg = null } });
+            const distinct = try p.accept("distinct");
+            return p.new(.{ .aggregate = .{ .func = f, .arg = try p.expr(), .distinct = distinct } });
+        };
+        if (!p.at(")")) while (true) {
+            try args.append(p.arena, try p.expr());
+            // substring(x FROM 1 FOR 2)
+            if (is(name, "substring") and (try p.accept("from") or try p.accept("for"))) continue;
+            if (!try p.accept(",")) break;
+        };
+        return p.new(.{ .call = .{ .name = name, .args = args.items } });
+    }
+
     fn new(p: *Parser, e: Expr) Error!*const Expr {
+        p.operators += 1;
+        if (p.operators > max_operators) return p.diag.fail("the query has too many operators", .{});
         const node = try p.arena.create(Expr);
         node.* = e;
         return node;
     }
 
     fn binary(p: *Parser, op: BinaryOp, left: *const Expr, right: *const Expr) Error!*const Expr {
-        p.operators += 1;
-        if (p.operators > max_operators) return p.diag.fail("the query has too many operators", .{});
         return p.new(.{ .binary = .{ .op = op, .left = left, .right = right } });
     }
 
+    fn isReserved(text: []const u8) bool {
+        const reserved = [_][]const u8{
+            "select", "from",  "where", "group", "order", "by",    "limit",  "offset",  "having",  "and",  "or",    "as",   "between", "not",        "in",     "is",        "like", "on",
+            "join",   "inner", "left",  "right", "full",  "cross", "using",  "case",    "when",    "then", "else",  "end",  "null",    "union",      "except", "intersect", "with", "distinct",
+            "asc",    "desc",  "nulls", "true",  "false", "for",   "window", "qualify", "natural", "asof", "outer", "semi", "anti",    "positional",
+        };
+        for (reserved) |word| if (std.ascii.eqlIgnoreCase(word, text)) return true;
+        return false;
+    }
+
     fn identifier(p: *Parser) Error![]const u8 {
-        const reserved = [_][]const u8{ "select", "from", "where", "group", "order", "by", "limit", "and", "or", "as", "between", "not" };
-        if (p.token.tag != .word) return p.unexpected("a name");
-        for (reserved) |word| if (std.ascii.eqlIgnoreCase(word, p.token.text)) return p.unexpected("a name");
         const text = p.token.text;
+        if (p.token.tag == .quoted) {
+            try p.advance();
+            return std.mem.replaceOwned(u8, p.arena, text[1 .. text.len - 1], "\"\"", "\"");
+        }
+        if (p.token.tag != .word or isReserved(text)) return p.unexpected("a name");
         try p.advance();
         return text;
     }
@@ -316,9 +646,13 @@ pub const Parser = struct {
         return std.mem.replaceOwned(u8, p.arena, raw, "''", "'");
     }
 
-    fn accept(p: *Parser, text: []const u8) Error!bool {
+    fn at(p: *const Parser, text: []const u8) bool {
         if (p.token.tag != .word and p.token.tag != .symbol) return false;
-        if (!std.ascii.eqlIgnoreCase(p.token.text, text)) return false;
+        return std.ascii.eqlIgnoreCase(p.token.text, text);
+    }
+
+    fn accept(p: *Parser, text: []const u8) Error!bool {
+        if (!p.at(text)) return false;
         try p.advance();
         return true;
     }
@@ -351,17 +685,22 @@ pub const Parser = struct {
         if (std.ascii.isAlphabetic(c) or c == '_') {
             while (end < s.len and (std.ascii.isAlphanumeric(s[end]) or s[end] == '_')) end += 1;
             p.token = .{ .tag = .word, .text = s[start..end] };
-        } else if (std.ascii.isDigit(c)) {
+        } else if (std.ascii.isDigit(c) or (c == '.' and end < s.len and std.ascii.isDigit(s[end]))) {
             while (end < s.len and (std.ascii.isDigit(s[end]) or s[end] == '.')) end += 1;
-            p.token = .{ .tag = .number, .text = s[start..end] };
-        } else if (c == '\'') {
-            while (true) {
-                end = std.mem.indexOfScalarPos(u8, s, end, '\'') orelse
-                    return p.diag.fail("the string at byte {d} has no end", .{start});
+            if (end < s.len and (s[end] == 'e' or s[end] == 'E')) {
                 end += 1;
-                if (end < s.len and s[end] == '\'') end += 1 else break;
+                if (end < s.len and (s[end] == '-' or s[end] == '+')) end += 1;
+                while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
             }
-            p.token = .{ .tag = .string, .text = s[start..end] };
+            p.token = .{ .tag = .number, .text = s[start..end] };
+        } else if (c == '\'' or c == '"') {
+            while (true) {
+                end = std.mem.indexOfScalarPos(u8, s, end, c) orelse
+                    return p.diag.fail("the text at byte {d} has no closing quote", .{start});
+                end += 1;
+                if (end < s.len and s[end] == c) end += 1 else break;
+            }
+            p.token = .{ .tag = if (c == '"') .quoted else .string, .text = s[start..end] };
         } else {
             for ([_][]const u8{ "<=", ">=", "<>", "!=" }) |two| {
                 if (std.mem.startsWith(u8, s[start..], two)) end = start + 2;

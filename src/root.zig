@@ -2,12 +2,62 @@
 const std = @import("std");
 const sql = @import("sql.zig");
 const table = @import("table.zig");
-const exec = @import("exec.zig");
+const plan = @import("plan.zig");
+const run = @import("run.zig");
 const csv = @import("csv.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Result = exec.Result;
 pub const Diagnostic = sql.Diagnostic;
+
+/// Rows that a query gave. Valid until its arena is freed or a table changes.
+pub const Result = struct {
+    table: *const table.Table,
+
+    pub fn writeCsv(r: Result, w: *std.Io.Writer) !void {
+        for (r.table.columns, 0..) |c, i| {
+            if (i > 0) try w.writeByte(',');
+            try writeText(w, c.name);
+        }
+        try w.writeByte('\n');
+        for (0..r.table.rows) |row| {
+            for (r.table.columns, 0..) |*c, i| {
+                if (i > 0) try w.writeByte(',');
+                switch (run.cellOf(c, row)) {
+                    .null => try w.writeAll("NULL"),
+                    .double => |v| try w.print("{d}", .{v}),
+                    .integer => |v| switch (c.type.kind) {
+                        .varchar => try writeText(w, c.strings.?.items[@intCast(v)]),
+                        .boolean => try w.writeAll(if (v != 0) "true" else "false"),
+                        .date => {
+                            const d = table.dateFromDays(@intCast(v));
+                            if (d.year < 0) try w.writeByte('-');
+                            try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @abs(d.year), d.month, d.day });
+                        },
+                        else => if (c.type.scale == 0) try w.print("{d}", .{v}) else {
+                            const unit: u128 = @intCast(table.pow10(c.type.scale));
+                            var digits: [20]u8 = undefined;
+                            const fraction = std.fmt.bufPrint(&digits, "{d}", .{@abs(v) % unit}) catch unreachable;
+                            try w.print("{s}{d}.", .{ if (v < 0) "-" else "", @abs(v) / unit });
+                            try w.splatByteAll('0', c.type.scale - fraction.len);
+                            try w.writeAll(fraction);
+                        },
+                    },
+                }
+            }
+            try w.writeByte('\n');
+        }
+    }
+
+    fn writeText(w: *std.Io.Writer, text: []const u8) !void {
+        if (std.mem.indexOfAny(u8, text, ",\"\r\n") == null) return w.writeAll(text);
+        try w.writeByte('"');
+        for (text) |c| {
+            if (c == '"') try w.writeByte('"');
+            try w.writeByte(c);
+        }
+        try w.writeByte('"');
+    }
+};
 
 pub const Database = struct {
     gpa: Allocator,
@@ -38,7 +88,10 @@ pub const Database = struct {
                     return db.diag.fail("cannot read {s}: {s}", .{ c.path, @errorName(e) });
                 try db.load(t, .{ .file = .{ .io = db.io, .file = file, .size = size } }, .{ .header = c.header, .delimiter = c.delimiter, .threads = db.threads });
             },
-            .select => |q| return try exec.select(db.gpa, arena, try db.find(q.from), q, db.threads, &db.diag),
+            .select => |q| {
+                var engine: plan.Engine = .{ .gpa = db.gpa, .arena = arena, .threads = db.threads, .diag = &db.diag, .tables = db.tables.items };
+                return .{ .table = try engine.select(q) };
+            },
         }
         return null;
     }
@@ -53,6 +106,7 @@ pub const Database = struct {
             error.BadValue => return db.diag.fail("line {d}: no valid value for {s}, or too many fields", .{ bad.line, bad.column }),
             error.ReadFailed => return db.diag.fail("the file could not be read to its end", .{}),
             error.OutOfMemory => return error.OutOfMemory,
+            error.Quoted => unreachable, // the loader handles it
         };
     }
 
@@ -74,7 +128,7 @@ pub const Database = struct {
         var done: usize = 0;
         errdefer for (columns[0..done]) |c| db.gpa.free(c.name);
         for (columns, defs) |*c, def| {
-            c.* = .{ .name = try db.gpa.dupe(u8, def.name), .type = def.type };
+            c.* = .{ .name = try db.gpa.dupe(u8, def.name), .type = def.type, .not_null = def.not_null };
             done += 1;
         }
         db.tables.appendAssumeCapacity(.{ .name = owned_name, .columns = columns });
@@ -87,7 +141,7 @@ const people =
     "CREATE TABLE t (k VARCHAR, n BIGINT, price DECIMAL(15,2), day DATE);";
 const people_csv = "k,n,price,day\na,1,1.50,2020-01-01\nb,2,-2.25,2020-02-29\na,3,0.05,2021-12-31\n";
 
-fn run(gpa: Allocator, threads: usize, data: []const u8, query: []const u8, out: *std.Io.Writer) !void {
+fn check(gpa: Allocator, threads: usize, data: []const u8, query: []const u8, out: *std.Io.Writer) !void {
     var db: Database = .{ .gpa = gpa, .io = testing.io, .threads = threads };
     defer db.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -109,7 +163,7 @@ fn explain(db: *Database, e: anyerror, out: *std.Io.Writer) !void {
 fn expectQuery(query: []const u8, expected: []const u8) !void {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try run(testing.allocator, 1, people_csv, query, &out.writer);
+    try check(testing.allocator, 1, people_csv, query, &out.writer);
     try testing.expectEqualStrings(expected, out.written());
 }
 
@@ -128,13 +182,60 @@ test "groups, order and limit" {
 }
 
 test "what is not supported is refused by name" {
-    try expectQuery("SELECT k FROM t", "k must be in GROUP BY: queries without aggregates are not supported yet");
+    try expectQuery("SELECT k, sum(n) FROM t", "k must be in GROUP BY, or inside of an aggregate");
     try expectQuery("SELECT median(n) FROM t", "the function median is not supported");
     try expectQuery("SELECT sum(k) FROM t", "sum of varchar is not supported");
-    try expectQuery("SELECT sum(x) FROM t", "there is no column x in t");
-    try expectQuery("SELECT count(*) FROM t WHERE n", "WHERE needs a condition");
-    try expectQuery("SELECT count(*) FROM t JOIN u", "expected ; at byte 23, found JOIN");
+    try expectQuery("SELECT sum(x) FROM t", "there is no column x");
+    try expectQuery("SELECT count(*) FROM t WHERE n", "a condition is needed, but this is bigint");
+    try expectQuery("SELECT count(*) FROM t FULL JOIN u ON true", "full joins are not supported yet");
     try expectQuery("SELECT sum(n * 9223372036854775807) FROM t", "a value does not fit in 64 bits");
+}
+
+/// Runs a query over two small tables with NULLs.
+fn expectJoin(query: []const u8, expected: []const u8) !void {
+    for ([_]usize{ 1, 3 }) |threads| {
+        var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = threads };
+        defer db.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var p = try db.parser(a, "CREATE TABLE t (id BIGINT, a BIGINT, s VARCHAR); CREATE TABLE u (a BIGINT, s VARCHAR, q DECIMAL(9,2))");
+        while (try p.next()) |s| _ = try db.execute(a, s);
+        for (db.tables.items, [_][]const u8{ "1,1,x\n2,2,\n3,,y\n4,2,\"x,\"\"\n\"\n5,7,z\n", "1,x,1.50\n2,y,\n2,x,2.25\n,z,9.00\n" }) |*t, text|
+            try db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .block_size = 4 });
+        run_: {
+            p = db.parser(a, query) catch |e| break :run_ try explain(&db, e, &out.writer);
+            const statement = p.next() catch |e| break :run_ try explain(&db, e, &out.writer);
+            const result = db.execute(a, statement.?) catch |e| break :run_ try explain(&db, e, &out.writer);
+            try result.?.writeCsv(&out.writer);
+        }
+        try testing.expectEqualStrings(expected, out.written());
+    }
+}
+
+test "NULL in conditions, groups and results" {
+    try expectJoin("SELECT * FROM t WHERE a <> 1", "id,a,s\n2,2,NULL\n4,2,\"x,\"\"\n\"\n5,7,z\n");
+    try expectJoin("SELECT id FROM t WHERE NOT (a = 2 AND s = 'x')", "id\n1\n3\n4\n5\n");
+    try expectJoin("SELECT id FROM t WHERE a NOT IN (1, NULL)", "id\n");
+    try expectJoin("SELECT a, count(*) AS n, count(s) AS c FROM t GROUP BY a ORDER BY a", "a,n,c\n1,1,1\n2,2,1\n7,1,1\nNULL,1,1\n");
+    try expectJoin("SELECT id, coalesce(a, 0) + 1 AS b, CASE WHEN s LIKE 'x%' THEN s END AS c FROM t WHERE id < 4", "id,b,c\n1,2,x\n2,3,NULL\n3,1,NULL\n");
+}
+
+test "joins" {
+    try expectJoin("SELECT id, q FROM t JOIN u ON t.a = u.a ORDER BY id, q", "id,q\n1,1.50\n2,2.25\n2,NULL\n4,2.25\n4,NULL\n");
+    try expectJoin("SELECT id, u.s FROM t LEFT JOIN u ON t.a = u.a AND q > 1 ORDER BY id", "id,s\n1,x\n2,x\n3,NULL\n4,x\n5,NULL\n");
+    try expectJoin("SELECT count(*) AS n FROM t, u", "n\n20\n");
+    try expectJoin("SELECT id FROM t, u WHERE t.a < u.a AND t.s = u.s", "id\n1\n");
+}
+
+test "subqueries" {
+    try expectJoin("SELECT id FROM t WHERE a IN (SELECT a FROM u)", "id\n1\n2\n4\n");
+    try expectJoin("SELECT id FROM t WHERE a NOT IN (SELECT a FROM u)", "id\n");
+    try expectJoin("SELECT id FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE u.a = t.a AND u.s <> t.s)", "id\n1\n2\n3\n5\n");
+    try expectJoin("SELECT id FROM t WHERE id > (SELECT max(q) FROM u WHERE u.a = t.a)", "id\n4\n");
+    try expectJoin("WITH g AS (SELECT a, sum(q) AS q FROM u GROUP BY a) SELECT (SELECT max(q) FROM g) AS m, count(*) AS n FROM g", "m,n\n9.00,3\n");
+    try expectJoin("SELECT id FROM t WHERE a = (SELECT a FROM u)", "a subquery that is a value gave more than one row");
 }
 
 test "damaged rows change nothing" {
@@ -145,7 +246,7 @@ test "damaged rows change nothing" {
     var p = try db.parser(arena.allocator(), people);
     _ = try db.execute(arena.allocator(), (try p.next()).?);
     const t = &db.tables.items[0];
-    for ([_][]const u8{ "a,1,1.5", "a,1,1.5,2020-01-01,x", "a,,1.5,2020-01-01", "a,1,1.555,2020-01-01", "\"a\",1,1.5,2020-01-01", "a,1,1,2020-02-30" }) |row| {
+    for ([_][]const u8{ "a,1,1.5", "a,1,1.5,2020-01-01,x", "a,x,1.5,2020-01-01", "a,1,1.555,2020-01-01", "\"a\"b,1,1.5,2020-01-01", "a,1,1,2020-02-30" }) |row| {
         const text = try std.fmt.allocPrint(arena.allocator(), "a,1,1.5,2020-01-01\n{s}\n", .{row});
         for ([_]usize{ 1, 5, 19, 20, 1000 }) |block_size| {
             try testing.expectError(error.Sql, db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .block_size = block_size }));
@@ -180,7 +281,7 @@ test "threads agree with a plain loop" {
         try expected.writer.print("{d},{d},{d}.{d:0>2}\n", .{ n, c, @as(u64, @intCast(s)) / 100, @as(u64, @intCast(s)) % 100 });
     for ([_]usize{ 1, 4 }) |threads| {
         var out: std.Io.Writer.Allocating = .init(a);
-        try run(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c, sum(price) AS s FROM t WHERE price < 700 GROUP BY n ORDER BY n", &out.writer);
+        try check(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c, sum(price) AS s FROM t WHERE price < 700 GROUP BY n ORDER BY n", &out.writer);
         try testing.expectEqualStrings(expected.written(), out.written());
     }
 }
@@ -202,7 +303,7 @@ test "lines are found in blocks of any size" {
             var out: std.Io.Writer.Allocating = .init(a);
             const result = try db.execute(a, (try p.next()).?);
             try result.?.writeCsv(&out.writer);
-            try testing.expectEqualStrings("k,n,p,d\n,9223372036854775807,1234567890123.45,1969-12-31\na,-9223372036854775807,-0.50,2020-01-01\nlong string,0,0.00,2020-01-01\n", out.written());
+            try testing.expectEqualStrings("k,n,p,d\na,-9223372036854775807,-0.50,2020-01-01\nlong string,0,0.00,2020-01-01\nNULL,9223372036854775807,1234567890123.45,1969-12-31\n", out.written());
         }
     };
 }
@@ -221,11 +322,11 @@ test "sparse keys, negative keys and several keys" {
         });
         for ([_]usize{ 1, 5 }) |threads| {
             var out: std.Io.Writer.Allocating = .init(a);
-            try run(testing.allocator, threads, data.written(), "SELECT k, n, day, count(*) AS c, max(price) AS m, min(price) AS l, avg(price) AS a FROM t GROUP BY n, day, k ORDER BY n, k LIMIT 2", &out.writer);
+            try check(testing.allocator, threads, data.written(), "SELECT k, n, day, count(*) AS c, max(price) AS m, min(price) AS l, avg(price) AS a FROM t GROUP BY n, day, k ORDER BY n, k LIMIT 2", &out.writer);
             const expected = try std.fmt.allocPrint(a, "k,n,day,c,m,l,a\neven,{d},2020-01-01,100,6.00,0.00,", .{-1500 * factor});
             try testing.expect(std.mem.startsWith(u8, out.written(), expected));
             out.clearRetainingCapacity();
-            try run(testing.allocator, threads, data.written(), "SELECT n, day, count(*) AS c FROM t GROUP BY n, day", &out.writer);
+            try check(testing.allocator, threads, data.written(), "SELECT n, day, count(*) AS c FROM t GROUP BY n, day", &out.writer);
             try testing.expectEqual(3001, std.mem.count(u8, out.written(), "\n"));
             try testing.expectEqual(3000, std.mem.count(u8, out.written(), ",100\n"));
         }
@@ -243,10 +344,10 @@ test "many keys that hardly repeat" {
     for (0..2 * half) |i| try data.writer.print("x,{d},{d},2020-01-01\n", .{ (i % half) * 7919 % half * 1_000_003, i / half + i % half });
     for ([_]usize{ 1, 4 }) |threads| {
         var out: std.Io.Writer.Allocating = .init(a);
-        try run(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c, sum(price) AS s, min(price) AS l, max(price) AS m FROM t GROUP BY n ORDER BY s, n LIMIT 2", &out.writer);
+        try check(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c, sum(price) AS s, min(price) AS l, max(price) AS m FROM t GROUP BY n ORDER BY s, n LIMIT 2", &out.writer);
         try testing.expectEqualStrings("n,c,s,l,m\n0,2,1.00,0.00,1.00\n7919023757,2,3.00,1.00,2.00\n", out.written());
         out.clearRetainingCapacity();
-        try run(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c FROM t GROUP BY n", &out.writer);
+        try check(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c FROM t GROUP BY n", &out.writer);
         try testing.expectEqual(half, std.mem.count(u8, out.written(), ",2\n"));
     }
 }
@@ -263,13 +364,13 @@ test "sorted keys with gaps" {
     for ([_]usize{ 1, 4 }) |threads| {
         var out: std.Io.Writer.Allocating = .init(a);
         const query = "SELECT n, count(*) AS c, sum(price) AS s, min(price) AS l, max(price) AS m FROM t GROUP BY n ORDER BY ";
-        try run(testing.allocator, threads, data.written(), query ++ "c DESC, n LIMIT 2", &out.writer);
+        try check(testing.allocator, threads, data.written(), query ++ "c DESC, n LIMIT 2", &out.writer);
         try testing.expectEqualStrings("n,c,s,l,m\n0,3,3.00,0.00,2.00\n3,3,3.00,0.00,2.00\n", out.written());
         out.clearRetainingCapacity();
-        try run(testing.allocator, threads, data.written(), query ++ "c, n LIMIT 2", &out.writer);
+        try check(testing.allocator, threads, data.written(), query ++ "c, n LIMIT 2", &out.writer);
         try testing.expectEqualStrings("n,c,s,l,m\n6,2,2.00,0.00,2.00\n0,3,3.00,0.00,2.00\n", out.written());
         out.clearRetainingCapacity();
-        try run(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c FROM t GROUP BY n", &out.writer);
+        try check(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c FROM t GROUP BY n", &out.writer);
         try testing.expectEqual(1 + (rows + 2) / 3, std.mem.count(u8, out.written(), "\n"));
     }
 }
@@ -288,7 +389,7 @@ test "running out of memory leaks nothing" {
         fn once(gpa: Allocator) !void {
             var buffer: [256]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buffer);
-            try run(gpa, 1, people_csv, "SELECT k, sum(price * n) AS s FROM t WHERE n < 3 GROUP BY k ORDER BY k", &out);
+            try check(gpa, 1, people_csv, "SELECT k, sum(price * n) AS s FROM t WHERE n < 3 GROUP BY k ORDER BY k", &out);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{});
@@ -305,11 +406,12 @@ test "damaged queries do not crash" {
         if (std.ascii.indexOfIgnoreCase(&damaged, "select") != 0) continue;
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
-        try run(testing.allocator, 1, people_csv, &damaged, &out.writer);
+        try check(testing.allocator, 1, people_csv, &damaged, &out.writer);
     }
 }
 
 test {
     _ = table;
+    _ = plan;
     _ = csv;
 }

@@ -8,6 +8,8 @@ pub const Type = struct {
     /// Digits after the point. Only decimals have any.
     scale: u8 = 0,
     precision: u8 = 18,
+    /// How large an integer in a table may get. Expressions always compute with 64 bits.
+    bits: u8 = 64,
 };
 
 /// Integers in the narrowest width that holds all of them.
@@ -46,21 +48,40 @@ pub const Values = union(enum) {
     }
 };
 
-/// Every type is stored as integers: decimals scaled, dates as days since 1970-01-01,
-/// and strings as positions in `dictionary`.
+/// Every type is stored as integers: decimals scaled, dates as days since 1970-01-01, doubles by
+/// their bits, and strings as positions in `dictionary`.
 pub const Column = struct {
     name: []const u8,
     type: Type,
+    not_null: bool = false,
     values: Values = .empty,
-    /// The smallest and largest value. Meaningless while the table has no rows.
+    /// One bit per row, 0 for NULL. Not there while no row is NULL. The value of a NULL lies
+    /// between `min` and `max`, and means nothing.
+    valid: ?[]u64 = null,
+    /// No value lies outside. Meaningless while the table has no rows.
     min: i64 = 0,
     max: i64 = 0,
     dictionary: Dictionary = .empty,
+    /// What the values of a string column stand for, in results of queries.
+    strings: ?*const Strings = null,
 
     fn deinit(c: *Column, gpa: Allocator) void {
+        if (c.valid) |bits| gpa.free(bits);
         freeDictionary(&c.dictionary, gpa);
         c.values.free(gpa);
         gpa.free(c.name);
+    }
+};
+
+/// Different strings, whose positions stand for them.
+pub const Strings = struct {
+    items: []const []const u8,
+    lookup: ?*const Dictionary = null,
+
+    pub fn find(s: *const Strings, text: []const u8) ?usize {
+        if (s.lookup) |d| return d.getIndex(text);
+        for (s.items, 0..) |item, i| if (std.mem.eql(u8, item, text)) return i;
+        return null;
     }
 };
 
@@ -107,6 +128,18 @@ pub fn parallel(comptime T: type, items: []T, comptime work: fn (*T) void) void 
     for (threads[0..extra], items[items.len - extra ..]) |thread, *item| {
         if (thread) |t| t.join() else work(item);
     }
+}
+
+pub fn bitWords(n: usize) usize {
+    return (n + 63) / 64;
+}
+
+pub fn getBit(bits: []const u64, i: usize) bool {
+    return bits[i / 64] >> @intCast(i % 64) & 1 != 0;
+}
+
+pub fn clearBit(bits: []u64, i: usize) void {
+    bits[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
 }
 
 pub fn pow10(n: u8) i64 {

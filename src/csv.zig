@@ -1,7 +1,9 @@
 //! CSV into the columns of a table, on several threads.
 //!
 //! The text is cut into blocks. A block owns the lines that start inside it, so threads need no
-//! agreement about where lines begin. Quoted fields are not supported yet, and are refused.
+//! agreement about where lines begin. Quoted fields may hold line breaks. Once one appears, the
+//! load starts again, and first counts quotes to know which blocks begin inside of them.
+//! An empty field is NULL, with quotes or without, as in DuckDB.
 const std = @import("std");
 const table = @import("table.zig");
 const Allocator = std.mem.Allocator;
@@ -38,10 +40,10 @@ pub const Options = struct {
 };
 
 pub const BadRow = struct { line: usize = 0, column: []const u8 = "" };
-pub const Error = error{ BadValue, ReadFailed } || Allocator.Error;
+pub const Error = error{ BadValue, ReadFailed, Quoted } || Allocator.Error;
 
-/// One column of one block.
-const Piece = struct { values: Values = .empty, min: i64 = 0, max: i64 = 0 };
+/// One column of one block. Blocks count rows from 0.
+const Piece = struct { values: Values = .empty, nulls: []const u32 = &.{}, min: i64 = 0, max: i64 = 0 };
 const Block = struct { rows: usize = 0, first_row: usize = 0, worker: usize = 0, pieces: []Piece = &.{} };
 
 const Load = struct {
@@ -50,6 +52,8 @@ const Load = struct {
     source: Source,
     options: Options,
     blocks: []Block,
+    /// Whether each block, and the end, lies inside of quotes. Empty until a quoted field appears.
+    inside: []bool = &.{},
     next: std.atomic.Value(usize) = .init(0),
     failed: std.atomic.Value(bool) = .init(false),
 };
@@ -59,6 +63,9 @@ const Worker = struct {
     index: usize,
     dictionaries: []table.Dictionary,
     columns: []std.ArrayList(i64),
+    /// Rows of the block that are NULL.
+    nulls: []std.ArrayList(u32),
+    unquoted: std.ArrayList(u8) = .empty,
     /// The last string of each column and its code: values often repeat.
     last: []Last,
     buffer: std.ArrayList(u8) = .empty,
@@ -92,29 +99,41 @@ const Worker = struct {
         // One byte more in front tells whether a line starts exactly here.
         const from = start -| 1;
         try w.fill(from, end - from);
+        const quotes = load.inside.len > 0;
         var position: usize = 0;
-        if (i > 0 or load.options.header) {
-            position = 1 + (std.mem.indexOfScalar(u8, w.buffer.items, '\n') orelse return);
-        }
-        // The last line may go on in the next blocks.
-        var known = w.buffer.items.len;
+        if (i > 0) {
+            const inside = quotes and load.inside[i];
+            position = if (!inside and w.buffer.items[0] == '\n') 1 else lineEnd(w.buffer.items, 1, inside) orelse return;
+        } else if (load.options.header) position = lineEnd(w.buffer.items, 0, false) orelse return;
         if (from + position >= end) return;
-        while (w.buffer.items[known - 1] != '\n') {
+        // The last line may go on in the next blocks.
+        var inside = quotes and load.inside[i + 1];
+        while (inside or w.buffer.items[w.buffer.items.len - 1] != '\n') {
+            const known = w.buffer.items.len;
             const at = from + known;
             if (at == size) {
+                if (inside) {
+                    w.bad_offset = from + position;
+                    return error.BadValue; // a quote that never ends
+                }
                 try w.buffer.append(gpa, '\n');
                 break;
             }
-            const more = @min(size - at, 4096);
-            const into = try w.buffer.addManyAsSlice(gpa, more);
+            const into = try w.buffer.addManyAsSlice(gpa, @min(size - at, 4096));
             try load.source.read(at, into);
-            if (std.mem.indexOfScalar(u8, into, '\n')) |n| {
+            if (quotes) {
+                if (lineEnd(into, 0, inside)) |n| {
+                    w.buffer.shrinkRetainingCapacity(known + n);
+                    break;
+                }
+                if (std.mem.count(u8, into, "\"") % 2 == 1) inside = !inside;
+            } else if (std.mem.indexOfScalar(u8, into, '\n')) |n| {
                 w.buffer.shrinkRetainingCapacity(known + n + 1);
                 break;
             }
-            known += more;
         }
 
+        for (w.nulls) |*n| n.clearRetainingCapacity();
         for (w.columns) |*c| c.clearRetainingCapacity();
         const text = w.buffer.items;
         var rows: usize = 0;
@@ -122,7 +141,7 @@ const Worker = struct {
             const line = position;
             for (load.table.columns, 0..) |c, k| {
                 const is_last = k + 1 == load.table.columns.len;
-                position = w.field(c.type, k, text, position, is_last) catch |e| {
+                position = w.field(c, k, text, position, is_last) catch |e| {
                     w.bad_offset = from + line;
                     w.bad_column = k;
                     return e;
@@ -134,7 +153,16 @@ const Worker = struct {
         @memset(pieces, .{});
         load.blocks[i] = .{ .rows = rows, .worker = w.index, .pieces = pieces };
         if (rows == 0) return;
-        for (pieces, w.columns) |*piece, c| {
+        for (pieces, w.columns, w.nulls) |*piece, c, nulls| {
+            piece.nulls = try gpa.dupe(u32, nulls.items);
+            if (nulls.items.len > 0) {
+                // NULLs take the place of some other value, so that they do not widen the column.
+                var at: usize = 0;
+                const other = for (c.items, 0..) |v, row| {
+                    if (at < nulls.items.len and nulls.items[at] == row) at += 1 else break v;
+                } else 0;
+                for (nulls.items) |row| c.items[row] = other;
+            }
             piece.min, piece.max = std.mem.minMax(i64, c.items);
             piece.values = try .alloc(gpa, rows, piece.min, piece.max);
             switch (piece.values) {
@@ -145,15 +173,62 @@ const Worker = struct {
         }
     }
 
+    /// The position after the next newline that is not inside of quotes.
+    fn lineEnd(text: []const u8, start: usize, starts_inside: bool) ?usize {
+        var inside = starts_inside;
+        for (text[start..], start..) |c, i| {
+            if (c == '"') inside = !inside;
+            if (c == '\n' and !inside) return i + 1;
+        }
+        return null;
+    }
+
     fn fill(w: *Worker, offset: usize, n: usize) Error!void {
         w.buffer.clearRetainingCapacity();
         try w.load.source.read(offset, try w.buffer.addManyAsSlice(w.load.gpa, n));
     }
 
-    /// Reads one field and returns where the next one starts. `text` ends with a newline.
-    fn field(w: *Worker, t: table.Type, k: usize, text: []const u8, start: usize, is_last: bool) Error!usize {
+    fn quotedField(w: *Worker, c: table.Column, k: usize, text: []const u8, start: usize, is_last: bool) Error!usize {
         const gpa = w.load.gpa;
+        w.unquoted.clearRetainingCapacity();
+        var i = start + 1;
+        while (true) {
+            const end = std.mem.indexOfScalarPos(u8, text, i, '"') orelse return error.BadValue;
+            try w.unquoted.appendSlice(gpa, text[i..end]);
+            i = end + 1;
+            if (text[i] != '"') break;
+            try w.unquoted.append(gpa, '"');
+            i += 1;
+        }
+        if (is_last and text[i] == '\r') i += 1;
+        if (text[i] != if (is_last) '\n' else w.load.options.delimiter) return error.BadValue;
+        if (c.type.kind == .varchar and w.unquoted.items.len > 0) {
+            try w.columns[k].append(gpa, try table.intern(&w.dictionaries[k], gpa, w.unquoted.items));
+            return i + 1;
+        }
+        // Other types mean the same with quotes as without.
+        if (w.unquoted.items.len > 0 and w.unquoted.items[0] == '"') return error.BadValue;
+        const end = w.unquoted.items.len;
+        try w.unquoted.append(gpa, '\n');
+        if (try w.field(c, k, w.unquoted.items, 0, true) != end + 1) return error.BadValue;
+        return i + 1;
+    }
+
+    /// Reads one field and returns where the next one starts. `text` ends with a newline.
+    fn field(w: *Worker, c: table.Column, k: usize, text: []const u8, start: usize, is_last: bool) Error!usize {
+        const gpa = w.load.gpa;
+        const t = c.type;
         const delimiter = w.load.options.delimiter;
+        if (text[start] == delimiter or text[start] == '\n' or (is_last and text[start] == '\r' and text[start + 1] == '\n')) {
+            if (c.not_null or (text[start] == delimiter) == is_last) return error.BadValue;
+            try w.nulls[k].append(gpa, @intCast(w.columns[k].items.len));
+            try w.columns[k].append(gpa, 0);
+            return start + 1 + @as(usize, @intFromBool(text[start] == '\r'));
+        }
+        if (text[start] == '"') {
+            if (w.load.inside.len == 0) return error.Quoted;
+            return w.quotedField(c, k, text, start, is_last);
+        }
         var i = start;
         var value: i64 = undefined;
         switch (t.kind) {
@@ -180,13 +255,15 @@ const Worker = struct {
                 } else {
                     // Too long for the quick way, which would wrap around.
                     var wide: i128 = 0;
-                    for (text[first..i]) |c| if (c != '.') {
-                        wide = wide * 10 + (c - '0');
+                    for (text[first..i]) |digit| if (digit != '.') {
+                        wide = wide * 10 + (digit - '0');
                         if (wide > std.math.maxInt(i64) + 1) return error.BadValue;
                     };
                     for (fraction..t.scale) |_| wide *= 10;
                     value = std.math.cast(i64, if (negative) -wide else wide) orelse return error.BadValue;
                 }
+                if (t.kind == .bigint and t.bits < 64 and (value < -(@as(i64, 1) << @intCast(t.bits - 1)) or value >= @as(i64, 1) << @intCast(t.bits - 1)))
+                    return error.BadValue;
                 if (t.kind == .decimal and @abs(value) >= @abs(table.pow10(t.precision))) return error.BadValue;
             },
             .date => {
@@ -201,7 +278,6 @@ const Worker = struct {
                     string.len -= 1;
                     i -= 1;
                 }
-                if (std.mem.startsWith(u8, string, "\"")) return error.BadValue;
                 const last = &w.last[k];
                 if (last.code < 0 or !std.mem.eql(u8, last.text, string)) {
                     last.code = try table.intern(&w.dictionaries[k], gpa, string);
@@ -209,7 +285,13 @@ const Worker = struct {
                 }
                 value = last.code;
             },
-            .boolean, .double => unreachable, // not types of a table
+            .boolean, .double => {
+                while (text[i] != '\n' and text[i] != delimiter and text[i] != '\r') i += 1;
+                value = if (t.kind == .boolean)
+                    parseBoolean(text[start..i]) orelse return error.BadValue
+                else
+                    @bitCast((std.fmt.parseFloat(f64, text[start..i]) catch return error.BadValue) + 0.0);
+            },
         }
         if (is_last) {
             if (text[i] == '\r') i += 1;
@@ -220,6 +302,53 @@ const Worker = struct {
     }
 };
 
+fn parseBoolean(text: []const u8) ?i64 {
+    for ([_][]const u8{ "true", "t", "1" }) |word| if (std.ascii.eqlIgnoreCase(word, text)) return 1;
+    for ([_][]const u8{ "false", "f", "0" }) |word| if (std.ascii.eqlIgnoreCase(word, text)) return 0;
+    return null;
+}
+
+/// Finds out for every block whether it starts inside of quotes.
+const QuoteCounter = struct {
+    load: *const Load,
+    odd: []bool,
+    next: *std.atomic.Value(usize),
+    buffer: std.ArrayList(u8) = .empty,
+    err: ?Error = null,
+
+    fn run(q: *QuoteCounter) void {
+        q.work() catch |e| {
+            q.err = e;
+        };
+    }
+
+    fn work(q: *QuoteCounter) Error!void {
+        while (true) {
+            const i = q.next.fetchAdd(1, .monotonic);
+            if (i >= q.odd.len) return;
+            const start = i * q.load.options.block_size;
+            q.buffer.clearRetainingCapacity();
+            const part = try q.buffer.addManyAsSlice(q.load.gpa, @min(q.load.options.block_size, q.load.source.size() - start));
+            try q.load.source.read(start, part);
+            q.odd[i] = std.mem.count(u8, part, "\"") % 2 == 1;
+        }
+    }
+};
+
+fn findQuotes(arena: Allocator, load: *const Load, threads: usize) Error![]bool {
+    const odd = try arena.alloc(bool, load.blocks.len);
+    const counters = try arena.alloc(QuoteCounter, threads);
+    var next: std.atomic.Value(usize) = .init(0);
+    for (counters) |*q| q.* = .{ .load = load, .odd = odd, .next = &next };
+    defer for (counters) |*q| q.buffer.deinit(load.gpa);
+    table.parallel(QuoteCounter, counters, QuoteCounter.run);
+    for (counters) |q| if (q.err) |e| return e;
+    const inside = try arena.alloc(bool, odd.len + 1);
+    inside[0] = false;
+    for (inside[1..], inside[0..odd.len], odd) |*to, before, o| to.* = before != o;
+    return inside;
+}
+
 /// Appends all rows of the source, or none of them when one is damaged.
 pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: *BadRow) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -229,7 +358,10 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
     const blocks = try arena.alloc(Block, std.math.divCeil(usize, source.size(), options.block_size) catch unreachable);
     @memset(blocks, .{});
     defer for (blocks) |b| {
-        for (b.pieces) |piece| piece.values.free(gpa);
+        for (b.pieces) |piece| {
+            piece.values.free(gpa);
+            gpa.free(piece.nulls);
+        }
         gpa.free(b.pieces);
     };
     var load: Load = .{ .gpa = gpa, .table = t, .source = source, .options = options, .blocks = blocks };
@@ -240,21 +372,42 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
             .index = i,
             .dictionaries = try arena.alloc(table.Dictionary, t.columns.len),
             .columns = try arena.alloc(std.ArrayList(i64), t.columns.len),
+            .nulls = try arena.alloc(std.ArrayList(u32), t.columns.len),
             .last = try arena.alloc(Worker.Last, t.columns.len),
         };
         @memset(w.dictionaries, .empty);
         @memset(w.columns, .empty);
+        @memset(w.nulls, .empty);
         @memset(w.last, .{});
     }
     defer for (workers) |*w| {
         for (w.dictionaries) |*d| table.freeDictionary(d, gpa);
         for (w.columns) |*c| c.deinit(gpa);
+        for (w.nulls) |*n| n.deinit(gpa);
+        w.unquoted.deinit(gpa);
         w.buffer.deinit(gpa);
     };
     table.parallel(Worker, workers, Worker.run);
+    for (workers) |w| if (w.err != null and w.err.? == error.Quoted) {
+        load.inside = try findQuotes(arena, &load, workers.len);
+        load.next.store(0, .monotonic);
+        load.failed.store(false, .monotonic);
+        for (blocks) |*b| {
+            for (b.pieces) |piece| {
+                piece.values.free(gpa);
+                gpa.free(piece.nulls);
+            }
+            gpa.free(b.pieces);
+            b.* = .{};
+        }
+        for (workers) |*again| again.err = null;
+        table.parallel(Worker, workers, Worker.run);
+        break;
+    };
 
     var first_bad: ?*Worker = null;
     for (workers) |*w| if (w.err) |e| {
+        if (e == error.Quoted) return error.BadValue;
         if (e != error.BadValue) return e;
         if (first_bad == null or w.bad_offset < first_bad.?.bad_offset) first_bad = w;
     };
@@ -291,7 +444,7 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
         m.max = if (t.rows > 0) c.max else std.math.minInt(i64);
         if (c.type.kind == .varchar) {
             m.min = 0;
-            m.max = @intCast(c.dictionary.count() - 1);
+            m.max = @intCast(c.dictionary.count() -| 1);
         } else for (blocks) |b| if (b.rows > 0) {
             m.min = @min(m.min, b.pieces[k].min);
             m.max = @max(m.max, b.pieces[k].max);
@@ -300,12 +453,32 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
         done += 1;
     }
 
+    const valid = try arena.alloc(?[]u64, t.columns.len);
+    @memset(valid, null);
+    errdefer for (valid) |v| if (v) |bits| gpa.free(bits);
+    for (valid, t.columns, 0..) |*v, c, k| {
+        const any = c.valid != null or for (blocks) |b| {
+            if (b.rows > 0 and b.pieces[k].nulls.len > 0) break true;
+        } else false;
+        if (!any) continue;
+        const bits = try gpa.alloc(u64, table.bitWords(rows));
+        v.* = bits;
+        @memset(bits, std.math.maxInt(u64));
+        if (c.valid) |old| {
+            @memcpy(bits[0..old.len], old);
+            if (t.rows % 64 != 0) bits[old.len - 1] |= ~@as(u64, 0) << @intCast(t.rows % 64);
+        }
+        for (blocks) |b| if (b.rows > 0) for (b.pieces[k].nulls) |row| table.clearBit(bits, b.first_row + row);
+    }
+
     var merge: Merge = .{ .blocks = blocks, .maps = maps, .table = t, .merged = merged };
     const mergers = try arena.alloc(*Merge, workers.len);
     @memset(mergers, &merge);
     for (merged, t.columns) |m, c| if (t.rows > 0) m.values.copyFrom(0, c.values);
     table.parallel(*Merge, mergers, Merge.run);
-    for (merged, t.columns) |m, *c| {
+    for (merged, t.columns, valid) |m, *c, v| {
+        if (c.valid) |old| gpa.free(old);
+        c.valid = v;
         c.values.free(gpa);
         c.values = m.values;
         c.min = m.min;
@@ -334,7 +507,8 @@ const Merge = struct {
                 } else switch (to.values) {
                     inline else => |out| switch (piece.values) {
                         inline else => |codes| for (out[b.first_row..][0..b.rows], codes) |*o, code| {
-                            o.* = @intCast(map[@intCast(code)]);
+                            // A column of nothing but NULLs has no strings.
+                            o.* = if (map.len == 0) 0 else @intCast(map[@intCast(code)]);
                         },
                     },
                 }

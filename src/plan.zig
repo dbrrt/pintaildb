@@ -1,0 +1,1898 @@
+//! From syntax tree to pipelines.
+//!
+//! Planning and running take turns: subqueries and the small sides of joins run first, and what
+//! comes after is planned with their real sizes. Every result between two steps is a table.
+const std = @import("std");
+const sql = @import("sql.zig");
+const table = @import("table.zig");
+const vector = @import("vector.zig");
+const run = @import("run.zig");
+const Allocator = std.mem.Allocator;
+const Error = sql.Error;
+const Expr = sql.Expr;
+const Node = vector.Node;
+const NodeIndex = vector.NodeIndex;
+const Strings = table.Strings;
+const Table = table.Table;
+const Type = table.Type;
+
+const Set = u64;
+
+fn single(relation: usize) Set {
+    return @as(Set, 1) << @intCast(relation);
+}
+
+pub const Engine = struct {
+    gpa: Allocator,
+    arena: Allocator,
+    threads: usize,
+    diag: *sql.Diagnostic,
+    tables: []const Table,
+
+    pub fn select(e: *Engine, q: *const sql.Select) Error!*const Table {
+        return e.query(q, null, null);
+    }
+
+    /// `from` is what the FROM clause means, if somebody has worked that out already.
+    fn query(e: *Engine, q: *const sql.Select, names: ?*const Names, from: ?*const Block) Error!*const Table {
+        const scope = try e.with(q, names);
+        const b = from orelse try e.open(q, scope);
+        return finish(e, b, q);
+    }
+
+    /// Runs what WITH defines.
+    fn with(e: *Engine, q: *const sql.Select, names: ?*const Names) Error!?*const Names {
+        var scope = names;
+        for (q.with) |w| {
+            const t = try e.query(w.select, scope, null);
+            const next = try e.arena.create(Names);
+            next.* = .{ .name = w.name, .table = try e.rename(t, w.columns), .outer = scope };
+            scope = next;
+        }
+        return scope;
+    }
+
+    fn rename(e: *Engine, t: *const Table, names: []const []const u8) Error!*const Table {
+        if (names.len == 0) return t;
+        if (names.len > t.columns.len) return e.diag.fail("there are more names than columns", .{});
+        const result = try e.arena.create(Table);
+        result.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
+        for (result.columns[0..names.len], names) |*c, name| c.name = name;
+        return result;
+    }
+
+    fn open(e: *Engine, q: *const sql.Select, names: ?*const Names) Error!*Block {
+        const b = try e.arena.create(Block);
+        b.* = .{ .e = e, .names = names };
+        for (q.from) |item| try b.addFrom(item);
+        if (q.from.len == 0) {
+            // SELECT 1 has one row.
+            const one = try e.arena.create(Table);
+            one.* = .{ .name = "", .columns = &.{}, .rows = 1 };
+            _ = try b.addRelation(.{ .name = "", .table = one, .kind = .inner });
+        }
+        return b;
+    }
+
+    fn lookup(e: *Engine, name: []const u8, names: ?*const Names) Error!*const Table {
+        var scope = names;
+        while (scope) |s| : (scope = s.outer) if (std.ascii.eqlIgnoreCase(s.name, name)) return s.table;
+        for (e.tables) |*t| if (std.ascii.eqlIgnoreCase(t.name, name)) {
+            const view = try e.arena.create(Table);
+            view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
+            for (view.columns, t.columns) |*c, *base| if (c.type.kind == .varchar) {
+                const strings = try e.arena.create(Strings);
+                strings.* = .{ .items = base.dictionary.keys(), .lookup = &base.dictionary };
+                c.strings = strings;
+            };
+            for (view.columns) |*c| c.type.bits = 64;
+            return view;
+        };
+        return e.diag.fail("there is no table {s}", .{name});
+    }
+};
+
+/// Tables that WITH gives a name.
+const Names = struct { name: []const u8, table: *const Table, outer: ?*const Names };
+
+const Relation = struct {
+    name: []const u8,
+    table: *const Table,
+    kind: run.JoinKind,
+    /// Subqueries that became joins cannot be seen by name.
+    visible: bool = true,
+    on: ?*const Expr = null,
+    /// Conditions on this relation alone.
+    filters: std.ArrayList(NodeIndex) = .empty,
+    /// For kinds other than inner: what must be equal, and what else must hold.
+    outer_keys: std.ArrayList(NodeIndex) = .empty,
+    inner_keys: std.ArrayList(NodeIndex) = .empty,
+    residual: std.ArrayList(NodeIndex) = .empty,
+
+    parent: ?usize = null,
+    attached: bool = false,
+    children: std.ArrayList(usize) = .empty,
+};
+
+const Edge = struct { a: usize, b: usize, a_key: NodeIndex, b_key: NodeIndex, used: bool = false };
+
+/// Expressions of a subquery that are columns of its result.
+const Alias = struct { expr: *const Expr, node: NodeIndex };
+
+/// What a query groups by, and what it computes for each group.
+const Grouping = struct {
+    block: *Block,
+    keys: std.ArrayList(NodeIndex) = .empty,
+    aggregates: std.ArrayList(Item) = .empty,
+    items: []const sql.SelectItem,
+
+    const Item = struct { func: sql.AggregateFn, arg: ?NodeIndex, distinct: bool };
+
+    fn key(g: *Grouping, node: NodeIndex) Allocator.Error!void {
+        for (g.keys.items) |k| if (k == node) return;
+        try g.keys.append(g.block.e.arena, node);
+    }
+
+    fn aggregate(g: *Grouping, e: *const Expr) Error!usize {
+        const a = e.aggregate;
+        const item: Item = .{
+            .func = a.func,
+            .arg = if (a.arg) |arg| try g.block.value(arg) else null,
+            .distinct = a.distinct and a.func != .min and a.func != .max,
+        };
+        for (g.aggregates.items, 0..) |other, i| if (std.meta.eql(item, other)) return i;
+        try g.aggregates.append(g.block.e.arena, item);
+        return g.aggregates.items.len - 1;
+    }
+
+    /// Finds all aggregates in an expression.
+    fn collect(g: *Grouping, e: *const Expr) Error!void {
+        switch (e.*) {
+            .aggregate => _ = try g.aggregate(e),
+            else => try walk(e, g, collect),
+        }
+    }
+};
+
+/// Calls `f` for the parts of an expression, but not for subqueries.
+fn walk(e: *const Expr, context: anytype, comptime f: fn (@TypeOf(context), *const Expr) Error!void) Error!void {
+    switch (e.*) {
+        .column, .null, .boolean, .number, .double, .date, .string, .interval, .exists, .scalar => {},
+        .binary => |x| {
+            try f(context, x.left);
+            try f(context, x.right);
+        },
+        .not, .is_null => |x| try f(context, x),
+        .between => |x| {
+            try f(context, x.value);
+            try f(context, x.low);
+            try f(context, x.high);
+        },
+        .case => |x| {
+            if (x.operand) |o| try f(context, o);
+            for (x.branches) |b| {
+                try f(context, b.condition);
+                try f(context, b.value);
+            }
+            if (x.otherwise) |o| try f(context, o);
+        },
+        .in_list => |x| {
+            try f(context, x.value);
+            for (x.items) |i| try f(context, i);
+        },
+        .in_query => |x| try f(context, x.value),
+        .like => |x| {
+            try f(context, x.value);
+            try f(context, x.pattern);
+        },
+        .cast => |x| try f(context, x.value),
+        .call => |x| for (x.args) |a| try f(context, a),
+        .aggregate => |x| if (x.arg) |a| try f(context, a),
+    }
+}
+
+fn hasAggregate(e: *const Expr) bool {
+    var finder: struct {
+        found: bool = false,
+        fn visit(s: *@This(), x: *const Expr) Error!void {
+            if (x.* == .aggregate) s.found = true else try walk(x, s, visit);
+        }
+    } = .{};
+    finder.visit(e) catch {};
+    return finder.found;
+}
+
+/// The relations of one FROM clause, and the expressions over them.
+const Block = struct {
+    e: *Engine,
+    names: ?*const Names,
+    nodes: std.ArrayList(Node) = .empty,
+    relations: std.ArrayList(Relation) = .empty,
+    /// Conditions from ON clauses of inner joins.
+    on: std.ArrayList(*const Expr) = .empty,
+    conjuncts: std.ArrayList(NodeIndex) = .empty,
+    edges: std.ArrayList(Edge) = .empty,
+    aliases: []const Alias = &.{},
+    /// What has been bound, since nodes with dictionaries of their own are never equal.
+    bound: std.ArrayList(Alias) = .empty,
+    /// Set if the relation is the result of grouping.
+    grouping: ?*Grouping = null,
+    runtime: []vector.Relation = &.{},
+
+    fn fail(b: *Block, comptime fmt: []const u8, args: anytype) error{Sql} {
+        return b.e.diag.fail(fmt, args);
+    }
+
+    fn addRelation(b: *Block, r: Relation) Error!usize {
+        if (b.relations.items.len == 64) return b.fail("a query can join up to 64 tables", .{});
+        try b.relations.append(b.e.arena, r);
+        return b.relations.items.len - 1;
+    }
+
+    fn addFrom(b: *Block, item: *const sql.From) Error!void {
+        const e = b.e;
+        switch (item.*) {
+            .table => |t| _ = try b.addRelation(.{ .name = t.alias, .table = try e.rename(try e.lookup(t.name, b.names), t.columns), .kind = .inner }),
+            .query => |q| _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.query(q.select, b.names, null), q.columns), .kind = .inner }),
+            .join => |j| {
+                try b.addFrom(j.left);
+                if (j.kind == .left) {
+                    if (j.right.* == .join) return b.fail("a join on the right side of a LEFT JOIN is not supported yet", .{});
+                    try b.addFrom(j.right);
+                    const r = &b.relations.items[b.relations.items.len - 1];
+                    r.kind = .left;
+                    r.on = j.on;
+                } else {
+                    try b.addFrom(j.right);
+                    if (j.on) |on| try b.on.append(e.arena, on);
+                }
+            },
+        }
+    }
+
+    // --- Names
+
+    const Place = struct { relation: usize, column: usize };
+
+    fn resolve(b: *Block, name: @FieldType(Expr, "column")) Error!?Place {
+        var found: ?Place = null;
+        for (b.relations.items, 0..) |r, i| {
+            if (!r.visible) continue;
+            if (name.table) |t| if (!std.ascii.eqlIgnoreCase(t, r.name)) continue;
+            for (r.table.columns, 0..) |c, k| if (std.ascii.eqlIgnoreCase(c.name, name.name)) {
+                if (found != null) return b.fail("the column {s} is ambiguous", .{name.name});
+                found = .{ .relation = i, .column = k };
+            };
+        }
+        return found;
+    }
+
+    // --- Nodes
+
+    /// Equal nodes become one, so that a vector computes them once.
+    fn add(b: *Block, node: Node) Error!NodeIndex {
+        for (b.nodes.items, 0..) |other, i| if (std.meta.eql(node, other)) return @intCast(i);
+        try b.nodes.append(b.e.arena, node);
+        return @intCast(b.nodes.items.len - 1);
+    }
+
+    fn at(b: *const Block, index: NodeIndex) Node {
+        return b.nodes.items[index];
+    }
+
+    fn constantNode(b: *Block, t: Type, v: i64) Error!NodeIndex {
+        return b.add(.{ .type = t, .op = .{ .constant = v }, .min = v, .max = v });
+    }
+
+    fn boolean(b: *Block, v: bool) Error!NodeIndex {
+        return b.constantNode(.{ .kind = .boolean }, @intFromBool(v));
+    }
+
+    fn columnNode(b: *Block, relation: usize, column: usize) Error!NodeIndex {
+        const r = &b.relations.items[relation];
+        const c = &r.table.columns[column];
+        return b.add(.{
+            .type = c.type,
+            .op = .{ .column = .{ .relation = @intCast(relation), .index = @intCast(column) } },
+            .min = if (c.type.kind == .double) std.math.minInt(i64) else c.min,
+            .max = if (c.type.kind == .double) std.math.maxInt(i64) else c.max,
+            .nullable = c.valid != null or r.kind == .left,
+            .strings = c.strings,
+        });
+    }
+
+    fn constantOf(b: *const Block, index: NodeIndex) ?i64 {
+        return switch (b.at(index).op) {
+            .constant => |v| v,
+            else => null,
+        };
+    }
+
+    fn textOf(b: *const Block, index: NodeIndex) ?[]const u8 {
+        const n = b.at(index);
+        const v = b.constantOf(index) orelse return null;
+        return if (n.type.kind == .varchar) n.strings.?.items[@intCast(v)] else null;
+    }
+
+    fn uses(b: *const Block, index: NodeIndex) Set {
+        return switch (b.at(index).op) {
+            .column => |c| single(c.relation),
+            .constant, .null => 0,
+            inline .arith, .float, .compare => |x| b.uses(x.left) | b.uses(x.right),
+            .both, .either => |x| b.uses(x.left) | b.uses(x.right),
+            inline .to_double, .round, .date_part, .map, .lookup => |x| b.uses(x.arg),
+            .case => |x| {
+                var set = b.uses(x.otherwise);
+                for (x.branches) |branch| set |= b.uses(branch.condition) | b.uses(branch.value);
+                return set;
+            },
+            .flag, .not, .is_null, .truth => |x| b.uses(x),
+        };
+    }
+
+    // --- Expressions
+
+    /// An expression whose result is a value.
+    fn value(b: *Block, e: *const Expr) Error!NodeIndex {
+        const node = try b.bind(e);
+        const n = b.at(node);
+        if (!n.isCondition() or n.op == .constant or n.op == .null) return node;
+        return b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .flag = node }, .min = 0, .max = 1, .nullable = n.nullable, .can_fail = n.can_fail });
+    }
+
+    /// An expression whose result is a condition.
+    fn condition(b: *Block, e: *const Expr) Error!NodeIndex {
+        const node = try b.bind(e);
+        const n = b.at(node);
+        if (n.isCondition()) return node;
+        if (n.op == .null) return b.nullNode(.{ .kind = .boolean });
+        if (n.type.kind != .boolean) return b.fail("a condition is needed, but this is {s}", .{@tagName(n.type.kind)});
+        return b.add(.{ .type = n.type, .op = .{ .truth = node }, .min = 0, .max = 1, .nullable = n.nullable, .can_fail = n.can_fail });
+    }
+
+    fn nullNode(b: *Block, t: Type) Error!NodeIndex {
+        return b.add(.{ .type = t, .op = .null, .min = 0, .max = 0, .nullable = true, .strings = if (t.kind == .varchar) &no_strings else null });
+    }
+
+    const no_strings: Strings = .{ .items = &.{""} };
+
+    fn bind(b: *Block, e: *const Expr) Error!NodeIndex {
+        for (b.aliases) |a| if (sql.equal(a.expr, e)) return a.node;
+        for (b.bound.items) |a| if (sql.equal(a.expr, e)) return a.node;
+        const node = if (b.grouping) |g| try b.bindGrouped(g, e) orelse try b.bindNew(e) else try b.bindNew(e);
+        if (b.aliases.len == 0) switch (e.*) {
+            .case, .call, .like, .in_list => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
+            else => {},
+        };
+        return node;
+    }
+
+    fn bindNew(b: *Block, e: *const Expr) Error!NodeIndex {
+        switch (e.*) {
+            .column => |c| {
+                const place = try b.resolve(c) orelse return b.fail("there is no column {s}", .{c.name});
+                return b.columnNode(place.relation, place.column);
+            },
+            .null => return b.nullNode(.{ .kind = .bigint }),
+            .boolean => |v| return b.boolean(v),
+            .number => |n| return b.constantNode(.{ .kind = if (n.scale == 0) .bigint else .decimal, .scale = n.scale }, n.value),
+            .double => |v| return b.constantNode(.{ .kind = .double }, @bitCast(v + 0.0)),
+            .date => |days| return b.constantNode(.{ .kind = .date }, days),
+            .string => |text| return b.textNode(text),
+            .interval => return b.fail("an interval can only be added to a date", .{}),
+            .aggregate => return b.fail("an aggregate is not allowed here", .{}),
+            .binary => |x| return b.bindBinary(x.op, x.left, x.right),
+            .not => |x| return b.negate(try b.condition(x)),
+            .is_null => |x| {
+                const arg = try b.bind(x);
+                if (b.at(arg).op == .null) return b.boolean(true);
+                if (!b.at(arg).nullable) return b.boolean(false);
+                return b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .is_null = arg }, .min = 0, .max = 1, .can_fail = b.at(arg).can_fail });
+            },
+            .between => |x| {
+                const v = try b.value(x.value);
+                return b.both(try b.compare(.ge, v, try b.value(x.low)), try b.compare(.le, v, try b.value(x.high)));
+            },
+            .case => |x| {
+                const conditions = try b.e.arena.alloc(NodeIndex, x.branches.len);
+                const values = try b.e.arena.alloc(NodeIndex, x.branches.len + 1);
+                const operand = if (x.operand) |o| try b.value(o) else null;
+                for (x.branches, conditions, values[0..x.branches.len]) |branch, *c, *v| {
+                    c.* = if (operand) |o| try b.compare(.eq, o, try b.value(branch.condition)) else try b.condition(branch.condition);
+                    v.* = try b.value(branch.value);
+                }
+                values[x.branches.len] = if (x.otherwise) |o| try b.value(o) else try b.nullNode(.{ .kind = .bigint });
+                return b.case(conditions, values);
+            },
+            .in_list => |x| return b.bindList(x.value, x.items),
+            .in_query => return b.fail("IN with a subquery is only supported as a condition of WHERE on its own", .{}),
+            .exists => return b.fail("EXISTS is only supported as a condition of WHERE on its own", .{}),
+            .scalar => |q| return b.scalar(q),
+            .like => |x| {
+                const pattern = switch (x.pattern.*) {
+                    .string => |s| s,
+                    else => return b.fail("LIKE needs a constant pattern", .{}),
+                };
+                return b.lookup(try b.value(x.value), .{ .like = pattern });
+            },
+            .cast => |x| return b.cast(try b.value(x.value), x.type),
+            .call => |x| return b.call(x.name, x.args),
+        }
+    }
+
+    /// In a query with groups, everything is a key, an aggregate, or made of these.
+    fn bindGrouped(b: *Block, g: *Grouping, e: *const Expr) Error!?NodeIndex {
+        switch (e.*) {
+            .aggregate => return try b.columnNode(0, g.keys.items.len + try g.aggregate(e)),
+            .null, .boolean, .number, .double, .date, .string, .interval, .scalar, .exists, .in_query => return null,
+            .column => |c| if (try g.block.resolve(c) == null) {
+                if (c.table == null) if (namedItem(g.items, c.name)) |item| if (!sql.equal(item, e)) return try b.bind(item);
+                return b.fail("there is no column {s}", .{c.name});
+            },
+            else => if (hasAggregate(e)) return null,
+        }
+        // Subqueries inside of `e` are looked at when its parts are bound.
+        if (hasQuery(e)) return null;
+        const node = g.block.value(e) catch |err| {
+            if (e.* == .column) return err;
+            return null;
+        };
+        for (g.keys.items, 0..) |k, i| if (k == node) return try b.columnNode(0, i);
+        if (e.* == .column) return b.fail("{s} must be in GROUP BY, or inside of an aggregate", .{e.column.name});
+        return null;
+    }
+
+    fn textNode(b: *Block, text: []const u8) Error!NodeIndex {
+        const strings = try b.e.arena.create(Strings);
+        const items = try b.e.arena.alloc([]const u8, 1);
+        items[0] = text;
+        strings.* = .{ .items = items };
+        return b.add(.{ .type = .{ .kind = .varchar }, .op = .{ .constant = 0 }, .min = 0, .max = 0, .strings = strings });
+    }
+
+    fn isNumber(t: Type) bool {
+        return t.kind == .bigint or t.kind == .decimal;
+    }
+
+    fn toDouble(b: *Block, index: NodeIndex) Error!NodeIndex {
+        const n = b.at(index);
+        if (n.type.kind == .double) return index;
+        if (n.op == .null) return b.nullNode(.{ .kind = .double });
+        if (!isNumber(n.type)) return b.fail("{s} is not a number", .{@tagName(n.type.kind)});
+        if (b.constantOf(index)) |v| {
+            const unit: f64 = @floatFromInt(table.pow10(n.type.scale));
+            return b.constantNode(.{ .kind = .double }, @bitCast(@as(f64, @floatFromInt(v)) / unit));
+        }
+        return b.add(.{ .type = .{ .kind = .double }, .op = .{ .to_double = .{ .arg = index, .scale = n.type.scale } }, .nullable = n.nullable, .can_fail = n.can_fail });
+    }
+
+    fn rescale(b: *Block, index: NodeIndex, scale: u8) Error!NodeIndex {
+        const n = b.at(index);
+        if (n.type.scale == scale) return index;
+        if (n.op == .null) return b.nullNode(.{ .kind = .decimal, .scale = scale });
+        const factor = try b.constantNode(.{ .kind = .decimal, .scale = scale - n.type.scale }, table.pow10(scale - n.type.scale));
+        return b.arith(.mul, index, factor);
+    }
+
+    /// Gives both sides the same type, so that equal values are equal integers.
+    fn unify(b: *Block, left: *NodeIndex, right: *NodeIndex) Error!void {
+        const l = b.at(left.*);
+        const r = b.at(right.*);
+        if (l.op == .null and l.type.kind != r.type.kind) left.* = try b.nullNode(r.type);
+        if (r.op == .null and l.type.kind != r.type.kind) right.* = try b.nullNode(l.type);
+        if (l.op == .null or r.op == .null) return;
+        // DuckDB reads a string as a date where a date is expected.
+        for ([_][2]*NodeIndex{ .{ left, right }, .{ right, left } }) |pair| {
+            if (b.at(pair[0].*).type.kind == .date) if (b.textOf(pair[1].*)) |text| {
+                pair[1].* = try b.constantNode(.{ .kind = .date }, table.parseDate(text) orelse return b.fail("'{s}' is not a date", .{text}));
+                return;
+            };
+        }
+        if (l.type.kind == .double or r.type.kind == .double) {
+            left.* = try b.toDouble(left.*);
+            right.* = try b.toDouble(right.*);
+        } else if (isNumber(l.type) and isNumber(r.type)) {
+            const scale = @max(l.type.scale, r.type.scale);
+            left.* = try b.rescale(left.*, scale);
+            right.* = try b.rescale(right.*, scale);
+        } else if (l.type.kind == .varchar and r.type.kind == .varchar) {
+            const a = l.strings.?;
+            const c = r.strings.?;
+            if (a == c or a.items.ptr == c.items.ptr) return;
+            var index: table.Dictionary = .empty;
+            const lookup_table = a.lookup orelse table_: {
+                for (a.items) |item| try index.put(b.e.arena, item, {});
+                break :table_ &index;
+            };
+            const codes = try b.e.arena.alloc(i32, c.items.len);
+            for (codes, c.items) |*code, item| code.* = if (lookup_table.getIndex(item)) |i| @intCast(i) else -1;
+            right.* = try b.add(.{
+                .type = r.type,
+                .op = .{ .map = .{ .arg = right.*, .codes = codes } },
+                .min = -1,
+                .max = @intCast(a.items.len),
+                .nullable = r.nullable,
+                .strings = a,
+            });
+        } else if (l.type.kind != r.type.kind)
+            return b.fail("comparing {s} with {s} is not supported", .{ @tagName(l.type.kind), @tagName(r.type.kind) });
+    }
+
+    fn bindBinary(b: *Block, op: sql.BinaryOp, left_expr: *const Expr, right_expr: *const Expr) Error!NodeIndex {
+        switch (op) {
+            .@"and" => return b.both(try b.condition(left_expr), try b.condition(right_expr)),
+            .@"or" => return b.either(try b.condition(left_expr), try b.condition(right_expr)),
+            .add, .sub => if (right_expr.* == .interval) return b.shift(try b.value(left_expr), right_expr.interval, op == .sub),
+            else => {},
+        }
+        var left = try b.value(left_expr);
+        var right = try b.value(right_expr);
+        const kind: vector.CompareOp = switch (op) {
+            .eq => .eq,
+            .ne => .ne,
+            .lt => .lt,
+            .le => .le,
+            .gt => .gt,
+            .ge => .ge,
+            .add => return b.arith(.add, left, right),
+            .sub => return b.arith(.sub, left, right),
+            .mul => return b.arith(.mul, left, right),
+            .div => {
+                left = try b.toDouble(left);
+                right = try b.toDouble(right);
+                return b.float(.div, left, right);
+            },
+            .@"and", .@"or" => unreachable,
+        };
+        return b.compare(kind, left, right);
+    }
+
+    fn compare(b: *Block, op_in: vector.CompareOp, left_in: NodeIndex, right_in: NodeIndex) Error!NodeIndex {
+        var op = op_in;
+        var left = left_in;
+        var right = right_in;
+        // A constant goes to the right, where the kernels want it.
+        if (b.constantOf(left) != null and b.constantOf(right) == null) {
+            std.mem.swap(NodeIndex, &left, &right);
+            op = switch (op) {
+                .eq, .ne => op,
+                .lt => .gt,
+                .le => .ge,
+                .gt => .lt,
+                .ge => .le,
+            };
+        }
+        if (b.at(left).type.kind == .varchar) if (b.textOf(right)) |text| {
+            if (b.textOf(left)) |other| return b.boolean(holds(op, std.mem.order(u8, other, text)));
+            const n = b.at(left);
+            if (op != .eq and op != .ne) return b.lookup(left, .{ .compare = .{ .op = op, .text = text } });
+            const code: i64 = if (n.strings.?.find(text)) |i|
+                @intCast(i)
+            else if (n.nullable or n.can_fail)
+                -1
+            else
+                return b.boolean(op == .ne);
+            right = try b.add(.{ .type = n.type, .op = .{ .constant = code }, .min = code, .max = code, .strings = n.strings });
+        };
+        // A constant with more decimals than the column is rounded, so that the column stays as it is.
+        if (b.constantOf(right)) |c| {
+            const n = b.at(left);
+            const t = b.at(right).type;
+            if (isNumber(n.type) and isNumber(t) and t.scale > n.type.scale and n.op != .null) {
+                const unit = table.pow10(t.scale - n.type.scale);
+                const between = @mod(c, unit) != 0;
+                if (!between or (op != .eq and op != .ne)) {
+                    right = try b.constantNode(n.type, @divFloor(c, unit));
+                    if (between) op = switch (op) {
+                        .lt => .le,
+                        .ge => .gt,
+                        else => op,
+                    };
+                } else if (!n.nullable and !n.can_fail) return b.boolean(op == .ne);
+            }
+        }
+        try b.unify(&left, &right);
+        const l = b.at(left);
+        const r = b.at(right);
+        if (l.op == .null or r.op == .null) return b.nullNode(.{ .kind = .boolean });
+        if (l.type.kind == .varchar and op != .eq and op != .ne)
+            return b.fail("strings of two columns can only be compared by = and <>", .{});
+        const can_fail = l.can_fail or r.can_fail;
+        const double = l.type.kind == .double;
+        if (!can_fail and !double and !l.nullable and !r.nullable) {
+            const known: ?bool = switch (op) {
+                .eq, .ne => if (l.max < r.min or l.min > r.max)
+                    op == .ne
+                else if (l.min == l.max and r.min == r.max) op == .eq else null,
+                .lt => if (l.max < r.min) true else if (l.min >= r.max) false else null,
+                .le => if (l.max <= r.min) true else if (l.min > r.max) false else null,
+                .gt => if (l.min > r.max) true else if (l.max <= r.min) false else null,
+                .ge => if (l.min >= r.max) true else if (l.max < r.min) false else null,
+            };
+            if (known) |v| return b.boolean(v);
+        }
+        return b.add(.{
+            .type = .{ .kind = .boolean },
+            .op = .{ .compare = .{ .op = op, .left = left, .right = right, .double = double } },
+            .min = 0,
+            .max = 1,
+            .can_fail = can_fail,
+            .nullable = l.nullable or r.nullable,
+        });
+    }
+
+    fn both(b: *Block, left: NodeIndex, right: NodeIndex) Error!NodeIndex {
+        return b.logic(true, left, right);
+    }
+
+    fn either(b: *Block, left: NodeIndex, right: NodeIndex) Error!NodeIndex {
+        return b.logic(false, left, right);
+    }
+
+    fn logic(b: *Block, is_and: bool, left: NodeIndex, right: NodeIndex) Error!NodeIndex {
+        const l = b.at(left);
+        const r = b.at(right);
+        // A constant side either decides or does not matter.
+        if (b.constantOf(left)) |v| if ((v != 0) == is_and) return right else if (!r.can_fail) return left;
+        if (b.constantOf(right)) |v| if ((v != 0) == is_and) return left else if (!l.can_fail) return right;
+        return b.add(.{
+            .type = .{ .kind = .boolean },
+            .op = if (is_and) .{ .both = .{ .left = left, .right = right } } else .{ .either = .{ .left = left, .right = right } },
+            .min = 0,
+            .max = 1,
+            .can_fail = l.can_fail or r.can_fail,
+            .nullable = l.nullable or r.nullable,
+        });
+    }
+
+    fn negate(b: *Block, arg: NodeIndex) Error!NodeIndex {
+        const n = b.at(arg);
+        if (b.constantOf(arg)) |v| return b.boolean(v == 0);
+        if (n.op == .null) return arg;
+        return b.add(.{ .type = n.type, .op = .{ .not = arg }, .min = 0, .max = 1, .can_fail = n.can_fail, .nullable = n.nullable });
+    }
+
+    fn float(b: *Block, op: vector.FloatOp, left: NodeIndex, right: NodeIndex) Error!NodeIndex {
+        const l = b.at(left);
+        const r = b.at(right);
+        if (l.op == .null or r.op == .null) return b.nullNode(.{ .kind = .double });
+        if (b.constantOf(left)) |x| if (b.constantOf(right)) |y| {
+            const p = vector.asDouble(x);
+            const q = vector.asDouble(y);
+            return b.constantNode(.{ .kind = .double }, @bitCast(switch (op) {
+                .add => p + q,
+                .sub => p - q,
+                .mul => p * q,
+                .div => p / q,
+            } + 0.0));
+        };
+        return b.add(.{ .type = .{ .kind = .double }, .op = .{ .float = .{ .op = op, .left = left, .right = right } }, .can_fail = l.can_fail or r.can_fail, .nullable = l.nullable or r.nullable });
+    }
+
+    fn arith(b: *Block, op: vector.ArithOp, left_in: NodeIndex, right_in: NodeIndex) Error!NodeIndex {
+        var left = left_in;
+        var right = right_in;
+        const l = b.at(left).type;
+        const r = b.at(right).type;
+        if (l.kind == .double or r.kind == .double) return b.float(switch (op) {
+            .add => .add,
+            .sub => .sub,
+            .mul => .mul,
+        }, try b.toDouble(left), try b.toDouble(right));
+        var result: Type = .{ .kind = .bigint };
+        if (l.kind == .date and op != .mul and (r.kind == .bigint or (r.kind == .date and op == .sub))) {
+            result.kind = if (r.kind == .date) .bigint else .date;
+        } else if (!isNumber(l) or !isNumber(r)) {
+            return b.fail("{s} {s} {s} is not supported", .{ @tagName(l.kind), @tagName(op), @tagName(r.kind) });
+        } else if (op == .mul) {
+            if (l.scale + r.scale > 18) return b.fail("a product with more than 18 decimals is not supported", .{});
+            result.scale = l.scale + r.scale;
+        } else {
+            result.scale = @max(l.scale, r.scale);
+            left = try b.rescale(left, result.scale);
+            right = try b.rescale(right, result.scale);
+        }
+        if (result.scale > 0) result.kind = .decimal;
+        const l_node = b.at(left);
+        const r_node = b.at(right);
+        if (l_node.op == .null or r_node.op == .null) return b.nullNode(result);
+        const l_min: i128, const l_max: i128 = .{ l_node.min, l_node.max };
+        const r_min: i128, const r_max: i128 = .{ r_node.min, r_node.max };
+        const corners = [4]i128{ l_min * r_min, l_min * r_max, l_max * r_min, l_max * r_max };
+        const min, const max = switch (op) {
+            .add => .{ l_min + r_min, l_max + r_max },
+            .sub => .{ l_min - r_max, l_max - r_min },
+            .mul => std.mem.minMax(i128, &corners),
+        };
+        const low = std.math.minInt(i64);
+        const high = std.math.maxInt(i64);
+        const checked = min < low or max > high;
+        if (b.constantOf(left) != null and b.constantOf(right) != null) {
+            if (checked) return b.fail("a constant is out of range", .{});
+            return b.constantNode(result, @intCast(min));
+        }
+        return b.add(.{
+            .type = result,
+            .op = .{ .arith = .{ .op = op, .left = left, .right = right, .checked = checked } },
+            .min = @intCast(std.math.clamp(min, low, high)),
+            .max = @intCast(std.math.clamp(max, low, high)),
+            .can_fail = checked or l_node.can_fail or r_node.can_fail,
+            .nullable = l_node.nullable or r_node.nullable,
+        });
+    }
+
+    /// Adds an interval to a date. The result stays a date.
+    fn shift(b: *Block, date: NodeIndex, by: @FieldType(Expr, "interval"), minus: bool) Error!NodeIndex {
+        const sign: i64 = if (minus) -1 else 1;
+        if (b.at(date).type.kind != .date) return b.fail("an interval can only be added to a date", .{});
+        if (by.months == 0) return b.arith(.add, date, try b.constantNode(.{ .kind = .bigint }, sign * by.days));
+        const days = b.constantOf(date) orelse return b.fail("adding months to a column is not supported yet", .{});
+        const d = table.dateFromDays(days);
+        const months = d.year * 12 + d.month - 1 + sign * by.months;
+        const year = @divFloor(months, 12);
+        if (year < 1 or year > 9999) return b.fail("the date is out of range", .{});
+        var buffer: [16]u8 = undefined;
+        var day: u8 = d.day;
+        while (true) : (day -= 1) { // the 31st becomes the last day of a shorter month
+            const text = std.fmt.bufPrint(&buffer, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u64, @intCast(year)), @as(u64, @intCast(@mod(months, 12) + 1)), day }) catch unreachable;
+            if (table.parseDate(text)) |shifted| return b.constantNode(.{ .kind = .date }, shifted);
+        }
+    }
+
+    fn cast(b: *Block, arg: NodeIndex, to: Type) Error!NodeIndex {
+        const n = b.at(arg);
+        if (n.op == .null) return b.nullNode(to);
+        if (to.kind == .double and isNumber(n.type)) return b.toDouble(arg);
+        if (to.kind == .date) if (b.textOf(arg)) |text|
+            return b.constantNode(.{ .kind = .date }, table.parseDate(text) orelse return b.fail("'{s}' is not a date", .{text}));
+        if (isNumber(to) and isNumber(n.type)) {
+            var result = arg;
+            if (to.scale >= n.type.scale) {
+                result = try b.rescale(arg, to.scale);
+            } else {
+                const divisor = table.pow10(n.type.scale - to.scale);
+                result = try b.add(.{
+                    .type = .{ .kind = to.kind, .scale = to.scale },
+                    .op = .{ .round = .{ .arg = arg, .divisor = divisor } },
+                    .min = @divFloor(n.min, divisor),
+                    .max = @divFloor(n.max, divisor) + 1,
+                    .nullable = n.nullable,
+                    .can_fail = n.can_fail,
+                });
+            }
+            const r = b.at(result);
+            const limit = if (to.kind == .decimal) table.pow10(to.precision) else if (to.bits < 64) @as(i64, 1) << @intCast(to.bits - 1) else std.math.maxInt(i64);
+            if (to.bits < 64 or to.kind == .decimal) if (r.min <= -limit or r.max >= limit)
+                return b.fail("a cast of values that may not fit is not supported yet", .{});
+            return result;
+        }
+        if (n.type.kind == to.kind) return arg;
+        return b.fail("a cast from {s} to {s} is not supported yet", .{ @tagName(n.type.kind), @tagName(to.kind) });
+    }
+
+    /// `values` has one more than `conditions`, for when none of them is true.
+    fn case(b: *Block, conditions: []const NodeIndex, values: []NodeIndex) Error!NodeIndex {
+        const arena = b.e.arena;
+
+        // All values get the same type.
+        var common: ?Type = null;
+        for (values) |v| {
+            const n = b.at(v);
+            if (n.op == .null) continue;
+            const t = common orelse {
+                common = n.type;
+                continue;
+            };
+            if (isNumber(t) and isNumber(n.type)) {
+                if (n.type.scale > t.scale) common = n.type;
+            } else if ((t.kind == .double and isNumber(n.type)) or (n.type.kind == .double and isNumber(t))) {
+                common = .{ .kind = .double };
+            } else if (t.kind != n.type.kind)
+                return b.fail("a CASE cannot give {s} and {s}", .{ @tagName(t.kind), @tagName(n.type.kind) });
+        }
+        const t = common orelse return b.nullNode(.{ .kind = .bigint });
+        var strings: ?*const Strings = null;
+        if (t.kind == .varchar) {
+            var all: table.Dictionary = .empty;
+            const merged = try arena.create(Strings);
+            for (values) |*v| {
+                const n = b.at(v.*);
+                if (n.op == .null) continue;
+                const codes = try arena.alloc(i32, n.strings.?.items.len);
+                for (codes, n.strings.?.items) |*code, item| {
+                    const entry = try all.getOrPut(arena, item);
+                    code.* = @intCast(entry.index);
+                }
+                v.* = try b.add(.{ .type = n.type, .op = .{ .map = .{ .arg = v.*, .codes = codes } }, .min = 0, .max = @intCast(all.count() -| 1), .nullable = n.nullable, .strings = merged });
+            }
+            merged.* = .{ .items = all.keys() };
+            strings = merged;
+        }
+        var node: Node = .{ .type = t, .op = undefined, .min = std.math.maxInt(i64), .max = std.math.minInt(i64), .strings = strings };
+        for (values) |*v| {
+            if (b.at(v.*).op == .null) {
+                v.* = try b.nullNode(t);
+            } else if (t.kind == .double) {
+                v.* = try b.toDouble(v.*);
+            } else if (isNumber(t)) v.* = try b.rescale(v.*, t.scale);
+            const n = b.at(v.*);
+            node.nullable = node.nullable or n.nullable;
+            node.can_fail = node.can_fail or n.can_fail;
+            node.min = @min(node.min, n.min);
+            node.max = @max(node.max, n.max);
+        }
+        const list = try arena.alloc(vector.Branch, conditions.len);
+        for (list, conditions, values[0..conditions.len]) |*to, c, v| {
+            to.* = .{ .condition = c, .value = v };
+            node.can_fail = node.can_fail or b.at(c).can_fail;
+        }
+        node.op = .{ .case = .{ .branches = list, .otherwise = values[conditions.len] } };
+        return b.add(node);
+    }
+
+    fn bindList(b: *Block, value_expr: *const Expr, items: []const *const Expr) Error!NodeIndex {
+        const v = try b.value(value_expr);
+        if (b.at(v).type.kind == .varchar and b.constantOf(v) == null and b.at(v).op != .null) texts: {
+            const texts = try b.e.arena.alloc([]const u8, items.len);
+            for (texts, items) |*t, item| t.* = if (item.* == .string) item.string else break :texts;
+            return b.lookup(v, .{ .any = texts });
+        }
+        var result = try b.boolean(false);
+        for (items) |item| result = try b.either(result, try b.compare(.eq, v, try b.value(item)));
+        return result;
+    }
+
+    fn call(b: *Block, name: []const u8, args: []const *const Expr) Error!NodeIndex {
+        const is = std.ascii.eqlIgnoreCase;
+        inline for (.{ .year, .month, .day }) |part| if (is(name, @tagName(part))) {
+            if (args.len != 1) return b.fail("{s} needs one argument", .{name});
+            const arg = try b.value(args[0]);
+            const n = b.at(arg);
+            if (n.op == .null) return b.nullNode(.{ .kind = .bigint });
+            if (n.type.kind != .date) return b.fail("{s} needs a date", .{name});
+            return b.add(.{
+                .type = .{ .kind = .bigint },
+                .op = .{ .date_part = .{ .part = part, .arg = arg } },
+                .min = if (part == .year) table.dateFromDays(n.min).year else 1,
+                .max = switch (part) {
+                    .year => table.dateFromDays(n.max).year,
+                    .month => 12,
+                    .day => 31,
+                    else => unreachable,
+                },
+                .nullable = n.nullable,
+                .can_fail = n.can_fail,
+            });
+        };
+        if (is(name, "coalesce")) {
+            if (args.len == 0) return b.fail("coalesce needs an argument", .{});
+            const conditions = try b.e.arena.alloc(NodeIndex, args.len - 1);
+            const values = try b.e.arena.alloc(NodeIndex, args.len);
+            for (values, args) |*v, arg| v.* = try b.value(arg);
+            for (conditions, values[0..conditions.len]) |*c, v| {
+                const n = b.at(v);
+                c.* = if (n.op == .null)
+                    try b.boolean(false)
+                else if (!n.nullable)
+                    try b.boolean(true)
+                else
+                    try b.negate(try b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .is_null = v }, .min = 0, .max = 1, .can_fail = n.can_fail }));
+            }
+            return b.case(conditions, values);
+        }
+        if (is(name, "substring") or is(name, "substr")) {
+            if (args.len != 2 and args.len != 3) return b.fail("substring needs two or three arguments", .{});
+            const arg = try b.value(args[0]);
+            const start = b.constantOf(try b.value(args[1]));
+            const length: ?i64 = if (args.len == 3) b.constantOf(try b.value(args[2])) else std.math.maxInt(i32);
+            const n = b.at(arg);
+            if (n.type.kind != .varchar or start == null or length == null) return b.fail("substring needs a string and constant positions", .{});
+            if (start.? < 1 or length.? < 0) return b.fail("substring from the end is not supported yet", .{});
+            var all: table.Dictionary = .empty;
+            const codes = try b.e.arena.alloc(i32, n.strings.?.items.len);
+            for (codes, n.strings.?.items) |*code, item| {
+                const entry = try all.getOrPut(b.e.arena, substring(item, @intCast(start.? - 1), @intCast(length.?)));
+                code.* = @intCast(entry.index);
+            }
+            const strings = try b.e.arena.create(Strings);
+            strings.* = .{ .items = all.keys() };
+            return b.add(.{ .type = n.type, .op = .{ .map = .{ .arg = arg, .codes = codes } }, .min = 0, .max = @intCast(all.count() -| 1), .nullable = n.nullable, .strings = strings });
+        }
+        return b.fail("the function {s} is not supported", .{name});
+    }
+
+    /// A condition on a string is decided once for each different string.
+    fn lookup(b: *Block, arg: NodeIndex, what: StringTest) Error!NodeIndex {
+        const n = b.at(arg);
+        if (n.op == .null) return b.nullNode(.{ .kind = .boolean });
+        if (n.type.kind != .varchar) return b.fail("{s} is not a string", .{@tagName(n.type.kind)});
+        const items = n.strings.?.items;
+        const bits = try b.e.arena.alloc(u64, table.bitWords(items.len));
+        const Job = struct {
+            items: []const []const u8,
+            bits: []u64,
+            what: *const StringTest,
+
+            fn work(j: *@This()) void {
+                for (j.bits, 0..) |*word, w| {
+                    word.* = 0;
+                    for (j.items[w * 64 .. @min(w * 64 + 64, j.items.len)], 0..) |item, i|
+                        word.* |= @as(u64, @intFromBool(j.what.check(item))) << @intCast(i);
+                }
+            }
+        };
+        const jobs = try b.e.arena.alloc(Job, std.math.clamp(items.len / 16384, 1, @max(b.e.threads, 1)));
+        for (jobs, 0..) |*j, i| {
+            const start = bits.len * i / jobs.len;
+            const end = bits.len * (i + 1) / jobs.len;
+            j.* = .{ .items = items[start * 64 .. @min(end * 64, items.len)], .bits = bits[start..end], .what = &what };
+        }
+        table.parallel(Job, jobs, Job.work);
+        return b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .lookup = .{ .arg = arg, .bits = bits } }, .min = 0, .max = 1, .nullable = n.nullable, .can_fail = n.can_fail });
+    }
+
+    // --- Subqueries
+
+    const Side = struct { inner: bool = false, outer: bool = false };
+
+    /// Which columns an expression of a subquery uses: its own, or those of the query around it.
+    fn sides(b: *Block, inner: *Block, e: *const Expr) Error!Side {
+        const Finder = struct {
+            outer: *Block,
+            inner: *Block,
+            side: Side = .{},
+
+            fn visit(f: *@This(), x: *const Expr) Error!void {
+                if (x.* != .column) return walk(x, f, visit);
+                if (try f.inner.resolve(x.column) != null) {
+                    f.side.inner = true;
+                } else if (try f.outer.resolve(x.column) != null) f.side.outer = true;
+            }
+        };
+        var finder: Finder = .{ .outer = b, .inner = inner };
+        try finder.visit(e);
+        return finder.side;
+    }
+
+    /// The conditions of a subquery, sorted by what they need.
+    const Correlation = struct {
+        own: ?*const Expr = null,
+        outer_keys: std.ArrayList(*const Expr) = .empty,
+        inner_keys: std.ArrayList(*const Expr) = .empty,
+        rest: std.ArrayList(*const Expr) = .empty,
+
+        fn any(c: Correlation) bool {
+            return c.outer_keys.items.len + c.rest.items.len > 0;
+        }
+    };
+
+    fn correlate(b: *Block, inner: *Block, where: ?*const Expr) Error!Correlation {
+        const arena = b.e.arena;
+        var c: Correlation = .{};
+        var list: std.ArrayList(*const Expr) = .empty;
+        if (where) |w| try conjunctsOf(arena, w, &list);
+        for (list.items) |e| {
+            if (!(try b.sides(inner, e)).outer) {
+                if (c.own) |own| {
+                    const both_ = try arena.create(Expr);
+                    both_.* = .{ .binary = .{ .op = .@"and", .left = own, .right = e } };
+                    c.own = both_;
+                } else c.own = e;
+                continue;
+            }
+            if (e.* == .binary and e.binary.op == .eq) {
+                const l = try b.sides(inner, e.binary.left);
+                const r = try b.sides(inner, e.binary.right);
+                if (!l.outer and !r.inner) {
+                    try c.inner_keys.append(arena, e.binary.left);
+                    try c.outer_keys.append(arena, e.binary.right);
+                    continue;
+                }
+                if (!l.inner and !r.outer) {
+                    try c.inner_keys.append(arena, e.binary.right);
+                    try c.outer_keys.append(arena, e.binary.left);
+                    continue;
+                }
+            }
+            try c.rest.append(arena, e);
+        }
+        return c;
+    }
+
+    /// EXISTS, or IN if there is a value, as a join.
+    fn semiJoin(b: *Block, q: *const sql.Select, in: ?*const Expr, negated: bool) Error!void {
+        const arena = b.e.arena;
+        const names = try b.e.with(q, b.names);
+        const inner = try b.e.open(q, names);
+        var c = try b.correlate(inner, q.where);
+        const plain = q.group_by.len == 0 and q.having == null and q.limit == null and q.offset == 0 and for (q.items) |item| {
+            if (item == .expr and hasAggregate(item.expr.expr)) break false;
+        } else true;
+        if (c.any() and !plain) return b.fail("a correlated subquery with groups or LIMIT is not supported yet", .{});
+        if (in != null and (q.items.len != 1 or q.items[0] != .expr)) return b.fail("the subquery of IN needs one column", .{});
+
+        var relation: Relation = .{ .name = "", .table = undefined, .kind = if (negated) .anti else .semi, .visible = false };
+        var items: std.ArrayList(sql.SelectItem) = .empty;
+        var aliases: std.ArrayList(Alias) = .empty;
+        if (!plain) {
+            relation.table = try finish(b.e, inner, q);
+        } else {
+            if (in) |v| {
+                try c.outer_keys.insert(arena, 0, v);
+                try c.inner_keys.insert(arena, 0, q.items[0].expr.expr);
+            }
+            for (c.inner_keys.items) |k| try items.append(arena, .{ .expr = .{ .expr = k, .name = "", .named = false } });
+            // The other conditions need columns of the subquery.
+            const Collector = struct {
+                inner: *Block,
+                items: *std.ArrayList(sql.SelectItem),
+                arena: Allocator,
+
+                fn visit(f: *@This(), x: *const Expr) Error!void {
+                    if (x.* != .column) return walk(x, f, visit);
+                    if (try f.inner.resolve(x.column) == null) return;
+                    for (f.items.items) |item| if (sql.equal(item.expr.expr, x)) return;
+                    try f.items.append(f.arena, .{ .expr = .{ .expr = x, .name = "", .named = false } });
+                }
+            };
+            var collector: Collector = .{ .inner = inner, .items = &items, .arena = arena };
+            for (c.rest.items) |e| try collector.visit(e);
+            if (items.items.len == 0) {
+                const one = try arena.create(Expr);
+                one.* = .{ .number = .{ .value = 1, .scale = 0 } };
+                try items.append(arena, .{ .expr = .{ .expr = one, .name = "", .named = false } });
+            }
+            const query = try arena.create(sql.Select);
+            query.* = .{ .items = items.items, .where = c.own };
+            relation.table = try b.e.query(query, names, inner);
+        }
+        if (in != null and negated) {
+            // One NULL in the list, and nothing is known to be missing from it.
+            const column = relation.table.columns[0];
+            if (c.outer_keys.items.len > 1 or c.rest.items.len > 0) {
+                if (column.valid != null) return b.fail("NOT IN with a correlated subquery that gives NULL is not supported yet", .{});
+            } else if (column.valid != null) return b.conjuncts.append(arena, try b.boolean(false));
+            if (relation.table.rows > 0) {
+                const v = try b.value(in.?);
+                if (b.at(v).nullable) try b.conjuncts.append(arena, try b.negate(try b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .is_null = v }, .min = 0, .max = 1 })));
+            }
+        }
+        const index = try b.addRelation(relation);
+        const outer_exprs = if (plain) c.outer_keys.items else if (in) |v| try arena.dupe(*const Expr, &.{v}) else &.{};
+        for (outer_exprs, 0..) |e, i| {
+            var outer = try b.value(e);
+            var own = try b.columnNode(index, i);
+            try b.unify(&outer, &own);
+            const r = &b.relations.items[index];
+            try r.outer_keys.append(arena, outer);
+            try r.inner_keys.append(arena, own);
+        }
+        for (items.items, 0..) |item, i| if (item.expr.expr.* == .column)
+            try aliases.append(arena, .{ .expr = item.expr.expr, .node = try b.columnNode(index, i) });
+        b.aliases = aliases.items;
+        defer b.aliases = &.{};
+        for (c.rest.items) |e| try b.relations.items[index].residual.append(arena, try b.condition(e));
+    }
+
+    /// A subquery that stands for one value.
+    fn scalar(b: *Block, q: *const sql.Select) Error!NodeIndex {
+        const arena = b.e.arena;
+        if (q.items.len != 1 or q.items[0] != .expr) return b.fail("a subquery that is a value needs one column", .{});
+        const names = try b.e.with(q, b.names);
+        const inner = try b.e.open(q, names);
+        const c = try b.correlate(inner, q.where);
+        if (!c.any()) {
+            const t = try finish(b.e, inner, q);
+            if (t.rows > 1) return b.fail("a subquery that is a value gave more than one row", .{});
+            const column = t.columns[0];
+            const cell: run.Cell = if (t.rows == 0) .null else run.cellOf(&column, 0);
+            return switch (cell) {
+                .null => b.nullNode(column.type),
+                .double => |v| b.constantNode(column.type, @bitCast(v)),
+                .integer => |v| if (column.strings) |s| b.textNode(s.items[@intCast(v)]) else b.constantNode(column.type, @intCast(v)),
+            };
+        }
+        const item = q.items[0].expr.expr;
+        if (b.grouping != null or c.rest.items.len > 0 or q.group_by.len > 0 or q.having != null or q.limit != null or !hasAggregate(item) or hasCount(item))
+            return b.fail("this kind of correlated subquery is not supported yet", .{});
+        // One group for each value of what the outer query compares with.
+        const items = try arena.alloc(sql.SelectItem, 1 + c.inner_keys.items.len);
+        items[0] = q.items[0];
+        for (items[1..], c.inner_keys.items) |*to, k| to.* = .{ .expr = .{ .expr = k, .name = "", .named = false } };
+        const query = try arena.create(sql.Select);
+        query.* = .{ .items = items, .where = c.own, .group_by = c.inner_keys.items };
+        const t = try b.e.query(query, names, inner);
+        const index = try b.addRelation(.{ .name = "", .table = t, .kind = .left, .visible = false });
+        for (c.outer_keys.items, 1..) |e, i| {
+            var outer = try b.value(e);
+            var own = try b.columnNode(index, i);
+            try b.unify(&outer, &own);
+            const r = &b.relations.items[index];
+            try r.outer_keys.append(arena, outer);
+            try r.inner_keys.append(arena, own);
+        }
+        return b.columnNode(index, 0);
+    }
+
+    // --- Conditions and joins
+
+    fn addWhere(b: *Block, e: *const Expr) Error!void {
+        const arena = b.e.arena;
+        var list: std.ArrayList(*const Expr) = .empty;
+        try conjunctsOf(arena, e, &list);
+        for (list.items) |c| {
+            var inner = c;
+            var negated = false;
+            while (inner.* == .not) {
+                inner = inner.not;
+                negated = !negated;
+            }
+            switch (inner.*) {
+                .exists => |q| try b.semiJoin(q, null, negated),
+                .in_query => |x| try b.semiJoin(x.query, x.value, negated),
+                .binary => |x| if (!negated and x.op == .@"or") {
+                    try b.addAlternatives(c);
+                } else try b.conjuncts.append(arena, try b.condition(c)),
+                else => try b.conjuncts.append(arena, try b.condition(c)),
+            }
+        }
+    }
+
+    /// `(a AND b) OR (a AND c)` is `a AND (b OR c)`, where `a` may be a join. And where every
+    /// alternative says something about one table, that already limits the table.
+    fn addAlternatives(b: *Block, e: *const Expr) Error!void {
+        const arena = b.e.arena;
+        var branches: std.ArrayList(*const Expr) = .empty;
+        try alternativesOf(arena, e, &branches);
+        const lists = try arena.alloc(std.ArrayList(NodeIndex), branches.items.len);
+        for (lists, branches.items) |*list, branch| {
+            list.* = .empty;
+            var parts: std.ArrayList(*const Expr) = .empty;
+            try conjunctsOf(arena, branch, &parts);
+            for (parts.items) |part| try list.append(arena, try b.condition(part));
+        }
+        for (lists[0].items) |c| {
+            for (lists[1..]) |other| {
+                if (std.mem.indexOfScalar(NodeIndex, other.items, c) == null) break;
+            } else try b.conjuncts.append(arena, c);
+        }
+        var whole = try b.boolean(false);
+        for (lists) |list| {
+            var branch = try b.boolean(true);
+            for (list.items) |c| branch = try b.both(branch, c);
+            whole = try b.either(whole, branch);
+        }
+        try b.conjuncts.append(arena, whole);
+        for (0..b.relations.items.len) |r| {
+            var derived = try b.boolean(false);
+            const complete = for (lists) |list| {
+                var branch = try b.boolean(true);
+                for (list.items) |c| if (b.uses(c) == single(r)) {
+                    branch = try b.both(branch, c);
+                };
+                if (b.constantOf(branch) != null) break false;
+                derived = try b.either(derived, branch);
+            } else true;
+            if (complete and !b.at(derived).can_fail) try b.conjuncts.append(arena, derived);
+        }
+    }
+
+    /// Decides where every condition belongs.
+    fn distribute(b: *Block) Error!void {
+        const arena = b.e.arena;
+        for (0..b.relations.items.len) |i| {
+            const on = b.relations.items[i].on orelse continue;
+            var list: std.ArrayList(*const Expr) = .empty;
+            try conjunctsOf(arena, on, &list);
+            for (list.items) |e| {
+                const node = try b.condition(e);
+                const r = &b.relations.items[i];
+                if (b.uses(node) == single(i)) {
+                    try r.filters.append(arena, node);
+                    continue;
+                }
+                if (b.at(node).op == .compare and b.at(node).op.compare.op == .eq) {
+                    const x = b.at(node).op.compare;
+                    const flipped = b.uses(x.left) == single(i);
+                    const own = if (flipped) x.left else x.right;
+                    const other = if (flipped) x.right else x.left;
+                    if (b.uses(own) == single(i) and b.uses(other) & single(i) == 0) {
+                        try r.inner_keys.append(arena, own);
+                        try r.outer_keys.append(arena, other);
+                        continue;
+                    }
+                }
+                try r.residual.append(arena, node);
+            }
+        }
+        var rest: std.ArrayList(NodeIndex) = .empty;
+        var seen: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
+        for (b.conjuncts.items) |c| {
+            if ((try seen.getOrPut(arena, c)).found_existing) continue;
+            const node = b.at(c);
+            if (b.constantOf(c)) |v| if (v != 0) continue;
+            // A condition that is always false goes where it stops everything at once.
+            const set = b.uses(c);
+            const relations = b.relations.items;
+            if (@popCount(set) == 1 and relations[@ctz(set)].kind == .inner) {
+                try relations[@ctz(set)].filters.append(arena, c);
+                continue;
+            }
+            if (node.op == .compare and node.op.compare.op == .eq) {
+                const x = node.op.compare;
+                const l = b.uses(x.left);
+                const r = b.uses(x.right);
+                if (@popCount(l) == 1 and @popCount(r) == 1 and l != r and
+                    relations[@ctz(l)].kind == .inner and relations[@ctz(r)].kind == .inner)
+                {
+                    try b.edges.append(arena, .{ .a = @ctz(l), .b = @ctz(r), .a_key = x.left, .b_key = x.right });
+                    continue;
+                }
+            }
+            try rest.append(arena, c);
+        }
+        b.conjuncts = rest;
+    }
+
+    /// Whether some rows of `child` can have the same keys. A guess from the ranges of the keys.
+    fn repeats(b: *const Block, child: usize, parent: usize) ?bool {
+        var range: u128 = 1;
+        var any = false;
+        for (b.edges.items) |e| {
+            const key = if (e.a == child and e.b == parent) e.a_key else if (e.b == child and e.a == parent) e.b_key else continue;
+            any = true;
+            const n = b.at(key);
+            range *|= @as(u128, @intCast(@as(i128, n.max) - n.min + 1));
+        }
+        return if (any) range * 10 < @as(u128, b.relations.items[child].table.rows) * 9 else null;
+    }
+
+    fn attach(b: *Block, child: usize, parent: usize) Allocator.Error!void {
+        const relations = b.relations.items;
+        relations[child].attached = true;
+        relations[child].parent = parent;
+        try relations[parent].children.append(b.e.arena, child);
+        if (relations[child].kind != .inner) return;
+        for (b.edges.items) |*e| {
+            const flipped = e.a == parent and e.b == child;
+            if (!flipped and !(e.b == parent and e.a == child)) continue;
+            try relations[child].inner_keys.append(b.e.arena, if (flipped) e.b_key else e.a_key);
+            try relations[child].outer_keys.append(b.e.arena, if (flipped) e.a_key else e.b_key);
+            e.used = true;
+        }
+    }
+
+    /// Makes a tree of the joins. Its root is the largest table, which is scanned, while join
+    /// tables are built from the others.
+    fn arrange(b: *Block) Error!usize {
+        const relations = b.relations.items;
+        var root: ?usize = null;
+        for (relations, 0..) |r, i| {
+            if (r.kind == .inner and (root == null or r.table.rows > relations[root.?].table.rows)) root = i;
+        }
+        const top = root.?;
+        relations[top].attached = true;
+        var order: std.ArrayList(usize) = .empty;
+        try order.append(b.e.arena, top);
+        // First the joins that find at most one row, and only then the others.
+        var allow_repeats = false;
+        while (true) {
+            var grown = false;
+            var k: usize = 0;
+            while (k < order.items.len) : (k += 1) for (relations, 0..) |r, i| {
+                if (r.attached or r.kind != .inner) continue;
+                const repeated = b.repeats(i, order.items[k]) orelse continue;
+                if (repeated and !allow_repeats) continue;
+                try b.attach(i, order.items[k]);
+                try order.append(b.e.arena, i);
+                grown = true;
+                allow_repeats = false;
+            };
+            if (grown) continue;
+            if (!allow_repeats) {
+                allow_repeats = true;
+                continue;
+            }
+            // Whatever is left has no condition with the rest.
+            const other = for (relations, 0..) |r, i| {
+                if (!r.attached and r.kind == .inner) break i;
+            } else break;
+            try b.attach(other, top);
+            try order.append(b.e.arena, other);
+            allow_repeats = false;
+        }
+        for (b.edges.items) |e| if (!e.used) try b.conjuncts.append(b.e.arena, try b.compare(.eq, e.a_key, e.b_key));
+        for (relations, 0..) |*r, i| if (r.kind != .inner) {
+            // Next to the one table that it needs, or else at the end.
+            var needs: Set = 0;
+            for (r.outer_keys.items) |k| needs |= b.uses(k);
+            for (r.residual.items) |c| needs |= b.uses(c) & ~single(i);
+            const near = @popCount(needs) == 1 and relations[@ctz(needs)].kind == .inner;
+            try b.attach(i, if (near) @ctz(needs) else top);
+        };
+        return top;
+    }
+
+    /// The relations that are in the rows of a pipeline that starts with `r`.
+    fn subtree(b: *const Block, r: usize) Set {
+        var set = single(r);
+        for (b.relations.items[r].children.items) |c| switch (b.relations.items[c].kind) {
+            .inner, .left => set |= b.subtree(c),
+            .semi, .anti => {},
+        };
+        return set;
+    }
+
+    const Joined = struct { child: usize, table: *run.JoinTable, share: f64 };
+
+    /// Runs the pipeline that starts with `root`, after everything that it joins with.
+    fn runTree(b: *Block, root: usize, sink: run.Sink) Error![]run.Worker {
+        const e = b.e;
+        const arena = e.arena;
+        const r = &b.relations.items[root];
+        const joins = try arena.alloc(Joined, r.children.items.len);
+        for (joins, r.children.items) |*j, c| {
+            const child = b.relations.items[c];
+            const relations = try b.members(b.subtree(c));
+            const workers = try b.runTree(c, .{ .build = .{ .keys = child.inner_keys.items, .relations = relations } });
+            defer run.free(workers);
+            j.* = .{ .child = c, .table = try run.joinTable(arena, workers, relations, child.inner_keys.items.len), .share = 0 };
+            const rows: f64 = @floatFromInt(j.table.rows);
+            const all: f64 = @floatFromInt(@max(child.table.rows, 1));
+            j.share = switch (child.kind) {
+                .inner => if (j.table.unique) rows / all else 1 + rows / all,
+                .semi => share: {
+                    if (child.inner_keys.items.len != 1) break :share 0.9;
+                    const outer = b.at(child.outer_keys.items[0]);
+                    break :share @min(rows / (@as(f64, @floatFromInt(outer.max)) - @as(f64, @floatFromInt(outer.min)) + 1), 0.9);
+                },
+                .anti => 0.95,
+                .left => 1,
+            };
+        }
+        // Joins that keep few rows come first. Those that need columns of others wait for them.
+        std.mem.sort(Joined, joins, {}, struct {
+            fn f(_: void, x: Joined, y: Joined) bool {
+                return x.share < y.share;
+            }
+        }.f);
+
+        var steps: std.ArrayList(run.Step) = .empty;
+        var have = single(root);
+        // The relation that is scanned becomes number 0 of the pipeline.
+        const runtime = try arena.alloc(vector.Relation, b.relations.items.len);
+        for (runtime, b.relations.items) |*to, from| to.* = .{ .columns = from.table.columns, .rows = from.table.rows, .optional = from.kind == .left };
+        runtime[root].optional = false;
+        std.mem.swap(vector.Relation, &runtime[0], &runtime[root]);
+        const nodes = try arena.dupe(Node, b.nodes.items);
+        for (nodes) |*n| if (n.op == .column) {
+            n.op.column.relation = swapped(n.op.column.relation, root);
+        };
+
+        var rows = r.table.rows;
+        var filter = try b.boolean(true);
+        for (r.filters.items) |f| filter = try b.both(filter, f);
+        var late: std.ArrayList(NodeIndex) = .empty;
+        // Conditions of WHERE say nothing about what a left join or a subquery looks for.
+        if (r.kind == .inner) for (b.conjuncts.items) |c| {
+            if (b.uses(c) & ~have == 0) filter = try b.both(filter, c) else try late.append(arena, c);
+        };
+        var stages: std.ArrayList(struct { filter: ?NodeIndex = null, probe: ?run.Probe = null, live: Set }) = .empty;
+        if (b.constantOf(filter)) |v| {
+            if (v == 0) rows = 0;
+        } else if (b.at(filter).op == .null) {
+            rows = 0;
+        } else try stages.append(arena, .{ .filter = filter, .live = have });
+
+        const done = try arena.alloc(bool, joins.len);
+        @memset(done, false);
+        for (0..joins.len) |_| {
+            const next = for (joins, done, 0..) |j, d, i| {
+                if (d) continue;
+                const child = b.relations.items[j.child];
+                var needs: Set = 0;
+                for (child.outer_keys.items) |k| needs |= b.uses(k);
+                for (child.residual.items) |c| needs |= b.uses(c) & ~single(j.child);
+                if (needs & ~have == 0) break i;
+            } else return b.fail("these joins depend on each other in a way that is not supported yet", .{});
+            done[next] = true;
+            const j = joins[next];
+            const child = b.relations.items[j.child];
+            var residual: ?NodeIndex = null;
+            for (child.residual.items) |c| residual = if (residual) |x| try b.both(x, c) else c;
+            try stages.append(arena, .{
+                .probe = .{ .table = j.table, .keys = child.outer_keys.items, .kind = child.kind, .residual = residual },
+                .live = have,
+            });
+            if (child.kind == .inner or child.kind == .left) have |= b.subtree(j.child);
+            var k: usize = 0;
+            while (k < late.items.len) {
+                if (b.uses(late.items[k]) & ~have == 0) {
+                    const c = late.swapRemove(k);
+                    try stages.append(arena, .{ .filter = c, .live = have });
+                } else k += 1;
+            }
+        }
+        for (joins) |j| {
+            const numbers = try arena.dupe(u32, j.table.relations);
+            for (numbers) |*n| n.* = swapped(n.*, root);
+            j.table.relations = numbers;
+        }
+        for (stages.items) |s| {
+            const live = try b.members(s.live);
+            for (live) |*n| n.* = swapped(n.*, root);
+            try steps.append(arena, .{ .what = if (s.filter) |f| .{ .filter = f } else .{ .probe = s.probe.? }, .live = live });
+        }
+        // Binding conditions together may have added nodes.
+        var final: std.ArrayList(Node) = .empty;
+        try final.appendSlice(arena, nodes);
+        for (b.nodes.items[nodes.len..]) |n| {
+            var node = n;
+            if (node.op == .column) node.op.column.relation = swapped(node.op.column.relation, root);
+            try final.append(arena, node);
+        }
+        var target = sink;
+        if (target == .build) {
+            const numbers = try arena.dupe(u32, target.build.relations);
+            for (numbers) |*n| n.* = swapped(n.*, root);
+            target.build.relations = numbers;
+        }
+        const p = try arena.create(run.Pipeline);
+        p.* = .{ .nodes = final.items, .relations = runtime, .rows = rows, .steps = steps.items, .sink = target };
+        // Conditions that this pipeline checks need no other place.
+        if (r.kind == .inner) {
+            b.conjuncts.clearRetainingCapacity();
+            b.conjuncts.appendSliceAssumeCapacity(late.items);
+        }
+        return run.execute(e.gpa, arena, p, e.threads, e.diag);
+    }
+
+    fn swapped(relation: u32, root: usize) u32 {
+        if (relation == root) return 0;
+        return if (relation == 0) @intCast(root) else relation;
+    }
+
+    fn members(b: *const Block, set: Set) Allocator.Error![]u32 {
+        const list = try b.e.arena.alloc(u32, @popCount(set));
+        var rest = set;
+        for (list) |*r| {
+            r.* = @ctz(rest);
+            rest &= rest - 1;
+        }
+        return list;
+    }
+
+    fn runAll(b: *Block, sink: run.Sink) Error![]run.Worker {
+        try b.distribute();
+        return b.runTree(try b.arrange(), sink);
+    }
+
+    /// Runs the block and gives the values of some nodes as a table.
+    fn collect(b: *Block, nodes: []const NodeIndex, names: []const []const u8) Error!*const Table {
+        const arena = b.e.arena;
+        const infos = try arena.alloc(run.ColumnInfo, nodes.len);
+        for (infos, nodes, names) |*info, node, name| info.* = .{ .name = name, .type = b.at(node).type, .strings = b.at(node).strings };
+
+        // Columns of one table without conditions are there already.
+        if (b.relations.items.len == 1 and b.conjuncts.items.len == 0) view: {
+            const t = b.relations.items[0].table;
+            const columns = try arena.alloc(table.Column, nodes.len);
+            for (columns, nodes, names) |*c, node, name| {
+                if (b.at(node).op != .column) break :view;
+                c.* = t.columns[b.at(node).op.column.index];
+                c.name = name;
+            }
+            const view = try arena.create(Table);
+            view.* = .{ .name = "", .columns = columns, .rows = t.rows };
+            return view;
+        }
+        const workers = try b.runAll(.{ .collect = nodes });
+        defer run.free(workers);
+        var chunks: std.ArrayList(run.Chunk) = .empty;
+        for (workers) |w| try chunks.appendSlice(arena, w.chunks.items);
+        std.mem.sort(run.Chunk, chunks.items, {}, struct {
+            fn f(_: void, x: run.Chunk, y: run.Chunk) bool {
+                return x.order < y.order;
+            }
+        }.f);
+        return run.tableOf(arena, chunks.items, infos, b.e.threads);
+    }
+};
+
+const StringTest = union(enum) {
+    compare: struct { op: vector.CompareOp, text: []const u8 },
+    like: []const u8,
+    any: []const []const u8,
+
+    fn check(t: *const StringTest, item: []const u8) bool {
+        switch (t.*) {
+            .compare => |c| return holds(c.op, std.mem.order(u8, item, c.text)),
+            .like => |pattern| return like(item, pattern),
+            .any => |texts| {
+                for (texts) |text| if (std.mem.eql(u8, item, text)) return true;
+                return false;
+            },
+        }
+    }
+};
+
+fn holds(op: vector.CompareOp, order: std.math.Order) bool {
+    return switch (op) {
+        .eq => order == .eq,
+        .ne => order != .eq,
+        .lt => order == .lt,
+        .le => order != .gt,
+        .gt => order == .gt,
+        .ge => order != .lt,
+    };
+}
+
+fn characterLength(first: u8) usize {
+    return std.unicode.utf8ByteSequenceLength(first) catch 1;
+}
+
+/// `%` stands for any text, and `_` for one character.
+pub fn like(text: []const u8, pattern: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, pattern, '_') == null) {
+        var parts = std.mem.splitScalar(u8, pattern, '%');
+        const first = parts.next().?;
+        if (!std.mem.startsWith(u8, text, first)) return false;
+        var at = first.len;
+        while (parts.next()) |part| {
+            if (parts.peek() == null) return text.len - at >= part.len and std.mem.endsWith(u8, text, part);
+            at = (std.mem.indexOfPos(u8, text, at, part) orelse return false) + part.len;
+        }
+        return at == text.len; // no % at all
+    }
+    var t: usize = 0;
+    var p: usize = 0;
+    var star: ?usize = null; // where the pattern goes on after the last %
+    var from: usize = 0;
+    while (t < text.len) {
+        if (p < pattern.len and pattern[p] == '%') {
+            p += 1;
+            star = p;
+            from = t;
+        } else if (p < pattern.len and pattern[p] == '_') {
+            t = @min(t + characterLength(text[t]), text.len);
+            p += 1;
+        } else if (p < pattern.len and pattern[p] == text[t]) {
+            t += 1;
+            p += 1;
+        } else if (star) |s| {
+            from = @min(from + characterLength(text[from]), text.len);
+            t = from;
+            p = s;
+        } else return false;
+    }
+    while (p < pattern.len and pattern[p] == '%') p += 1;
+    return p == pattern.len;
+}
+
+/// Counts characters, not bytes.
+fn substring(text: []const u8, start: usize, length: usize) []const u8 {
+    var i: usize = 0;
+    for (0..start) |_| {
+        if (i >= text.len) break;
+        i = @min(i + characterLength(text[i]), text.len);
+    }
+    const from = i;
+    for (0..length) |_| {
+        if (i >= text.len) break;
+        i = @min(i + characterLength(text[i]), text.len);
+    }
+    return text[from..i];
+}
+
+fn conjunctsOf(arena: Allocator, e: *const Expr, list: *std.ArrayList(*const Expr)) Allocator.Error!void {
+    if (e.* == .binary and e.binary.op == .@"and") {
+        try conjunctsOf(arena, e.binary.left, list);
+        try conjunctsOf(arena, e.binary.right, list);
+    } else try list.append(arena, e);
+}
+
+fn alternativesOf(arena: Allocator, e: *const Expr, list: *std.ArrayList(*const Expr)) Allocator.Error!void {
+    if (e.* == .binary and e.binary.op == .@"or") {
+        try alternativesOf(arena, e.binary.left, list);
+        try alternativesOf(arena, e.binary.right, list);
+    } else try list.append(arena, e);
+}
+
+fn hasQuery(e: *const Expr) bool {
+    var finder: struct {
+        found: bool = false,
+        fn visit(s: *@This(), x: *const Expr) Error!void {
+            switch (x.*) {
+                .exists, .scalar, .in_query => s.found = true,
+                else => try walk(x, s, visit),
+            }
+        }
+    } = .{};
+    finder.visit(e) catch {};
+    return finder.found;
+}
+
+fn hasCount(e: *const Expr) bool {
+    var finder: struct {
+        found: bool = false,
+        fn visit(s: *@This(), x: *const Expr) Error!void {
+            if (x.* == .aggregate and x.aggregate.func == .count) s.found = true;
+            try walk(x, s, visit);
+        }
+    } = .{};
+    finder.visit(e) catch {};
+    return finder.found;
+}
+
+fn namedItem(items: []const sql.SelectItem, name: []const u8) ?*const Expr {
+    for (items) |item| if (item == .expr and item.expr.named and std.ascii.eqlIgnoreCase(item.expr.name, name)) return item.expr.expr;
+    return null;
+}
+
+/// Everything after FROM.
+fn finish(e: *Engine, b: *const Block, q: *const sql.Select) Error!*const Table {
+    const arena = e.arena;
+    const block = @constCast(b);
+    for (block.on.items) |on| try block.addWhere(on);
+    if (q.where) |w| {
+        if (hasAggregate(w)) return e.diag.fail("an aggregate is not allowed in WHERE", .{});
+        try block.addWhere(w);
+    }
+
+    // `*` becomes the columns it stands for.
+    var items: std.ArrayList(sql.SelectItem) = .empty;
+    for (q.items) |item| switch (item) {
+        .expr => try items.append(arena, item),
+        .star => |only| {
+            const before = items.items.len;
+            for (block.relations.items) |r| {
+                if (!r.visible or (only != null and !std.ascii.eqlIgnoreCase(only.?, r.name))) continue;
+                for (r.table.columns) |c| {
+                    const column = try arena.create(Expr);
+                    column.* = .{ .column = .{ .table = r.name, .name = c.name } };
+                    try items.append(arena, .{ .expr = .{ .expr = column, .name = c.name, .named = false } });
+                }
+            }
+            if (items.items.len == before) return e.diag.fail("there are no columns for *", .{});
+        },
+    };
+
+    // ORDER BY can name a column of the result, count it, or be an expression.
+    const visible = items.items.len;
+    const order = try arena.alloc(run.OrderKey, q.order_by.len);
+    for (q.order_by, order) |o, *key| {
+        const index: usize = find: {
+            if (o.expr.* == .number and o.expr.number.scale == 0) {
+                const n = o.expr.number.value;
+                if (n < 1 or n > visible) return e.diag.fail("ORDER BY {d} is out of range", .{n});
+                break :find @intCast(n - 1);
+            }
+            if (o.expr.* == .column and o.expr.column.table == null) for (items.items[0..visible], 0..) |item, i|
+                if (std.ascii.eqlIgnoreCase(item.expr.name, o.expr.column.name)) break :find i;
+            for (items.items, 0..) |item, i| if (sql.equal(item.expr.expr, o.expr)) break :find i;
+            if (q.distinct) return e.diag.fail("with DISTINCT, ORDER BY must be in the SELECT list", .{});
+            try items.append(arena, .{ .expr = .{ .expr = o.expr, .name = "", .named = false } });
+            break :find items.items.len - 1;
+        };
+        key.* = .{ .column = index, .descending = o.descending, .nulls_first = o.nulls_first };
+    }
+
+    var grouped = q.group_by.len > 0 or q.having != null;
+    for (items.items) |item| grouped = grouped or hasAggregate(item.expr.expr);
+    const names = try arena.alloc([]const u8, items.items.len);
+    for (names, items.items) |*name, item| name.* = item.expr.name;
+    const nodes = try arena.alloc(NodeIndex, items.items.len);
+    var result: *const Table = undefined;
+    if (grouped) {
+        result = try group(e, block, q, items.items, order, nodes, names);
+    } else {
+        for (nodes, items.items) |*node, item| node.* = try block.value(item.expr.expr);
+        result = try block.collect(nodes, names);
+    }
+    if (q.distinct) result = try distinct(e, result);
+    if (order.len > 0 or q.limit != null or q.offset > 0) result = try run.sort(e.gpa, arena, result, order, q.offset, q.limit);
+    if (visible < items.items.len) {
+        const less = try arena.create(Table);
+        less.* = .{ .name = "", .columns = result.columns[0..visible], .rows = result.rows };
+        return less;
+    }
+    return result;
+}
+
+fn group(
+    e: *Engine,
+    block: *Block,
+    q: *const sql.Select,
+    items: []const sql.SelectItem,
+    order: []const run.OrderKey,
+    nodes: []NodeIndex,
+    names: []const []const u8,
+) Error!*const Table {
+    const arena = e.arena;
+    var g: Grouping = .{ .block = block, .items = items };
+    for (q.group_by) |key| {
+        var expr = key;
+        if (key.* == .number and key.number.scale == 0) {
+            const n = key.number.value;
+            if (n < 1 or n > items.len) return e.diag.fail("GROUP BY {d} is out of range", .{n});
+            expr = items[@intCast(n - 1)].expr.expr;
+        } else if (key.* == .column and key.column.table == null and try block.resolve(key.column) == null)
+            expr = namedItem(items, key.column.name) orelse key;
+        if (hasAggregate(expr)) return e.diag.fail("an aggregate is not allowed in GROUP BY", .{});
+        try g.key(try block.value(expr));
+    }
+    if (g.keys.items.len > run.max_keys) return e.diag.fail("GROUP BY supports up to {d} columns", .{run.max_keys});
+    for (items) |item| try g.collect(item.expr.expr);
+    if (q.having) |h| try g.collect(h);
+
+    // If the order follows from keys and aggregates, only the first groups are needed.
+    var early: std.ArrayList(run.OrderKey) = .empty;
+    const limited = q.limit != null and q.having == null and !q.distinct and for (order) |key| {
+        const expr = items[key.column].expr.expr;
+        const column = if (expr.* == .aggregate)
+            g.keys.items.len + try g.aggregate(expr)
+        else if (hasAggregate(expr) or hasQuery(expr))
+            break false
+        else
+            std.mem.indexOfScalar(NodeIndex, g.keys.items, try block.value(expr)) orelse break false;
+        try early.append(arena, .{ .column = column, .descending = key.descending, .nulls_first = key.nulls_first });
+    } else true;
+    const t = try groups(e, block, &g, early.items, if (limited) q.limit.? +| q.offset else null);
+
+    const after = try arena.create(Block);
+    after.* = .{ .e = e, .names = block.names, .grouping = &g };
+    _ = try after.addRelation(.{ .name = "", .table = t, .kind = .inner });
+    const aggregates = g.aggregates.items.len;
+    if (q.having) |h| try after.addWhere(h);
+    for (nodes, items) |*node, item| node.* = try after.value(item.expr.expr);
+    if (g.aggregates.items.len != aggregates) return e.diag.fail("this aggregate is not supported here", .{});
+    return after.collect(nodes, names);
+}
+
+/// Groups the rows of a block: a table of the keys, then the aggregates.
+fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, limit: ?usize) Error!*const Table {
+    const arena = e.arena;
+    const distinct_arg: ?NodeIndex = for (g.aggregates.items) |a| {
+        if (a.distinct) break a.arg;
+    } else null;
+    if (distinct_arg) |arg| {
+        for (g.aggregates.items) |a| if (!a.distinct or a.arg != arg)
+            return e.diag.fail("DISTINCT in an aggregate next to other aggregates is not supported yet", .{});
+        // First without repeated values, and then the groups.
+        const keys = try arena.alloc(NodeIndex, g.keys.items.len + 1);
+        @memcpy(keys[0..g.keys.items.len], g.keys.items);
+        keys[g.keys.items.len] = arg;
+        const once = try grouped_(e, block, keys, &.{}, &.{}, null);
+        const next = try arena.create(Block);
+        next.* = .{ .e = e, .names = null };
+        _ = try next.addRelation(.{ .name = "", .table = once, .kind = .inner });
+        const outer = try arena.alloc(NodeIndex, g.keys.items.len);
+        for (outer, 0..) |*k, i| k.* = try next.columnNode(0, i);
+        const list = try arena.dupe(Grouping.Item, g.aggregates.items);
+        for (list) |*a| a.* = .{ .func = a.func, .arg = try next.columnNode(0, outer.len), .distinct = false };
+        return grouped_(e, next, outer, list, order, limit);
+    }
+    return grouped_(e, block, g.keys.items, g.aggregates.items, order, limit);
+}
+
+fn grouped_(e: *Engine, block: *Block, keys: []const NodeIndex, aggregates: []const Grouping.Item, order: []const run.OrderKey, limit: ?usize) Error!*const Table {
+    const arena = e.arena;
+    var rows: u128 = 1;
+    for (block.relations.items) |r| if (r.kind == .inner or r.kind == .left) {
+        rows *|= @max(r.table.rows, 1);
+    };
+    const plan = try arena.create(run.GroupPlan);
+    const plan_keys = try arena.alloc(run.Key, keys.len);
+    const columns = try arena.alloc(run.GroupColumn, keys.len + aggregates.len);
+    for (plan_keys, columns[0..keys.len], keys, 0..) |*key, *c, node, i| {
+        const n = block.at(node);
+        key.* = .{ .node = node, .min = n.min, .nullable = n.nullable };
+        c.* = .{ .info = .{ .name = "", .type = n.type, .strings = n.strings }, .source = .{ .key = i } };
+    }
+    const whole = block.relations.items.len == 1 and block.conjuncts.items.len == 0 and keys.len == 0 and block.relations.items[0].table.rows > 0;
+    var states: std.ArrayList(run.State) = .empty;
+    for (aggregates, columns[keys.len..]) |a, *c| {
+        var result: run.Aggregate = .{ .func = a.func };
+        var info: run.ColumnInfo = .{ .name = "", .type = .{ .kind = .bigint } };
+        if (a.arg) |given| {
+            var arg = given;
+            var n = block.at(arg);
+            if (n.nullable) result.count = try addState(arena, &states, .{ .kind = .count, .arg = arg });
+            if (a.func != .count) {
+                if (a.func == .min or a.func == .max) {
+                    if (n.type.kind == .varchar) {
+                        arg = try sorted(block, arg);
+                        n = block.at(arg);
+                    }
+                    if (whole and n.op == .column and !n.nullable and n.type.kind != .double) result.known = if (a.func == .min) n.min else n.max;
+                } else if (!Block.isNumber(n.type) and n.type.kind != .double)
+                    return e.diag.fail("{s} of {s} is not supported", .{ @tagName(a.func), @tagName(n.type.kind) });
+                info.type = n.type;
+                info.strings = n.strings;
+                result.scale = n.type.scale;
+                if (a.func == .avg) info.type = .{ .kind = .double };
+                const double = n.type.kind == .double;
+                const largest: u128 = @max(@abs(n.min), @abs(n.max));
+                if (result.known == null) result.state = try addState(arena, &states, .{ .arg = arg, .kind = switch (a.func) {
+                    .count => unreachable,
+                    .min => if (double) .min_double else .min,
+                    .max => if (double) .max_double else .max,
+                    .sum, .avg => if (double) .sum_double else if (largest *| rows <= std.math.maxInt(i64)) .sum64 else .sum128,
+                } });
+            }
+        }
+        c.* = .{ .info = info, .source = .{ .aggregate = result } };
+    }
+    plan.* = .{ .keys = plan_keys, .states = states.items };
+    try block.distribute();
+    const root = try block.arrange();
+    const base = block.relations.items[root].table;
+    const clustered = keys.len > 0 and block.at(keys[0]).op == .column and block.at(keys[0]).op.column.relation == root and
+        isClustered(base.columns[block.at(keys[0]).op.column.index], base.rows);
+    plan.arrange(block.nodes.items, base.rows, clustered);
+    const workers = try block.runTree(root, .{ .groups = plan });
+    defer run.free(workers);
+    return run.groupTable(e.gpa, arena, workers, plan, columns, order, limit, e.threads, e.diag);
+}
+
+/// sum(x) and avg(x) share a state.
+fn addState(arena: Allocator, states: *std.ArrayList(run.State), state: run.State) Allocator.Error!usize {
+    for (states.items, 0..) |other, i| if (std.meta.eql(other, state)) return i;
+    try states.append(arena, state);
+    return states.items.len - 1;
+}
+
+/// The same strings, with codes in alphabetical order.
+fn sorted(block: *Block, arg: NodeIndex) Error!NodeIndex {
+    const arena = block.e.arena;
+    const n = block.at(arg);
+    if (n.op == .null) return arg;
+    const items = n.strings.?.items;
+    const order = try arena.alloc(u32, items.len);
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    std.mem.sortUnstable(u32, order, items, struct {
+        fn f(all: []const []const u8, x: u32, y: u32) bool {
+            return std.mem.order(u8, all[x], all[y]) == .lt;
+        }
+    }.f);
+    const codes = try arena.alloc(i32, items.len);
+    const list = try arena.alloc([]const u8, items.len);
+    for (order, 0..) |from, to| {
+        codes[from] = @intCast(to);
+        list[to] = items[from];
+    }
+    const strings = try arena.create(Strings);
+    strings.* = .{ .items = list };
+    return block.add(.{ .type = n.type, .op = .{ .map = .{ .arg = arg, .codes = codes } }, .min = 0, .max = @intCast(items.len -| 1), .nullable = n.nullable, .strings = strings });
+}
+
+fn distinct(e: *Engine, t: *const Table) Error!*const Table {
+    const block = try e.arena.create(Block);
+    block.* = .{ .e = e, .names = null };
+    _ = try block.addRelation(.{ .name = "", .table = t, .kind = .inner });
+    if (t.columns.len > run.max_keys) return e.diag.fail("DISTINCT supports up to {d} columns", .{run.max_keys});
+    const keys = try e.arena.alloc(NodeIndex, t.columns.len);
+    for (keys, 0..) |*k, i| k.* = try block.columnNode(0, i);
+    const result = try grouped_(e, block, keys, &.{}, &.{}, null);
+    const names = try e.arena.alloc([]const u8, t.columns.len);
+    for (names, t.columns) |*name, c| name.* = c.name;
+    return e.rename(result, names);
+}
+
+/// Whether rows that are close to each other have close values, judged by some samples.
+fn isClustered(c: table.Column, rows: usize) bool {
+    const samples = 16;
+    const size = vector.vector_size;
+    if (rows < samples * size) return false;
+    var clustered: usize = 0;
+    for (0..samples) |i| {
+        const base = (rows - size) / (samples - 1) * i;
+        switch (c.values) {
+            inline else => |items| {
+                const min, const max = std.mem.minMax(std.meta.Elem(@TypeOf(items)), items[base..][0..size]);
+                clustered += @intFromBool((@as(i128, max) - min) * 64 <= @as(i128, c.max) - c.min);
+            },
+        }
+    }
+    return clustered >= samples - 2;
+}
