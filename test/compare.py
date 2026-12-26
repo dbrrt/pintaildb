@@ -251,6 +251,16 @@ SELECT stddev(b), stddev_samp(p), stddev_pop(x), variance(a), var_samp(b), var_p
 SELECT a, stddev(p), var_pop(b), stddev_pop(id), variance(b) FROM t GROUP BY a
 SELECT id, stddev(b), var_pop(b) FROM t GROUP BY id
 SELECT id % 9999, stddev(id), var_pop(id) FROM w GROUP BY id % 9999
+SELECT t.id, w.id, w.k FROM t LEFT JOIN w ON w.id = t.id * 211 AND w.id < 50000
+SELECT t.id, t.a, w.k FROM t LEFT JOIN w ON w.id % 7 = t.a AND w.id / 7 = t.id
+SELECT t.id, count(w.id), max(w.k) FROM t JOIN w ON w.id % 1000 = t.id AND length(w.k) = t.a GROUP BY t.id
+SELECT t.id FROM t WHERE t.a NOT IN (SELECT CASE WHEN id > 5 THEN id END FROM w)
+SELECT t.id FROM t WHERE t.a NOT IN (SELECT id FROM w WHERE id > 3)
+SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.id = t.a AND w.id % 5 = t.b)
+SELECT t.id, w.id FROM t FULL JOIN w ON w.id = t.a AND w.id = t.b WHERE w.id IS NULL OR w.id < 20
+SELECT w.id, t.id FROM w RIGHT JOIN t ON w.id = t.b
+SELECT id % 30000, id % 3, count(*), avg(id), min(k), sum(CASE WHEN id % 5 = 0 THEN id END), avg(CASE WHEN id % 4 = 0 THEN id / 2.0 END) FROM w GROUP BY 1, 2
+SELECT k, CASE WHEN id % 3 > 0 THEN id % 2 END, max(CASE WHEN id % 3 = 0 THEN id END), sum(id * 1000000000000), max(id / 4.0) FROM w GROUP BY 1, 2
 SELECT stddev(b), var_pop(b) FROM t WHERE a > 100
 SELECT bool_and(ok), bool_or(ok) FROM t
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.q > 2) OR s = 'a'

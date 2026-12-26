@@ -677,9 +677,13 @@ pub fn tableOf(arena: Allocator, chunks: []const Chunk, infos: []const ColumnInf
         const bits = try arena.alloc(u64, table.bitWords(rows));
         @memset(bits, std.math.maxInt(u64));
         var any = false;
-        for (chunks, offsets) |chunk, offset| if (chunk.valid[k]) |valid| for (0..chunk.n) |i| if (!vector.bit(valid, i)) {
-            table.clearBit(bits, offset + i);
-            any = true;
+        for (chunks, offsets) |chunk, offset| if (chunk.valid[k]) |valid| for (valid[0..table.bitWords(chunk.n)], 0..) |word, w| {
+            var missing = ~word;
+            if (chunk.n - w * 64 < 64) missing &= (@as(u64, 1) << @intCast(chunk.n - w * 64)) - 1;
+            while (missing != 0) : (missing &= missing - 1) {
+                table.clearBit(bits, offset + w * 64 + @ctz(missing));
+                any = true;
+            }
         };
         if (any) c.valid = bits;
     }
@@ -1307,33 +1311,110 @@ const Output = struct {
         return true;
     }
 
-    /// Copies a column whose cells are one word each and never NULL. Returns false for others.
-    fn copyWords(o: *const Output, rows: []const [*]const u64, column: usize, out: []i64) bool {
+    /// Copies one column of some rows, and notes in `valid` which are NULL. Returns false for the
+    /// few kinds of columns that only `cell` knows.
+    fn copyColumn(o: *const Output, rows: []const [*]const u64, column: usize, out: []i64, valid: *Mask, overflow: *bool) bool {
         const layout = o.plan.layout;
-        const at = switch (o.columns[column].source) {
-            .key => |k| at: {
+        const a = switch (o.columns[column].source) {
+            .key => |k| {
                 if (layout.packed_) {
                     const key = o.plan.keys[k];
-                    if (key.nullable) return false;
-                    for (out, rows) |*v, row| v.* = key.min +% @as(i64, @bitCast(row[layout.keys] / key.factor % key.codes));
-                    return true;
+                    const null_code = if (key.nullable) key.codes - 1 else std.math.maxInt(u64);
+                    copyWith(rows, out, valid, struct {
+                        at: usize,
+                        key: Key,
+                        null_code: u64,
+                        inline fn of(c: @This(), row: [*]const u64) ?i64 {
+                            const code = row[c.at] / c.key.factor % c.key.codes;
+                            return if (code == c.null_code) null else c.key.min +% @as(i64, @bitCast(code));
+                        }
+                    }{ .at = layout.keys, .key = key, .null_code = null_code });
+                } else if (layout.nulls) |nulls| {
+                    copyWith(rows, out, valid, struct {
+                        at: usize,
+                        nulls: usize,
+                        k: u6,
+                        inline fn of(c: @This(), row: [*]const u64) ?i64 {
+                            return if (row[c.nulls] >> c.k & 1 != 0) null else @bitCast(row[c.at]);
+                        }
+                    }{ .at = layout.keys + k, .nulls = nulls, .k = @intCast(k) });
+                } else for (out, rows) |*v, row| {
+                    v.* = @bitCast(row[layout.keys + k]);
                 }
-                if (layout.nulls != null) return false;
-                break :at layout.keys + k;
+                return true;
             },
-            .aggregate => |a| at: {
-                if (a.known != null) return false;
-                if (a.func == .count) break :at if (a.count) |state| o.plan.states[state].at else layout.count;
-                if (a.count != null or a.func == .avg or o.plan.keys.len == 0) return false;
-                const state = o.plan.states[a.state];
-                switch (state.kind) {
-                    .count, .sum64, .min, .max, .min_text, .max_text => break :at state.at,
-                    else => return false,
-                }
-            },
+            .aggregate => |a| a,
         };
-        for (out, rows) |*v, row| v.* = @bitCast(row[at]);
+        if (a.known != null or (o.plan.keys.len == 0 and a.func != .count)) return false;
+        const count = if (a.count) |state| o.plan.states[state].at else layout.count;
+        if (a.func == .count) {
+            for (out, rows) |*v, row| v.* = @bitCast(row[count]);
+            return true;
+        }
+        const state = o.plan.states[a.state];
+        switch (state.kind) {
+            .spread => return false,
+            .sum64, .sum128, .sum_double => |kind| if (a.func == .avg) {
+                const unit: f64 = @floatFromInt(table.pow10(a.scale));
+                switch (kind) {
+                    inline .sum64, .sum128, .sum_double => |same| copyWith(rows, out, valid, struct {
+                        at: usize,
+                        count: usize,
+                        unit: f64,
+                        inline fn of(c: @This(), row: [*]const u64) ?i64 {
+                            if (row[c.count] == 0) return null;
+                            const sum: f64 = switch (same) {
+                                .sum64 => @as(f64, @floatFromInt(@as(i64, @bitCast(row[c.at])))) / c.unit,
+                                .sum128 => @as(f64, @floatFromInt(sum128(@constCast(row), c.at).*)) / c.unit,
+                                else => @bitCast(row[c.at]),
+                            };
+                            return @bitCast(sum / @as(f64, @floatFromInt(row[c.count])) + 0.0);
+                        }
+                    }{ .at = state.at, .count = count, .unit = unit }),
+                    else => unreachable,
+                }
+                return true;
+            },
+            else => {},
+        }
+        switch (state.kind) {
+            .sum128 => copyWith(rows, out, valid, struct {
+                at: usize,
+                count: usize,
+                overflow: *bool,
+                inline fn of(c: @This(), row: [*]const u64) ?i64 {
+                    if (row[c.count] == 0) return null;
+                    return std.math.cast(i64, sum128(@constCast(row), c.at).*) orelse {
+                        c.overflow.* = true;
+                        return 0;
+                    };
+                }
+            }{ .at = state.at, .count = count, .overflow = overflow }),
+            .sum_double, .min_double, .max_double => copyWith(rows, out, valid, struct {
+                at: usize,
+                count: usize,
+                inline fn of(c: @This(), row: [*]const u64) ?i64 {
+                    return if (row[c.count] == 0) null else @bitCast(@as(f64, @bitCast(row[c.at])) + 0.0);
+                }
+            }{ .at = state.at, .count = count }),
+            else => copyWith(rows, out, valid, struct {
+                at: usize,
+                count: usize,
+                inline fn of(c: @This(), row: [*]const u64) ?i64 {
+                    return if (row[c.count] == 0) null else @bitCast(row[c.at]);
+                }
+            }{ .at = state.at, .count = count }),
+        }
         return true;
+    }
+
+    /// NULLs take the place of a value of the column, so that they do not widen it.
+    inline fn copyWith(rows: []const [*]const u64, out: []i64, valid: *Mask, what: anytype) void {
+        var other: i64 = 0;
+        for (out, rows, 0..) |*v, row, i| {
+            if (what.of(row)) |x| other = x else valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+            v.* = other;
+        }
     }
 
     fn cell(o: *const Output, row: [*]const u64, column: usize) Cell {
@@ -1574,33 +1655,34 @@ const Merger = struct {
             const part = rows[start..@min(start + vector_size, rows.len)];
             const columns = try arena.alloc([]const i64, output.columns.len);
             const valids = try arena.alloc(?*const Mask, output.columns.len);
+            // The rows are far from each other, so all of them are asked for before the first is read.
+            for (part) |row| for (0..(m.shared.plan.layout.stride + 7) / 8) |line| @prefetch(row + line * 8, .{});
             for (columns, valids, 0..) |*column, *valid, c| {
                 const values = try arena.alloc(i64, part.len);
                 column.* = values;
-                valid.* = null;
-                if (output.copyWords(part, c, values)) continue;
-                var mask: ?*Mask = null;
-                // NULLs take the place of a value of the column, so that they do not widen it.
-                var other: i64 = 0;
-                for (values, part, 0..) |*v, row, i| switch (output.cell(row, c)) {
-                    .integer => |x| {
-                        v.* = std.math.cast(i64, x) orelse over: {
-                            m.overflow = true;
-                            break :over 0;
-                        };
-                        other = v.*;
-                    },
-                    .double => |x| v.* = @bitCast(x + 0.0),
-                    .null => {
-                        if (mask == null) {
-                            mask = try arena.create(Mask);
-                            mask.?.* = @splat(std.math.maxInt(u64));
+                var mask: Mask = @splat(std.math.maxInt(u64));
+                if (!output.copyColumn(part, c, values, &mask, &m.overflow)) {
+                    var other: i64 = 0;
+                    for (values, part, 0..) |*v, row, i| {
+                        switch (output.cell(row, c)) {
+                            .integer => |x| other = std.math.cast(i64, x) orelse over: {
+                                m.overflow = true;
+                                break :over 0;
+                            },
+                            .double => |x| other = @bitCast(x + 0.0),
+                            .null => mask[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64)),
                         }
-                        mask.?[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
                         v.* = other;
-                    },
+                    }
+                }
+                const complete = for (mask) |word| {
+                    if (word != std.math.maxInt(u64)) break false;
+                } else true;
+                valid.* = if (complete) null else copy: {
+                    const copy = try arena.create(Mask);
+                    copy.* = mask;
+                    break :copy copy;
                 };
-                valid.* = mask;
             }
             try m.chunks.append(arena, .{ .order = 0, .n = part.len, .columns = columns, .valid = valids });
         }

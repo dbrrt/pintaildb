@@ -3532,7 +3532,7 @@ const Block = struct {
     const Joined = struct { child: usize, table: *const run.JoinTable, share: f64 };
 
     /// A key that must be in a join table, or the row would find no partner later anyway.
-    const Hint = struct { key: NodeIndex, table: *const run.JoinTable };
+    const Hint = struct { keys: []const NodeIndex, table: *const run.JoinTable };
 
     /// Which join tables also say something about the rows of `c`: those with the same outer key.
     fn hintsFor(b: *Block, c: usize, joins: []const Joined) Error![]const Hint {
@@ -3545,9 +3545,82 @@ const Block = struct {
             if (j.table.bits == null and j.table.rows > 0) continue;
             if (j.share > 0.5 or other.outer_keys.items.len != 1 or other.outer_keys.items[0] != outer) continue;
             if (b.uses(own) != single(c)) continue;
-            try hints.append(b.e.arena, .{ .key = own, .table = j.table });
+            try hints.append(b.e.arena, .{ .keys = try b.e.arena.dupe(NodeIndex, &.{own}), .table = j.table });
         };
         return hints.items;
+    }
+
+    /// If few rows look for a match among many, notes their keys first. The large side then needs
+    /// only the rows that have one of these.
+    fn wantedKeys(b: *Block, root: usize, c: usize, source_rows: usize, hints: []const Hint, known: []const Hint) Error!?Hint {
+        const arena = b.e.arena;
+        const relations = b.relations.items;
+        const child = relations[c];
+        const rows = child.table.rows;
+        const settled = root == 0 and b.settled != null;
+        const expected = if (settled) source_rows else @min(relations[root].expected, source_rows);
+        if (rows < 10_000 or source_rows > rows) return null;
+        // What the conditions and hints of the large side leave of it anyway.
+        var left: f64 = @floatFromInt(@min(child.expected, rows));
+        for (known) |h| {
+            if (h.keys.len != 1) continue;
+            const own = b.at(h.keys[0]);
+            if (own.type.kind == .double) continue;
+            const range: f64 = @floatFromInt(@max(@as(i128, own.max) - own.min + 1, 1));
+            left *= @min(1, @as(f64, @floatFromInt(h.table.rows)) / range);
+        }
+        for (child.children.items) |g| {
+            const other = relations[g];
+            if (other.kind != .inner or other.outer_keys.items.len != 1) continue;
+            const outer = b.at(other.outer_keys.items[0]);
+            if (outer.type.kind == .double) continue;
+            const range: f64 = @floatFromInt(@max(@as(i128, outer.max) - outer.min + 1, 1));
+            left *= @min(1, @as(f64, @floatFromInt(other.expected)) / range);
+        }
+        if (@as(f64, @floatFromInt(expected)) > left / 4) return null;
+        const have = if (settled) b.settled_set else single(root);
+        var best: ?struct { outer: NodeIndex, own: NodeIndex, range: i128 } = null;
+        var outers: std.ArrayList(NodeIndex) = .empty;
+        var owns: std.ArrayList(NodeIndex) = .empty;
+        for (child.outer_keys.items, child.inner_keys.items) |outer, own| {
+            const n = b.at(outer);
+            if (b.uses(outer) & ~have != 0 or b.uses(own) != single(c) or n.can_fail or b.at(own).can_fail or n.type.kind == .double) continue;
+            try outers.append(arena, outer);
+            try owns.append(arena, own);
+            const range = @as(i128, n.max) - n.min + 1;
+            if (range <= 0 or range > run.maxRange(source_rows, rows)) continue;
+            // The key with the most values says the most.
+            if (best == null or range > best.?.range) best = .{ .outer = outer, .own = own, .range = range };
+        }
+        if (outers.items.len == 0) return null;
+        // Several keys together say more than one, if that one does not have many values.
+        const together = outers.items.len > 1 and (best == null or best.?.range < @as(i128, expected) * 2);
+        if (!together and best == null) return null;
+        // The same scan comes again later, with all joins and conditions.
+        const children = b.relations.items[root].children;
+        const conjuncts = b.conjuncts;
+        b.conjuncts = try conjuncts.clone(arena);
+        b.relations.items[root].children = .empty;
+        defer {
+            b.relations.items[root].children = children;
+            b.conjuncts = conjuncts;
+        }
+        if (together) {
+            const workers = try b.runTree(root, .{ .build = .{ .keys = outers.items, .relations = &.{} } }, 0, hints);
+            defer run.free(workers);
+            return .{ .keys = owns.items, .table = try run.joinTable(arena, b.e.pool, workers, &.{}, outers.items.len, rows) };
+        }
+        const key = best.?;
+        const n = b.at(key.outer);
+        const bits = try arena.alloc(u64, table.bitWords(@intCast(key.range)));
+        @memset(bits, 0);
+        run.free(try b.runTree(root, .{ .mark = .{ .key = key.outer, .min = n.min, .bits = bits } }, 0, hints));
+        const t = try arena.create(run.JoinTable);
+        t.* = .{ .relations = &.{}, .min = n.min, .bits = bits, .only_keys = true };
+        for (bits) |word| t.rows += @popCount(word);
+        const own = b.at(key.own);
+        if (t.rows * 2 > @as(i128, own.max) - own.min) return null;
+        return .{ .keys = try arena.dupe(NodeIndex, &.{key.own}), .table = t };
     }
 
     /// The keys of one side of a join as a bitmap, or null if a key comes twice although it must
@@ -3623,7 +3696,9 @@ const Block = struct {
                 .mark => |x| used |= b.uses(x.key),
                 else => {},
             }
-            j.* = .{ .child = c, .table = try b.runChild(c, used, source_rows, try b.hintsFor(c, joins[0..done_joins])), .share = 0 };
+            var known = try b.hintsFor(c, joins[0..done_joins]);
+            if (try b.wantedKeys(root, c, source_rows, hints, known)) |h| known = try std.mem.concat(arena, Hint, &.{ known, &.{h} });
+            j.* = .{ .child = c, .table = try b.runChild(c, used, source_rows, known), .share = 0 };
             const rows: f64 = @floatFromInt(j.table.rows);
             const all: f64 = @floatFromInt(@max(child.table.rows, 1));
             j.share = switch (child.kind) {
@@ -3669,7 +3744,7 @@ const Block = struct {
             rows = 0;
         } else first = filter;
         for (hints) |h| try stages.append(arena, .{
-            .probe = .{ .table = h.table, .keys = try arena.dupe(NodeIndex, &.{h.key}), .kind = .semi },
+            .probe = .{ .table = h.table, .keys = h.keys, .kind = .semi },
             .live = have,
         });
 
