@@ -47,9 +47,9 @@ Basel,1,2.25
 - `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE AS`, `DROP TABLE`, `VALUES`, and `SET threads`
 - `COPY ... TO` a CSV file, on all threads
 - `EXPLAIN ANALYZE`, `SHOW TABLES` and `DESCRIBE`
-- `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `||`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `extract`, and the aggregates `count`, `sum`, `avg`, `min` and `max`
+- `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `TRY_CAST`, `||`, `replace`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `extract`, and the aggregates `count`, `sum`, `avg`, `min` and `max`
 
-Not yet: transactions, timestamps, casts from and to strings, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
+Not yet: transactions, timestamps, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
 
 ## Use it from Zig
 

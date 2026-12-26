@@ -54,11 +54,27 @@ A string next to a date is read as a date: `day = '2026-01-31'`.
 | --- | --- |
 | `CASE WHEN a > 1 THEN 'x' ELSE 'y' END` | The value of the first condition that is true. `CASE a WHEN 1 THEN ...` works too |
 | `coalesce(a, b, ...)` | The first value that is not `NULL` |
-| `CAST(x AS type)`, `x::type` | Numbers as another number type, or a constant string as a `DATE` |
+| `CAST(x AS type)`, `x::type` | The value as another type, such as text as a number or a date as text |
+| `TRY_CAST(x AS type)` | The same, but `NULL` where `CAST` is an error |
 | `extract(year FROM day)`, `year(day)` | The year of a date. `month` and `day` work the same way |
-| `substring(x, 1, 2)`, `substring(x FROM 1 FOR 2)` | Part of a string, counted in characters from 1. The positions are constants. `substr` is the same |
+| <code>a \|\| b</code> | Both as one text. Numbers and dates are written as text. `NULL` if one of them is |
+| `concat(a, b, ...)` | The same, but `NULL` counts as nothing |
+| `substring(x, 1, 2)`, `substring(x FROM 1 FOR 2)` | Part of a string, counted in characters from 1, or from the end if the start is negative. `substr` is the same |
+| `left(x, 2)`, `right(x, 2)` | The first or last characters, or all but so many if the number is negative |
+| `replace(x, 'a', 'b')` | The string with every `a` replaced |
+| `trim(x)`, `ltrim(x)`, `rtrim(x)` | The string without spaces at both ends, the start or the end |
+| `upper(x)`, `lower(x)`, `reverse(x)` | The changed string. Only for ASCII text |
+| `length(x)`, `strpos(x, 'a')` | The number of characters, and where `a` starts, or 0 |
+| `contains(x, 'a')`, `starts_with(x, 'a')`, `ends_with(x, 'a')` | Whether `a` is in the string, or at one end of it |
 
-A cast to fewer decimals rounds half away from zero. If the range of a column says that values may not fit in the new type, the cast is refused.
+The numbers and the strings to look for must be constants.
+
+| More functions | Returns |
+| --- | --- |
+| `abs(x)`, `round(x)`, `round(x, 2)` | For integers and decimals, not for `DOUBLE` |
+| `nullif(a, b)`, `if(a, b, c)` | `NULL` if `a` equals `b`, otherwise `a`; and `b` or `c`, depending on the condition `a` |
+
+A cast to fewer decimals rounds half away from zero, and a `DOUBLE` halfway between two integers becomes the even one. A value that does not fit in the new type, or text that is not a value of it, stops the query with an error. Dates in text are written `YYYY-MM-DD`.
 
 ## Aggregates
 

@@ -14,7 +14,7 @@ Each of these gives an error.
 | Joins | A join in parentheses on the right side of an outer join |
 | Subqueries | `IN (SELECT ...)` and `EXISTS` inside of `OR` or outside of `WHERE`; a correlated subquery with groups or `LIMIT`, or one that gives a value without an aggregate |
 | Window functions | `DISTINCT`, `EXCLUDE`, and `RANGE` with a distance over `DOUBLE` values |
-| Expressions | <code>\|\|</code> of two columns, `LIKE ... ESCAPE`, `ILIKE` with letters outside of ASCII, casts from and to strings, months added to a column, `%` of `DOUBLE`, `//` of decimals |
+| Expressions | <code>\|\|</code> of several columns in the condition of an outer join, `LIKE ... ESCAPE`, `ILIKE`, `upper` and `lower` with letters outside of ASCII, casts between `BOOLEAN` and numbers, months added to a column, `%` of `DOUBLE`, `//` of decimals |
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
 | Changing data | `UPDATE ... FROM`, `DELETE ... USING`, `RETURNING`, `ALTER TABLE`, transactions |
 | Types | `TIMESTAMP`, `TIME`, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
@@ -33,6 +33,7 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | Spaces around a number in CSV | An error | Ignores them |
 | `1e3` in CSV for an integer column | An error | Reads 1000 |
 | A string compared with a number, `sold = '2'` | An error | Converts the string |
+| Text such as `'2024-1-5'` cast to a date, or `'1_000'` to a number | An error, and `NULL` for `TRY_CAST` | Reads it |
 | A date plus an interval | A `DATE` | A `TIMESTAMP` |
 | A sum or product that needs more than 64 bits | An error | Uses up to 128 bits for `DECIMAL` and for sums |
 | Arithmetic on small integers, such as `INTEGER * INTEGER` | Computes with 64 bits | An error if the result does not fit the type |
