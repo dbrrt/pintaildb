@@ -31,7 +31,7 @@
           "reference/limits"
         ]
       },
-      { "group": "Project", "pages": ["project/benchmark", "project/internals", "project/development"] }
+      { "group": "Project", "pages": ["project/benchmark", "project/waves", "project/internals", "project/development"] }
     ]
   },
   "contextual": { "options": ["copy", "view", "chatgpt", "claude"] }

@@ -1,0 +1,73 @@
+---
+title: Browser waves
+description: The next 50 waves, from a DuckDB shell in the browser to scaupdb beside it.
+icon: waves
+---
+
+The engine stays pure Zig. DuckDB may run on the website, in tests and in benchmarks. It is not linked into scaupdb, and it is not needed to build or run the program.
+
+The browser shell uses DuckDB-Wasm 2.0.1, the same DuckDB version the benchmarks pin. GitHub Pages cannot send the headers that threads need, so the first shell uses the single-thread `base` bundle. Later waves can add threads only if the host can isolate the page.
+
+A wave is done when its exit check passes. Waves that change the engine also rerun the benchmark.
+
+## Landing
+
+1. Publish the animated bento landing. Exit: the home page shows the six cards.
+2. Record these 50 waves. Exit: this page is in the docs navigation.
+3. Link the playground from the home page. Exit: the header has Playground.
+4. Add a docs page that opens the playground. Exit: `/docs/playground` links to `/play/`.
+
+## DuckDB in the browser
+
+5. Serve `site/play/`. Exit: `/play/` returns the shell page.
+6. Load DuckDB-Wasm 2.0.1 from a pinned jsDelivr bundle. Exit: the page reports that DuckDB is ready.
+7. Run `SELECT 42 AS answer`. Exit: the result is 42.
+8. Draw the result as a table. Exit: column names and cells are visible.
+9. Show a SQL error in the page. Exit: `SELECT * FROM missing` names the error.
+10. Add sample queries. Exit: one click fills and runs a sample.
+11. Run with Ctrl+Enter or Cmd+Enter. Exit: the shortcut runs the editor text.
+12. Keep the last queries. Exit: a previous query can be restored.
+13. Put the SQL in the URL hash. Exit: a shared link restores the query.
+14. Show the elapsed milliseconds. Exit: a finished query prints a time.
+15. Show at most 200 rows, and say when the result is longer. Exit: a long result is capped.
+16. Download the result as CSV. Exit: the file matches the table.
+17. Upload a CSV and query it by name. Exit: `FROM 'sales.csv'` reads the upload.
+18. Fit the shell on a narrow screen. Exit: the editor and table stay usable at 390px.
+19. Follow the page theme. Exit: light and dark both keep the table readable.
+20. Retry a failed Wasm load. Exit: a failed load offers Retry.
+21. Format `NULL`, integers and strings. Exit: nulls are distinct from empty text.
+22. Show column types under the names. Exit: each column names its type.
+23. Run several statements and show the last result. Exit: two statements leave the second result.
+24. Remember the editor text for the tab. Exit: a reload restores the SQL.
+25. Say on the page that this shell runs DuckDB, not scaupdb. Exit: the note is visible before the first query.
+
+## scaupdb toward the browser
+
+26. Record why the engine cannot yet run in the browser: threads, files and `std.Io`. Exit: the limits page names those blockers.
+27. Build a `wasm32-freestanding` probe that returns 42. Exit: the probe module loads in the browser.
+28. Compile a single-thread query entry that does not open files. Exit: the Wasm build succeeds.
+29. Export `scaupdb_query` from that module. Exit: the browser can call it with SQL text.
+30. Return a CSV result from the Wasm call. Exit: `SELECT 42` comes back as CSV.
+31. Return the SQL error text from the Wasm call. Exit: bad SQL comes back as an error, not a crash.
+32. Load the scaupdb module on the playground. Exit: the page reports that scaupdb is ready.
+33. Run the same SQL on DuckDB and on scaupdb. Exit: both result tables are shown.
+34. Show both times. Exit: each engine prints its own milliseconds.
+35. Mark a result that differs. Exit: a mismatch is visible without reading both tables by hand.
+36. Register an uploaded CSV for scaupdb. Exit: scaupdb reads the same upload DuckDB reads.
+37. Keep unsupported SQL as an error on the scaupdb side. Exit: the page shows the scaupdb error.
+38. Document the browser differences from the command line. Exit: the playground docs list them.
+
+## Publish and keep
+
+39. Add a browser smoke check that loads the shell and runs `SELECT 42`. Exit: the check fails if the query does not return 42.
+40. Link the playground from the README. Exit: the README opens the live shell.
+41. Keep the Wasm files off the Zig package path list. Exit: `build.zig.zon` still packages only the library.
+42. Pin every CDN URL, including the version. Exit: the shell does not load `@latest`.
+43. Refuse to start if the pinned bundle is missing. Exit: a bad URL shows an error, not a blank page.
+44. Keep query text and uploads in the browser. Exit: the shell makes no request with the SQL or the file.
+45. Add a Content note for the CDN scripts the shell loads. Exit: the playground docs name jsDelivr.
+46. Recheck the home page, the docs and the shell after each publish. Exit: all three return the new pages.
+47. Keep the benchmark race on the home page while the shell grows. Exit: the race markers still update from `bench/charts.py`.
+48. Leave threads off until the host can isolate the page. Exit: the shell runs on GitHub Pages without those headers.
+49. Write the browser limits next to the SQL limits. Exit: Limits links to the browser notes.
+50. Ship the side-by-side shell. Exit: a visitor can run one query on DuckDB and on scaupdb in the browser.
