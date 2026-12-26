@@ -766,4 +766,5 @@ test {
     _ = write;
     _ = @import("sort.zig");
     _ = @import("rewrite.zig");
+    _ = sql;
 }

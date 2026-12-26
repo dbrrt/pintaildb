@@ -73,8 +73,22 @@ pub const Engine = struct {
     keep: ?Allocator = null,
     /// Set if every step should print its time.
     profile: ?std.Io = null,
+    /// Results of subqueries in FROM, for others that say the same.
+    shared: std.ArrayList(Shared) = .empty,
     /// Where the times go instead of stderr.
     notes: ?*std.ArrayList([]const u8) = null,
+
+    const Shared = struct { select: *const sql.Select, names: ?*const Names, table: *const Table };
+
+    /// Runs a subquery in FROM, unless an equal one ran before in the same place.
+    fn subquery(e: *Engine, q: *const sql.Select, names: ?*const Names) Error!*const Table {
+        // What a step of WITH RECURSIVE makes does not live long enough.
+        if (e.keep != null) return e.query(q, names, null);
+        for (e.shared.items) |s| if (s.names == names and sql.alike(s.select, q)) return s.table;
+        const t = try e.query(q, names, null);
+        try e.shared.append(e.arena, .{ .select = q, .names = names, .table = t });
+        return t;
+    }
 
     fn start(e: *const Engine) ?std.Io.Timestamp {
         return if (e.profile) |io| .now(io, .awake) else null;
@@ -953,7 +967,10 @@ const Block = struct {
         for (ids, 0..) |*to, k| {
             to.* = try arena.alloc(u32, kept + missing);
             var n: usize = 0;
-            if (joined.rows > 0) for (joined.ids[k], joined.ids[column]) |id, partner| if (full or partner != vector.absent) {
+            if (joined.rows > 0) if (full) {
+                @memcpy(to.*[0..joined.rows], joined.ids[k]);
+                n = joined.rows;
+            } else for (joined.ids[k], joined.ids[column]) |id, partner| if (partner != vector.absent) {
                 to.*[n] = id;
                 n += 1;
             };
@@ -982,7 +999,7 @@ const Block = struct {
         switch (item.*) {
             .table => |t| _ = try b.addRelation(.{ .name = t.alias, .table = try e.rename(try e.lookup(t.name, b.names), t.columns), .kind = .inner }),
             .file => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.readFile(item), x.columns), .kind = .inner }),
-            .query => |q| _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.query(q.select, b.names, null), q.columns), .kind = .inner }),
+            .query => |q| _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.subquery(q.select, b.names), q.columns), .kind = .inner }),
             .values => |v| _ = try b.addRelation(.{ .name = v.alias, .table = try e.rename(try e.constants(v.rows), v.columns), .kind = .inner }),
             .series => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.series(x), x.columns), .kind = .inner }),
             .set => |x| {
@@ -3541,15 +3558,34 @@ const Block = struct {
         return hints.items;
     }
 
+    /// The joins of `root` that ran already as hints for its rows, and about how many rows they keep.
+    fn doneHints(b: *Block, root: usize, hints: []const Hint, joins: []const Joined) Error!struct { []const Hint, f64 } {
+        var all: std.ArrayList(Hint) = .empty;
+        try all.appendSlice(b.e.arena, hints);
+        const have = if (root == 0 and b.settled != null) b.settled_set else single(root);
+        var share: f64 = 1;
+        for (joins) |j| {
+            const child = b.relations.items[j.child];
+            if ((child.kind != .inner and child.kind != .semi) or child.residual.items.len > 0 or child.outer_keys.items.len == 0 or j.share > 0.5) continue;
+            var own = true;
+            for (child.outer_keys.items) |k| own = own and b.uses(k) & ~have == 0 and !b.at(k).can_fail;
+            if (!own) continue;
+            share *= j.share;
+            try all.append(b.e.arena, .{ .keys = child.outer_keys.items, .table = j.table });
+        }
+        return .{ all.items, share };
+    }
+
     /// If few rows look for a match among many, notes their keys first. The large side then needs
     /// only the rows that have one of these.
-    fn wantedKeys(b: *Block, root: usize, c: usize, source_rows: usize, hints: []const Hint, known: []const Hint) Error!?Hint {
+    fn wantedKeys(b: *Block, root: usize, c: usize, source_rows: usize, share: f64, hints: []const Hint, known: []const Hint) Error!?Hint {
         const arena = b.e.arena;
         const relations = b.relations.items;
         const child = relations[c];
         const rows = child.table.rows;
         const settled = root == 0 and b.settled != null;
-        const expected = if (settled) source_rows else @min(relations[root].expected, source_rows);
+        const scanned = if (settled) source_rows else @min(relations[root].expected, source_rows);
+        const expected: usize = @intFromFloat(@as(f64, @floatFromInt(scanned)) * share);
         if (rows < 10_000 or source_rows > rows) return null;
         // What the conditions and hints of the large side leave of it anyway.
         var left: f64 = @floatFromInt(@min(child.expected, rows));
@@ -3689,7 +3725,8 @@ const Block = struct {
                 else => {},
             }
             var known = try b.hintsFor(c, joins[0..done_joins]);
-            if (try b.wantedKeys(root, c, source_rows, hints, known)) |h| known = try std.mem.concat(arena, Hint, &.{ known, &.{h} });
+            const before, const share = try b.doneHints(root, hints, joins[0..done_joins]);
+            if (try b.wantedKeys(root, c, source_rows, share, before, known)) |h| known = try std.mem.concat(arena, Hint, &.{ known, &.{h} });
             j.* = .{ .child = c, .table = try b.runChild(c, used, source_rows, known), .share = 0 };
             const rows: f64 = @floatFromInt(j.table.rows);
             const all: f64 = @floatFromInt(@max(child.table.rows, 1));
@@ -4402,9 +4439,11 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
     } else {
         for (nodes, items.items) |*node, item| node.* = try block.value(item.expr.expr);
         if (q.qualify) |x| try block.addQualify(x);
-        result = try block.collect(nodes, names);
+        if (q.distinct and nodes.len <= run.max_keys) {
+            result = try e.rename(try grouped_(e, block, nodes, &.{}, &.{}, null, &.{}), names);
+        } else result = try block.collect(nodes, names);
     }
-    if (q.distinct) result = try distinct(e, result);
+    if (q.distinct and (grouped or nodes.len > run.max_keys)) result = try distinct(e, result);
     if (order.len > 0 or q.limit != null or q.offset > 0) result = try run.sort(e.gpa, arena, result, order, q.offset, q.limit, e.pool);
     if (visible < items.items.len) {
         const less = try arena.create(Table);

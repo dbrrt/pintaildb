@@ -2,6 +2,8 @@
 //!
 //! - Conditions on the result of a subquery are copied into it. If WITH is read in several places,
 //!   it gets the conditions of all of them, joined by OR. The originals stay where they are.
+//! - If the result is joined with a small table that has conditions, the subquery reads only rows
+//!   with a key that is left there.
 //! - Columns that nobody reads are dropped.
 //! - An outer join becomes a smaller one if a condition drops the rows without a partner anyway.
 //! - Where repeated rows do not matter, a joined table of which nothing is read becomes EXISTS.
@@ -239,7 +241,7 @@ const Rewriter = struct {
                 for (r.tables) |*base| if (std.ascii.eqlIgnoreCase(base.name, t.name)) {
                     const names = try r.arena.alloc([]const u8, base.columns.len);
                     for (names, base.columns) |*to, c| to.* = c.name;
-                    break :leaf .{ .alias = t.alias, .names = try r.renamed(names, t.columns), .what = .{ .base = base } };
+                    break :leaf .{ .alias = t.alias, .names = try r.renamed(names, t.columns), .renamed = t.columns.len > 0, .what = .{ .base = base } };
                 };
                 break :leaf .{ .alias = t.alias, .names = null, .what = .other };
             },
@@ -374,6 +376,7 @@ const Rewriter = struct {
                     }
                 };
             }
+            try r.keysOfSmall(q, leaves, conditions.items, lists, scope);
             var names: Names = .{ .arena = arena };
             try names.query(q);
             for (leaves, lists) |*leaf, list| {
@@ -411,6 +414,54 @@ const Rewriter = struct {
         if (q.having) |e| try finder.visit(e);
         if (q.qualify) |e| try finder.visit(e);
         for (q.order_by) |o| try finder.visit(o.expr);
+    }
+
+    /// From `a.k = b.k AND b.x = 1` follows `a.k IN (SELECT k FROM b WHERE x = 1)`.
+    fn keysOfSmall(r: *Rewriter, q: *const Select, leaves: []const Leaf, conditions: []const *const Expr, lists: []std.ArrayList(*const Expr), scope: ?*Cte) Error!void {
+        const arena = r.arena;
+        for (q.from) |item| if (!innerOnly(item)) return;
+        for (conditions) |c| {
+            if (c.* != .binary or c.binary.op != .eq or c.binary.left.* != .column or c.binary.right.* != .column) continue;
+            for ([_][2]*const Expr{ .{ c.binary.left, c.binary.right }, .{ c.binary.right, c.binary.left } }) |way| {
+                const to = resolve(leaves, way[0].column) orelse continue;
+                const from = resolve(leaves, way[1].column) orelse continue;
+                const small = leaves[from.leaf];
+                if (to.leaf == from.leaf or small.what != .base or small.renamed or small.what.base.rows > 200_000) continue;
+                switch (leaves[to.leaf].what) {
+                    .query, .cte => {},
+                    else => continue,
+                }
+                const class = try r.classAt(leaves, to, scope) orelse continue;
+                if (class != try r.classAt(leaves, from, scope)) continue;
+                var where: ?*const Expr = null;
+                for (conditions) |other| {
+                    var leaf: ?usize = null;
+                    if (!isSafe(other) or !oneLeaf(leaves, other, &leaf) or leaf.? != from.leaf) continue;
+                    where = if (where) |x| try plan.operation(arena, .@"and", x, other) else other;
+                }
+                const keys = try arena.create(Select);
+                const table_ = try arena.create(From);
+                table_.* = .{ .table = .{ .name = small.what.base.name, .alias = small.alias, .columns = &.{} } };
+                keys.* = .{
+                    .items = try arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = way[1], .name = "", .named = false } }}),
+                    .from = try arena.dupe(*const From, &.{table_}),
+                    .where = where orelse continue,
+                };
+                const in = try arena.create(Expr);
+                in.* = .{ .in_query = .{ .value = try placeExpr(arena, to.column), .query = keys } };
+                try lists[to.leaf].append(arena, in);
+            }
+        }
+    }
+
+    fn innerOnly(item: *const From) bool {
+        return item.* != .join or (item.join.kind == .inner and innerOnly(item.join.left) and innerOnly(item.join.right));
+    }
+
+    /// Whether a name can mean something else inside of a query.
+    fn hasWith(q: *const Select) bool {
+        if (setOf(q)) |x| return hasWith(x.left) or hasWith(x.right);
+        return q.with.len > 0;
     }
 
     /// Whether `*` shows the columns of a table.
@@ -656,6 +707,7 @@ const Rewriter = struct {
             .between => |x| Expr{ .between = .{ .value = try r.replace(x.value, context), .low = try r.replace(x.low, context), .high = try r.replace(x.high, context) } },
             .in_list => |x| Expr{ .in_list = .{ .value = try r.replace(x.value, context), .items = x.items } },
             .like => |x| Expr{ .like = .{ .value = try r.replace(x.value, context), .pattern = x.pattern } },
+            .in_query => |x| Expr{ .in_query = .{ .value = try r.replace(x.value, context), .query = x.query } },
             else => return e,
         };
         const copy = try r.arena.create(Expr);
@@ -713,6 +765,7 @@ const Rewriter = struct {
                 f.all = f.all and try f.r.takesColumn(f.q, x.place.column, f.outer);
             }
         } = .{ .r = r, .q = q, .outer = outer };
+        if (plan.hasQuery(condition) and hasWith(q)) return false;
         try finder.visit(condition);
         return finder.all;
     }
@@ -763,7 +816,8 @@ const Rewriter = struct {
         var any: ?*const Expr = null;
         for (cte.conditions.items, 0..) |list, i| {
             var all: ?*const Expr = null;
-            for (list) |c| if (try r.takes(q, c, cte.outer)) {
+            // Inside of OR, a subquery costs more than it saves.
+            for (list) |c| if (!(cte.conditions.items.len > 1 and plan.hasQuery(c)) and try r.takes(q, c, cte.outer)) {
                 all = if (all) |x| try plan.operation(r.arena, .@"and", x, c) else c;
             };
             const own = all orelse return;

@@ -130,6 +130,9 @@ const StepState = struct {
     source: [vector_size]u32,
     target: [vector_size]u32,
     matched: Mask,
+    /// Rows that still look for a match, and for each the end of what it can look at.
+    active: [vector_size]u32,
+    ends: [vector_size]u32,
 };
 
 pub const Worker = struct {
@@ -272,6 +275,7 @@ pub const Worker = struct {
         const pairs = p.kind == .inner or p.kind == .left or p.residual != null;
         @memset(&s.matched, 0);
         if (t.rows == 0) return w.pass(i, s, p, b);
+        if (p.residual != null and (p.kind == .semi or p.kind == .anti) and !t.unique) return w.probeOnce(i, s, p, b, &valid);
         var k: usize = 0;
         if (t.bits) |bits| {
             if (!pairs) {
@@ -336,6 +340,71 @@ pub const Worker = struct {
             }
         }
         if (k > 0) try w.emit(i, s, p, b, k);
+        return w.pass(i, s, p, b);
+    }
+
+    /// Finds out which rows have a partner that fulfils the other condition too. A row that has found
+    /// one looks no further.
+    fn probeOnce(w: *Worker, i: usize, s: *StepState, p: Probe, b: *const Batch, valid: *const Mask) Allocator.Error!void {
+        const t = p.table;
+        var active: usize = 0;
+        if (t.bits) |bits| {
+            for (s.keys[0][0..b.n], 0..) |key, row| {
+                const slot: u64 = @bitCast(key -% t.min);
+                if (!JoinTable.has(bits, slot) or !vector.bit(valid, row)) continue;
+                const r = JoinTable.rank(bits, t.ranks, slot);
+                s.active[active] = @intCast(row);
+                s.heads[row] = t.starts[r];
+                s.ends[row] = t.starts[r + 1];
+                active += 1;
+            }
+        } else {
+            hashKeys(s.keys, s.hashes[0..b.n]);
+            for (s.hashes[0..b.n], 0..) |h, row| {
+                if (!vector.bit(valid, row)) continue;
+                s.heads[row] = t.heads[h & (t.heads.len - 1)];
+                if (s.heads[row] == 0) continue;
+                s.active[active] = @intCast(row);
+                active += 1;
+            }
+        }
+        // How many partners a row looks at before its condition is checked.
+        var some: usize = 1;
+        while (active > 0) : (some = @min(some * 2, 64)) {
+            var k: usize = 0;
+            var left: usize = 0;
+            for (s.active[0..active]) |row| {
+                var taken: usize = 0;
+                while (taken < some) : (taken += 1) {
+                    if (t.bits != null) {
+                        if (s.heads[row] == s.ends[row]) break;
+                        s.target[k] = s.heads[row];
+                        s.heads[row] += 1;
+                    } else {
+                        var h = s.heads[row];
+                        while (h != 0 and !t.matches(h - 1, s.keys, row)) h = t.next[h - 1];
+                        s.heads[row] = h;
+                        if (h == 0) break;
+                        s.target[k] = h - 1;
+                        s.heads[row] = t.next[h - 1];
+                    }
+                    s.source[k] = row;
+                    k += 1;
+                    if (k == vector_size) {
+                        try w.emit(i, s, p, b, k);
+                        k = 0;
+                    }
+                }
+            }
+            if (k > 0) try w.emit(i, s, p, b, k);
+            for (0..active) |at| {
+                const row = s.active[at];
+                if (vector.bit(&s.matched, row) or (if (t.bits != null) s.heads[row] == s.ends[row] else s.heads[row] == 0)) continue;
+                s.active[left] = row;
+                left += 1;
+            }
+            active = left;
+        }
         return w.pass(i, s, p, b);
     }
 
@@ -1524,81 +1593,92 @@ const Merger = struct {
     }
 
     fn work(m: *Merger) Allocator.Error!void {
+        while (true) {
+            const p = m.shared.next.fetchAdd(1, .monotonic);
+            if (p >= partition_count) return;
+            try m.partition(p);
+            // While the rows are still in the cache.
+            if (m.best.ordered or m.best.limit != std.math.maxInt(usize)) continue;
+            try m.writeChunks();
+            m.best.items.clearRetainingCapacity();
+        }
+    }
+
+    fn partition(m: *Merger, p: usize) Allocator.Error!void {
         const s = m.shared;
         const layout = s.plan.layout;
         const stride = layout.stride;
         const first = &s.workers[0].grouper.?.groups;
-        while (true) {
-            const p = s.next.fetchAdd(1, .monotonic);
-            if (p >= partition_count) return;
-            if (layout.paged) {
-                const start = first.pages.len * p / partition_count;
-                const end = first.pages.len * (p + 1) / partition_count;
-                for (start..end) |i| {
-                    var page: ?[*]u64 = null;
-                    for (s.workers) |*w| if (w.grouper.?.groups.pages[i]) |other| {
-                        const to = page orelse {
-                            page = other;
-                            continue;
-                        };
-                        for (0..page_rows) |k| first.combine(to + k * stride, other + k * stride);
+        if (layout.paged) {
+            const start = first.pages.len * p / partition_count;
+            const end = first.pages.len * (p + 1) / partition_count;
+            for (start..end) |i| {
+                var page: ?[*]u64 = null;
+                for (s.workers) |*w| if (w.grouper.?.groups.pages[i]) |other| {
+                    const to = page orelse {
+                        page = other;
+                        continue;
                     };
-                    const rows = page orelse continue;
-                    for (0..page_rows) |k| {
-                        const row = rows + k * stride;
-                        if (row[layout.count] == 0) continue;
-                        m.writeKeys(row, i * page_rows + k);
-                        try m.add(row);
-                    }
-                }
-                continue;
-            }
-            if (layout.direct != null) {
-                const start = first.count * p / partition_count;
-                const end = first.count * (p + 1) / partition_count;
-                for (s.workers[1..]) |*other| for (start..end) |i| first.combine(first.row(i), other.grouper.?.groups.row(i));
-                for (start..end) |i| {
-                    const row = first.row(i);
-                    if (row[layout.count] == 0 and s.plan.keys.len > 0) continue;
-                    m.writeKeys(row, i);
+                    for (0..page_rows) |k| first.combine(to + k * stride, other + k * stride);
+                };
+                const rows = page orelse continue;
+                for (0..page_rows) |k| {
+                    const row = rows + k * stride;
+                    if (row[layout.count] == 0) continue;
+                    m.writeKeys(row, i * page_rows + k);
                     try m.add(row);
                 }
-                continue;
             }
-            if (s.workers.len == 1 and !s.workers[0].grouper.?.spilling) {
-                const w = s.workers[0].grouper.?;
-                for (w.order[w.starts[p]..w.starts[p + 1]]) |i| try m.add(first.row(i));
-                continue;
-            }
-            var expected: usize = 0;
-            for (s.workers) |*worker| {
-                const w = worker.grouper.?;
-                expected += w.starts[p + 1] - w.starts[p] + w.spills[p].count();
-            }
-            if (expected == 0) continue;
-            const size = std.math.ceilPowerOfTwoAssert(usize, expected * 2);
-            if (m.slots.len < size) {
-                s.gpa.free(m.slots);
-                m.slots = &.{};
-                m.slots = try s.gpa.alloc(u64, size);
-            }
-            const slots = m.slots[0..size];
-            @memset(slots, 0);
-            for (s.workers) |*worker| {
-                const w = worker.grouper.?;
-                const order = w.order[w.starts[p]..w.starts[p + 1]];
-                for (order, 0..) |i, at| {
-                    if (at + 8 < order.len) @prefetch(w.groups.row(order[at + 8]), .{});
-                    m.merge(slots, w.groups.row(i));
-                }
-                const spill = &w.spills[p];
-                for (spill.blocks.items, 1..) |block, number| {
-                    const used = if (number == spill.blocks.items.len) spill.used else Spill.block_rows;
-                    for (0..used) |i| m.merge(slots, block + i * stride);
-                }
-            }
-            for (slots) |slot| if (slot != 0) try m.add(rowOf(slot));
+            return;
         }
+        if (layout.direct != null) {
+            const start = first.count * p / partition_count;
+            const end = first.count * (p + 1) / partition_count;
+            for (s.workers[1..]) |*other| for (start..end) |i| {
+                const from = other.grouper.?.groups.row(i);
+                if (from[layout.count] != 0) first.combine(first.row(i), from);
+            };
+            for (start..end) |i| {
+                const row = first.row(i);
+                if (row[layout.count] == 0 and s.plan.keys.len > 0) continue;
+                m.writeKeys(row, i);
+                try m.add(row);
+            }
+            return;
+        }
+        if (s.workers.len == 1 and !s.workers[0].grouper.?.spilling) {
+            const w = s.workers[0].grouper.?;
+            for (w.order[w.starts[p]..w.starts[p + 1]]) |i| try m.add(first.row(i));
+            return;
+        }
+        var expected: usize = 0;
+        for (s.workers) |*worker| {
+            const w = worker.grouper.?;
+            expected += w.starts[p + 1] - w.starts[p] + w.spills[p].count();
+        }
+        if (expected == 0) return;
+        const size = std.math.ceilPowerOfTwoAssert(usize, expected * 2);
+        if (m.slots.len < size) {
+            s.gpa.free(m.slots);
+            m.slots = &.{};
+            m.slots = try s.gpa.alloc(u64, size);
+        }
+        const slots = m.slots[0..size];
+        @memset(slots, 0);
+        for (s.workers) |*worker| {
+            const w = worker.grouper.?;
+            const order = w.order[w.starts[p]..w.starts[p + 1]];
+            for (order, 0..) |i, at| {
+                if (at + 8 < order.len) @prefetch(w.groups.row(order[at + 8]), .{});
+                m.merge(slots, w.groups.row(i));
+            }
+            const spill = &w.spills[p];
+            for (spill.blocks.items, 1..) |block, number| {
+                const used = if (number == spill.blocks.items.len) spill.used else Spill.block_rows;
+                for (0..used) |i| m.merge(slots, block + i * stride);
+            }
+        }
+        for (slots) |slot| if (slot != 0) try m.add(rowOf(slot));
     }
 
     fn add(m: *Merger, row: [*]const u64) Allocator.Error!void {

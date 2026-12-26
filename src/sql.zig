@@ -75,20 +75,31 @@ pub const Over = struct {
     pub const Bound = struct { kind: @FieldType(window.Bound, "kind"), offset: ?*const Expr = null };
 };
 
-/// Compares what expressions say, not where they are in memory. Names ignore case.
+/// Compares what expressions say, not where they are in memory. Names ignore case. Subqueries are
+/// only equal to themselves.
 pub fn equal(a: anytype, b: @TypeOf(a)) bool {
+    return compare(a, b, false);
+}
+
+/// Compares what queries say, with everything inside of them.
+pub fn alike(a: *const Select, b: *const Select) bool {
+    return a == b or compare(a.*, b.*, true);
+}
+
+fn compare(a: anytype, b: @TypeOf(a), comptime deep: bool) bool {
     const T = @TypeOf(a);
     switch (@typeInfo(T)) {
         .pointer => |p| {
-            if (p.size == .one) return if (p.child == Select) a == b else equal(a.*, b.*);
-            if (p.child == u8) return std.ascii.eqlIgnoreCase(a, b);
+            if (p.size == .one) return if (p.child == Select and !deep) a == b else a == b or compare(a.*, b.*, deep);
+            // Names of files are among these, and names of columns show in the result.
+            if (p.child == u8) return if (deep) std.mem.eql(u8, a, b) else std.ascii.eqlIgnoreCase(a, b);
             if (a.len != b.len) return false;
-            for (a, b) |x, y| if (!equal(x, y)) return false;
+            for (a, b) |x, y| if (!compare(x, y, deep)) return false;
             return true;
         },
-        .optional => return if (a) |x| if (b) |y| equal(x, y) else false else b == null,
+        .optional => return if (a) |x| if (b) |y| compare(x, y, deep) else false else b == null,
         .@"struct" => |s| {
-            inline for (s.fields) |f| if (!equal(@field(a, f.name), @field(b, f.name))) return false;
+            inline for (s.fields) |f| if (!compare(@field(a, f.name), @field(b, f.name), deep)) return false;
             return true;
         },
         .@"union" => {
@@ -98,12 +109,30 @@ pub fn equal(a: anytype, b: @TypeOf(a)) bool {
                 inline else => |x, tag| if (T == Expr and tag == .string)
                     return std.mem.eql(u8, x, b.string)
                 else
-                    return equal(x, @field(b, @tagName(tag))),
+                    return compare(x, @field(b, @tagName(tag)), deep),
             }
         },
         .void => return true,
         else => return a == b,
     }
+}
+
+test alike {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const list = [_][]const u8{
+        "SELECT a FROM (SELECT b FROM 'x.csv' WHERE b IN (SELECT 1)) t",
+        "SELECT a FROM (SELECT b FROM 'X.csv' WHERE b IN (SELECT 1)) t",
+        "SELECT a FROM (SELECT b FROM 'x.csv' WHERE b IN (SELECT 2)) t",
+        "SELECT a FROM (SELECT b FROM 'x.csv' WHERE b IN (SELECT 1)) t LIMIT 1",
+    };
+    var trees: [2][list.len]*const Select = undefined;
+    var diag: Diagnostic = .{};
+    for (&trees) |*to| for (to, list) |*tree, text| {
+        var p: Parser = try .init(arena_state.allocator(), text, &diag);
+        tree.* = (try p.next()).?.select;
+    };
+    for (trees[0], 0..) |a, i| for (trees[1], 0..) |b, k| try std.testing.expectEqual(i == k, alike(a, b));
 }
 
 pub const SelectItem = union(enum) {
