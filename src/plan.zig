@@ -290,6 +290,8 @@ const Relation = struct {
     kind: run.JoinKind,
     /// Subqueries that became joins cannot be seen by name.
     visible: bool = true,
+    /// Rows can be absent, after an outer join.
+    optional: bool = false,
     on: ?*const Expr = null,
     /// Conditions on this relation alone.
     filters: std.ArrayList(NodeIndex) = .empty,
@@ -408,6 +410,8 @@ const Block = struct {
     bound: std.ArrayList(Alias) = .empty,
     /// Set if the relation is the result of grouping.
     grouping: ?*Grouping = null,
+    /// Columns of joins with USING.
+    merged: std.ArrayList(Merged) = .empty,
     /// The rows that are left of the relations so far, if they were joined already.
     settled: ?*const run.JoinTable = null,
     settled_set: Set = 0,
@@ -425,6 +429,131 @@ const Block = struct {
         return b.relations.items.len - 1;
     }
 
+    /// Two columns that count as one if a query names them without a table.
+    const Merged = struct {
+        name: []const u8,
+        /// The one that `*` shows, and the one that it leaves out.
+        shown: Place,
+        hidden: Place,
+        /// Where the value comes from. Null if it can come from both.
+        source: ?Place,
+    };
+
+    fn placeOf(b: *Block, place: Place) Error!*const Expr {
+        const e = try b.e.arena.create(Expr);
+        e.* = .{ .place = .{ .relation = place.relation, .column = place.column } };
+        return e;
+    }
+
+    /// The condition of a join. The right side is the last relation.
+    fn joinCondition(b: *Block, j: @FieldType(sql.From, "join"), first: usize) Error!?*const Expr {
+        const arena = b.e.arena;
+        const last = b.relations.items.len - 1;
+        const right = b.relations.items[last].table;
+        var names: std.ArrayList([]const u8) = .empty;
+        try names.appendSlice(arena, j.using);
+        if (j.natural) {
+            for (right.columns) |c| for (b.relations.items[first..last]) |r| if (r.table.find(c.name) != null) {
+                try names.append(arena, c.name);
+                break;
+            };
+            if (names.items.len == 0) return b.fail("a NATURAL JOIN needs columns with the same name", .{});
+        }
+        if (names.items.len == 0) return j.on;
+        var result: ?*const Expr = null;
+        for (names.items) |name| {
+            const own: Place = .{ .relation = last, .column = right.find(name) orelse return b.fail("the right side of the join has no column {s}", .{name}) };
+            // A column that was merged before is one column.
+            var left: ?Place = null;
+            for (b.relations.items[first..last], first..) |r, i| {
+                const column = r.table.find(name) orelse continue;
+                const place: Place = .{ .relation = i, .column = column };
+                const hidden = for (b.merged.items) |m| {
+                    if (std.meta.eql(m.hidden, place)) break true;
+                } else false;
+                if (hidden) continue;
+                if (left != null) return b.fail("the column {s} is ambiguous", .{name});
+                left = place;
+            }
+            var other = left orelse return b.fail("the left side of the join has no column {s}", .{name});
+            var source: ?Place = if (j.kind == .full) null else if (j.kind == .right) own else other;
+            const shown = other;
+            for (b.merged.items, 0..) |m, i| if (std.meta.eql(m.shown, shown)) {
+                if (m.source == null or j.kind == .full) return b.fail("USING after a FULL JOIN with USING on the same column is not supported yet", .{});
+                if (j.kind != .right) source = m.source;
+                other = m.source.?;
+                _ = b.merged.orderedRemove(i);
+                // Still hidden, but no longer what the name means.
+                try b.merged.append(arena, .{ .name = "", .shown = m.shown, .hidden = m.hidden, .source = m.source });
+                break;
+            };
+            try b.merged.append(arena, .{ .name = name, .shown = shown, .hidden = own, .source = source });
+            const equal = try arena.create(Expr);
+            equal.* = .{ .binary = .{ .op = .eq, .left = try b.placeOf(other), .right = try b.placeOf(own) } };
+            if (result) |before| {
+                const both_ = try arena.create(Expr);
+                both_.* = .{ .binary = .{ .op = .@"and", .left = before, .right = equal } };
+                result = both_;
+            } else result = equal;
+        }
+        return result;
+    }
+
+    fn mergedColumn(b: *const Block, name: @FieldType(Expr, "column")) ?Merged {
+        if (name.table != null) return null;
+        for (b.merged.items) |m| if (std.ascii.eqlIgnoreCase(m.name, name.name)) return m;
+        return null;
+    }
+
+    /// Runs a RIGHT or FULL JOIN of everything so far with the last relation. First as a left join,
+    /// and then the rows of the right side that found no partner come after.
+    fn outerJoin(b: *Block, full: bool) Error!void {
+        const arena = b.e.arena;
+        const last = b.relations.items.len - 1;
+        for (b.on.items) |on| try b.addWhere(on);
+        b.on = .empty;
+        try b.settle(true);
+        const joined = b.settled.?;
+        const rows = b.relations.items[last].table.rows;
+        const column = std.mem.indexOfScalar(u32, joined.relations, @intCast(last)).?;
+        const found = try arena.alloc(u64, table.bitWords(rows));
+        @memset(found, 0);
+        var kept: usize = 0;
+        if (joined.rows > 0) for (joined.ids[column]) |id| if (id != vector.absent) {
+            found[id / 64] |= @as(u64, 1) << @intCast(id % 64);
+            kept += 1;
+        };
+        if (full) kept = joined.rows;
+        var missing: usize = rows;
+        for (found) |word| missing -= @popCount(word);
+        const ids = try arena.alloc([]u32, joined.relations.len);
+        for (ids, 0..) |*to, k| {
+            to.* = try arena.alloc(u32, kept + missing);
+            var n: usize = 0;
+            if (joined.rows > 0) for (joined.ids[k], joined.ids[column]) |id, partner| if (full or partner != vector.absent) {
+                to.*[n] = id;
+                n += 1;
+            };
+            if (k != column) {
+                @memset(to.*[n..], vector.absent);
+            } else for (0..rows) |row| if (!table.getBit(found, row)) {
+                to.*[n] = @intCast(row);
+                n += 1;
+            };
+        }
+        const t = try arena.create(run.JoinTable);
+        t.* = .{ .relations = joined.relations, .rows = kept + missing, .ids = ids };
+        if (t.rows >= vector.absent) return error.OutOfMemory;
+        b.settled = t;
+        for (b.relations.items, 0..) |*r, i| {
+            r.kind = .inner;
+            r.optional = full or i != last;
+        }
+        // Columns can be NULL now that could not before.
+        b.nodes = .empty;
+        b.bound = .empty;
+    }
+
     fn addFrom(b: *Block, item: *const sql.From) Error!void {
         const e = b.e;
         switch (item.*) {
@@ -436,17 +565,23 @@ const Block = struct {
                 _ = try b.addRelation(.{ .name = "", .table = try e.setOperation(x.op, x.all, left, try e.query(x.right, b.names, null)), .kind = .inner });
             },
             .join => |j| {
+                const first = b.relations.items.len;
                 try b.addFrom(j.left);
-                if (j.kind == .left) {
-                    if (j.right.* == .join) return b.fail("a join on the right side of a LEFT JOIN is not supported yet", .{});
-                    try b.addFrom(j.right);
-                    const r = &b.relations.items[b.relations.items.len - 1];
-                    r.kind = .left;
-                    r.on = j.on;
-                } else {
-                    try b.addFrom(j.right);
-                    if (j.on) |on| try b.on.append(e.arena, on);
+                const special = j.kind != .inner or j.using.len > 0 or j.natural;
+                if (special and j.right.* == .join) return b.fail("a join on the right side of an outer join, or one with USING, is not supported yet", .{});
+                const outer = j.kind == .right or j.kind == .full;
+                if (outer and first > 0) return b.fail("a RIGHT or FULL JOIN must come first in FROM", .{});
+                try b.addFrom(j.right);
+                const on = if (special) try b.joinCondition(j, first) else j.on;
+                if (j.kind == .inner) {
+                    if (on) |x| try b.on.append(e.arena, x);
+                    return;
                 }
+                const r = &b.relations.items[b.relations.items.len - 1];
+                r.kind = .left;
+                r.optional = true;
+                r.on = on;
+                if (outer) try b.outerJoin(j.kind == .full);
             },
         }
     }
@@ -456,6 +591,7 @@ const Block = struct {
     const Place = struct { relation: usize, column: usize };
 
     fn resolve(b: *Block, name: @FieldType(Expr, "column")) Error!?Place {
+        if (b.mergedColumn(name)) |m| return m.source orelse m.shown;
         var found: ?Place = null;
         for (b.relations.items, 0..) |r, i| {
             if (!r.visible) continue;
@@ -497,7 +633,7 @@ const Block = struct {
             .op = .{ .column = .{ .relation = @intCast(relation), .index = @intCast(column) } },
             .min = if (c.type.kind == .double) std.math.minInt(i64) else c.min,
             .max = if (c.type.kind == .double) std.math.maxInt(i64) else c.max,
-            .nullable = c.valid != null or r.kind == .left,
+            .nullable = c.valid != null or r.optional,
             .strings = c.strings,
         });
     }
@@ -572,6 +708,7 @@ const Block = struct {
         for (b.bound.items) |a| if (sql.equal(a.expr, e)) return a.node;
         const node = if (b.grouping) |g| try b.bindGrouped(g, e) orelse try b.bindNew(e) else try b.bindNew(e);
         if (b.aliases.len == 0) switch (e.*) {
+            .column => |c| if (b.mergedColumn(c) != null) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             .case, .call, .like, .in_list => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             else => {},
         };
@@ -581,6 +718,8 @@ const Block = struct {
     fn bindNew(b: *Block, e: *const Expr) Error!NodeIndex {
         switch (e.*) {
             .column => |c| {
+                if (b.mergedColumn(c)) |m| if (m.source == null)
+                    return b.call("coalesce", &.{ try b.placeOf(m.shown), try b.placeOf(m.hidden) });
                 const place = try b.resolve(c) orelse return b.fail("there is no column {s}", .{c.name});
                 return b.columnNode(place.relation, place.column);
             },
@@ -1428,7 +1567,7 @@ const Block = struct {
         const query = try arena.create(sql.Select);
         query.* = .{ .items = items, .where = c.own, .group_by = c.inner_keys.items };
         const t = try b.e.query(query, names, inner);
-        const index = try b.addRelation(.{ .name = "", .table = t, .kind = .left, .visible = false });
+        const index = try b.addRelation(.{ .name = "", .table = t, .kind = .left, .optional = true, .visible = false });
         for (c.outer_keys.items, 1..) |e, i| {
             var outer = try b.value(e);
             var own = try b.columnNode(index, i);
@@ -1551,7 +1690,7 @@ const Block = struct {
             const set = b.uses(c);
             const relations = b.relations.items;
             if (b.settled != null) {
-                try rest.append(arena, c);
+                if (!try b.distributeLate(c)) try rest.append(arena, c);
                 continue;
             }
             if (@popCount(set) == 1 and relations[@ctz(set)].kind == .inner) {
@@ -1572,6 +1711,31 @@ const Block = struct {
             try rest.append(arena, c);
         }
         b.conjuncts = rest;
+    }
+
+    /// Finds the place of a condition on relations that come after what is joined already.
+    fn distributeLate(b: *Block, c: NodeIndex) Error!bool {
+        const arena = b.e.arena;
+        const node = b.at(c);
+        const relations = b.relations.items;
+        const set = b.uses(c);
+        if (set == 0) return false;
+        const last = 63 - @clz(set);
+        const r = &relations[last];
+        if (r.attached or r.kind != .inner) return false;
+        if (@popCount(set) == 1) {
+            try r.filters.append(arena, c);
+            return true;
+        }
+        if (node.op != .compare or node.op.compare.op != .eq) return false;
+        const x = node.op.compare;
+        const flipped = b.uses(x.left) == single(last);
+        const own = if (flipped) x.left else x.right;
+        const other = if (flipped) x.right else x.left;
+        if (b.uses(own) != single(last) or b.uses(other) & single(last) != 0) return false;
+        try r.inner_keys.append(arena, own);
+        try r.outer_keys.append(arena, other);
+        return true;
     }
 
     /// Whether some rows of `child` can have the same keys. A guess from the ranges of the keys.
@@ -1677,6 +1841,11 @@ const Block = struct {
     fn settle(b: *Block, again: bool) Error!void {
         const arena = b.e.arena;
         if ((b.settled != null and !again) or b.busy or b.grouping != null) return;
+        if (b.settled != null and b.conjuncts.items.len == 0) {
+            for (b.relations.items) |r| {
+                if (!r.attached) break;
+            } else return;
+        }
         if (b.relations.items.len == 1 and b.conjuncts.items.len == 0) return;
         try b.distribute();
         const root = try b.arrange();
@@ -1769,8 +1938,8 @@ const Block = struct {
     /// The relations as a pipeline sees them, where `root` has changed places with the first.
     fn runtime(b: *const Block, root: usize) Allocator.Error![]vector.Relation {
         const result = try b.e.arena.alloc(vector.Relation, b.relations.items.len);
-        for (result, b.relations.items) |*to, from| to.* = .{ .columns = from.table.columns, .rows = from.table.rows, .optional = from.kind == .left };
-        result[root].optional = false;
+        for (result, b.relations.items) |*to, from| to.* = .{ .columns = from.table.columns, .rows = from.table.rows, .optional = from.optional };
+        if (b.settled == null) result[root].optional = false;
         std.mem.swap(vector.Relation, &result[0], &result[root]);
         return result;
     }
@@ -2093,6 +2262,7 @@ const References = struct {
 
     fn visit(f: *References, e: *const Expr) Error!void {
         switch (e.*) {
+            .place => |p| f.set |= single(p.relation),
             .column => |c| for (f.block.relations.items, 0..) |r, i| {
                 if (c.table) |t| if (!std.ascii.eqlIgnoreCase(t, r.name)) continue;
                 if (r.table.find(c.name) != null) f.set |= single(i);
@@ -2397,6 +2567,14 @@ fn finish(e: *Engine, b: *const Block, q: *const sql.Select) Error!*const Table 
                     // Not by name, since two columns can have the same.
                     const column = try arena.create(Expr);
                     column.* = .{ .place = .{ .relation = relation, .column = at } };
+                    if (only == null) {
+                        const place: Block.Place = .{ .relation = relation, .column = at };
+                        const hidden = for (block.merged.items) |m| {
+                            if (std.meta.eql(m.hidden, place)) break true;
+                            if (m.name.len > 0 and std.meta.eql(m.shown, place)) column.* = .{ .column = .{ .name = m.name } };
+                        } else false;
+                        if (hidden) continue;
+                    }
                     try items.append(arena, .{ .expr = .{ .expr = column, .name = c.name, .named = false } });
                 }
             }
@@ -2650,7 +2828,8 @@ fn separately(e: *Engine, block: *Block, g: *Grouping) Error!*const Table {
 fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates: []const Grouping.Item, order: []const run.OrderKey, limit: ?usize, having: []const run.Having) Error!*const Table {
     const arena = e.arena;
     var rows: u128 = 1;
-    for (block.relations.items) |r| if (r.kind == .inner or r.kind == .left) {
+    if (block.settled) |t| rows = @max(t.rows, 1);
+    for (block.relations.items) |r| if ((r.kind == .inner or r.kind == .left) and !(block.settled != null and r.attached)) {
         rows *|= @max(r.table.rows, 1);
     };
     const plan = try arena.create(run.GroupPlan);

@@ -74,13 +74,22 @@ pub const SelectItem = union(enum) {
 };
 pub const OrderItem = struct { expr: *const Expr, descending: bool = false, nulls_first: bool = false };
 pub const SetOp = enum { @"union", intersect, except };
-pub const JoinKind = enum { inner, left };
+pub const JoinKind = enum { inner, left, right, full };
 pub const From = union(enum) {
     table: struct { name: []const u8, alias: []const u8, columns: []const []const u8 },
     query: struct { select: *const Select, alias: []const u8, columns: []const []const u8 },
     values: struct { rows: []const []const *const Expr, alias: []const u8, columns: []const []const u8 },
     set: struct { op: SetOp, all: bool, left: *const Select, right: *const Select },
-    join: struct { kind: JoinKind, left: *const From, right: *const From, on: ?*const Expr },
+    join: struct {
+        kind: JoinKind,
+        left: *const From,
+        right: *const From,
+        on: ?*const Expr,
+        /// Columns that both sides have, which must be equal and count as one.
+        using: []const []const u8 = &.{},
+        /// USING all columns that both sides have.
+        natural: bool = false,
+    },
 };
 pub const With = struct { name: []const u8, columns: []const []const u8, select: *const Select };
 pub const Select = struct {
@@ -422,28 +431,36 @@ pub const Parser = struct {
         while (true) {
             var kind: JoinKind = .inner;
             var condition = true;
-            if (try p.accept("left")) {
+            const natural = try p.accept("natural");
+            if (natural) condition = false;
+            if (p.at("left") or p.at("right") or p.at("full")) {
+                kind = if (p.at("left")) .left else if (p.at("right")) .right else .full;
+                try p.advance();
                 _ = try p.accept("outer");
-                kind = .left;
             } else if (try p.accept("cross")) {
                 condition = false;
             } else if (try p.accept("inner")) {} else if (p.at("join")) {} else {
-                for ([_][]const u8{ "right", "full", "natural", "asof", "semi", "anti", "positional" }) |word|
+                for ([_][]const u8{ "asof", "semi", "anti", "positional" }) |word|
                     if (p.at(word)) return p.diag.fail("{s} joins are not supported yet", .{word});
                 return left;
             }
             try p.expect("join");
             const right = try p.fromPrimary();
             var on: ?*const Expr = null;
+            var using: []const []const u8 = &.{};
             if (condition) {
-                if (p.at("using")) return p.diag.fail("USING is not supported yet", .{});
-                try p.expect("on");
-                on = try p.expr();
+                if (try p.accept("using")) {
+                    if (!p.at("(")) return p.unexpected("(");
+                    using = try p.columnNames();
+                } else {
+                    try p.expect("on");
+                    on = try p.expr();
+                }
             }
             p.operators += 1;
             if (p.operators > max_operators) return p.diag.fail("the query has too many operators", .{});
             const joined = try p.arena.create(From);
-            joined.* = .{ .join = .{ .kind = kind, .left = left, .right = right, .on = on } };
+            joined.* = .{ .join = .{ .kind = kind, .left = left, .right = right, .on = on, .using = using, .natural = natural } };
             left = joined;
         }
     }

@@ -59,6 +59,24 @@ SELECT v.a, v.n, count(t.id), count(*), sum(t.b), min(t.d), max(t.p), count(t.b)
 SELECT v.n, count(t.id), count(*), sum(t.b + 1) FROM v LEFT JOIN t ON v.a = t.a AND t.b > 3 AND t.s LIKE 'a%' GROUP BY v.n ORDER BY 2 DESC, 1 LIMIT 3
 SELECT v.a, count(t.id) FROM v LEFT JOIN t ON v.a = t.a WHERE t.b IS NULL GROUP BY v.a
 SELECT v.a, u.q, count(t.id) FROM v JOIN u ON v.a = u.a LEFT JOIN t ON v.a = t.a GROUP BY v.a, u.q HAVING count(t.id) > 40
+SELECT t.id, u.id FROM t RIGHT JOIN u ON t.a = u.a AND t.b > 2
+SELECT t.id, u.id, u.s FROM t FULL JOIN u ON t.a = u.a AND t.s = u.s
+SELECT t.id, u.id FROM t FULL JOIN u ON t.id = u.id AND u.q > 2 WHERE t.a > 2 OR u.a > 2
+SELECT count(*), count(t.id), sum(u.q) FROM t FULL JOIN u ON t.id = u.id + 290
+SELECT a, count(*), sum(t.p) FROM t FULL JOIN u USING (a) GROUP BY a
+SELECT * FROM u JOIN v USING (a)
+SELECT * FROM u LEFT JOIN v USING (a, s)
+SELECT * FROM u RIGHT JOIN v USING (s)
+SELECT * FROM u FULL JOIN v USING (s, a)
+SELECT * FROM u NATURAL JOIN v
+SELECT a, u.a, v.a FROM u RIGHT JOIN v USING (a)
+SELECT x.id, y.id, z.n FROM u x FULL JOIN u y ON x.id = y.a JOIN v z ON z.a = y.a AND z.a = x.id
+SELECT x.id, y.id, z.n FROM u x RIGHT JOIN u y ON x.id = y.a LEFT JOIN v z ON z.a = x.a
+SELECT x.id, y.id, z.n FROM u x FULL JOIN u y ON x.id = y.a FULL JOIN v z ON z.a = x.a
+SELECT x.id, y.id FROM u x FULL JOIN u y ON x.id = y.a WHERE EXISTS (SELECT 1 FROM v WHERE v.a = y.a)
+SELECT id, n FROM t JOIN u USING (id) JOIN v ON u.a = v.a
+SELECT id, x.a, y.a, z.a FROM t x JOIN u y USING (id) LEFT JOIN u z USING (id)
+SELECT t.id FROM t FULL JOIN (SELECT * FROM u WHERE id > 1000) w ON t.id = w.id
 SELECT u.id, v.n FROM u, v
 SELECT u.id, v.n FROM u, v WHERE u.a < v.a
 SELECT x.id, y.id FROM u x JOIN u y ON x.a = y.a WHERE x.id < y.id
@@ -209,7 +227,7 @@ class Maker:
             on = f"{self.column(kind, tables)} = {self.column(kind, [new])}"
             if r.random() < 0.3:
                 on += f" AND {self.condition(tables + [new], 1)}"
-            source += f" {r.choice(['JOIN', 'LEFT JOIN'])} {new[1]} {new[0]} ON {on}"
+            source += f" {r.choice(['JOIN', 'JOIN', 'LEFT JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN'])} {new[1]} {new[0]} ON {on}"
             tables.append(new)
         where = []
         if r.random() < 0.6:

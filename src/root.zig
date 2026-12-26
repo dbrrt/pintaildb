@@ -261,7 +261,7 @@ test "what is not supported is refused by name" {
     try expectQuery("SELECT sum(k) FROM t", "sum of varchar is not supported");
     try expectQuery("SELECT sum(x) FROM t", "there is no column x");
     try expectQuery("SELECT count(*) FROM t WHERE n", "a condition is needed, but this is bigint");
-    try expectQuery("SELECT count(*) FROM t FULL JOIN u ON true", "full joins are not supported yet");
+    try expectQuery("SELECT count(*) FROM t ASOF JOIN u ON true", "asof joins are not supported yet");
     try expectQuery("SELECT sum(n * 9223372036854775807) FROM t", "a value does not fit in 64 bits");
 }
 
@@ -383,6 +383,9 @@ test "joins" {
     try expectJoin("SELECT id, q FROM t JOIN u ON t.a = u.a ORDER BY id, q", "id,q\n1,1.50\n2,2.25\n2,NULL\n4,2.25\n4,NULL\n");
     try expectJoin("SELECT id, u.s FROM t LEFT JOIN u ON t.a = u.a AND q > 1 ORDER BY id", "id,s\n1,x\n2,x\n3,NULL\n4,x\n5,NULL\n");
     try expectJoin("SELECT count(*) AS n FROM t, u", "n\n20\n");
+    try expectJoin("SELECT id, q FROM t RIGHT JOIN u ON t.a = u.a AND q > 1 ORDER BY id, q", "id,q\n1,1.50\n2,2.25\n4,2.25\nNULL,9.00\nNULL,NULL\n");
+    try expectJoin("SELECT a, t.s, u.s FROM t FULL JOIN u USING (a) WHERE id IS NULL OR u.a IS NULL ORDER BY a", "a,s,s\n7,z,NULL\nNULL,y,NULL\nNULL,NULL,z\n");
+    try expectJoin("SELECT * FROM t NATURAL JOIN u", "id,a,s,q\n1,1,x,1.50\n");
     try expectJoin("SELECT id FROM t, u WHERE t.a < u.a AND t.s = u.s", "id\n1\n");
 }
 
