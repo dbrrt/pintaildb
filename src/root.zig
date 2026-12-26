@@ -471,6 +471,16 @@ fn expectScript(script: []const u8, expected: []const u8) !void {
     }
 }
 
+test "window functions" {
+    const t = "CREATE TABLE t (g VARCHAR, i INTEGER, v INTEGER); INSERT INTO t VALUES ('a', 1, 10), ('b', 2, 5), ('a', 3, NULL), ('a', 4, 10), ('b', 5, 7); ";
+    try expectScript(t ++ "SELECT i, row_number() OVER (PARTITION BY g ORDER BY i) AS n, rank() OVER (ORDER BY v) AS r, sum(v) OVER (ORDER BY i) AS s, lag(v, 1, 0) OVER w AS l FROM t WINDOW w AS (PARTITION BY g ORDER BY i) ORDER BY i", "i,n,r,s,l\n1,1,3,10,0\n2,1,1,15,0\n3,2,5,15,10\n4,3,3,25,NULL\n5,2,2,32,5\n");
+    try expectScript(t ++ "SELECT i, max(v) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS m, count(*) OVER (ORDER BY v RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) AS c FROM t ORDER BY i", "i,m,c\n1,10,2\n2,10,1\n3,10,1\n4,10,2\n5,10,2\n");
+    try expectScript(t ++ "SELECT g, i FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY i DESC) = 1 ORDER BY g", "g,i\na,4\nb,5\n");
+    try expectScript(t ++ "SELECT g, sum(v) AS s, rank() OVER (ORDER BY sum(v) DESC) AS r FROM t GROUP BY g ORDER BY r", "g,s,r\na,20,1\nb,12,2\n");
+    try expectScript(t ++ "SELECT count(*) AS n, max(r) AS m FROM (SELECT row_number() OVER (ORDER BY i) AS r FROM t WHERE i > 9) x", "n,m\n0,NULL\n");
+    try expectScript(t ++ "SELECT i FROM t WHERE row_number() OVER (ORDER BY i) = 1", "a window function is not allowed in WHERE");
+}
+
 test "joins" {
     try expectJoin("SELECT id, q FROM t JOIN u ON t.a = u.a ORDER BY id, q", "id,q\n1,1.50\n2,2.25\n2,NULL\n4,2.25\n4,NULL\n");
     try expectJoin("SELECT id, u.s FROM t LEFT JOIN u ON t.a = u.a AND q > 1 ORDER BY id", "id,s\n1,x\n2,x\n3,NULL\n4,x\n5,NULL\n");

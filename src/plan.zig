@@ -9,6 +9,7 @@ const sql = @import("sql.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
 const run = @import("run.zig");
+const window = @import("window.zig");
 const Allocator = std.mem.Allocator;
 const Error = sql.Error;
 const Expr = sql.Expr;
@@ -458,7 +459,23 @@ fn walk(e: *const Expr, context: anytype, comptime f: fn (@TypeOf(context), *con
         .cast => |x| try f(context, x.value),
         .call => |x| for (x.args) |a| try f(context, a),
         .aggregate => |x| if (x.arg) |a| try f(context, a),
+        .window => |x| {
+            for (x.args) |a| try f(context, a);
+            for (x.over.partition) |a| try f(context, a);
+            for (x.over.order) |o| try f(context, o.expr);
+        },
     }
+}
+
+fn hasWindow(e: *const Expr) bool {
+    var finder: struct {
+        found: bool = false,
+        fn visit(s: *@This(), x: *const Expr) Error!void {
+            if (x.* == .window) s.found = true else try walk(x, s, visit);
+        }
+    } = .{};
+    finder.visit(e) catch {};
+    return finder.found;
 }
 
 fn hasAggregate(e: *const Expr) bool {
@@ -492,6 +509,12 @@ const Block = struct {
     /// The rows that are left of the relations so far, if they were joined already.
     settled: ?*const run.JoinTable = null,
     settled_set: Set = 0,
+    /// A relation with one row for each settled row, in the same order.
+    aligned: ?usize = null,
+    /// The SELECT list, for conditions that use its names.
+    items: []const sql.SelectItem = &.{},
+    /// Whether these names can stand for window functions.
+    qualifying: bool = false,
     /// The relations that something still reads after the conditions without subqueries.
     referenced: Set = std.math.maxInt(Set),
     busy: bool = false,
@@ -787,7 +810,7 @@ const Block = struct {
         const node = if (b.grouping) |g| try b.bindGrouped(g, e) orelse try b.bindNew(e) else try b.bindNew(e);
         if (b.aliases.len == 0) switch (e.*) {
             .column => |c| if (b.mergedColumn(c) != null) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
-            .case, .call, .like, .in_list => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
+            .case, .call, .like, .in_list, .window => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             else => {},
         };
         return node;
@@ -798,7 +821,16 @@ const Block = struct {
             .column => |c| {
                 if (b.mergedColumn(c)) |m| if (m.source == null)
                     return b.call("coalesce", &.{ try b.placeOf(m.shown), try b.placeOf(m.hidden) });
-                const place = try b.resolve(c) orelse return b.fail("there is no column {s}", .{c.name});
+                const place = try b.resolve(c) orelse {
+                    const item = (if (c.table == null) namedItem(b.items, c.name) else null) orelse
+                        return b.fail("there is no column {s}", .{c.name});
+                    if (hasWindow(item) and !b.qualifying) return b.fail("a window function is not allowed here", .{});
+                    // Names inside of the item are those of tables.
+                    const items = b.items;
+                    defer b.items = items;
+                    b.items = &.{};
+                    return b.bind(item);
+                };
                 return b.columnNode(place.relation, place.column);
             },
             .place => |p| return b.columnNode(p.relation, p.column),
@@ -810,6 +842,7 @@ const Block = struct {
             .string => |text| return b.textNode(text),
             .interval => return b.fail("an interval can only be added to a date", .{}),
             .aggregate => return b.fail("an aggregate is not allowed here", .{}),
+            .window => |x| return b.windowFunction(x.func, x.args, x.over),
             .binary => |x| return b.bindBinary(x.op, x.left, x.right),
             .not => |x| return b.negate(try b.condition(x)),
             .is_null => |x| {
@@ -853,12 +886,12 @@ const Block = struct {
     fn bindGrouped(b: *Block, g: *Grouping, e: *const Expr) Error!?NodeIndex {
         switch (e.*) {
             .aggregate => return try b.columnNode(0, g.keys.items.len + try g.aggregate(e)),
-            .null, .boolean, .number, .double, .date, .string, .interval, .scalar, .exists, .in_query => return null,
+            .null, .boolean, .number, .double, .date, .string, .interval, .scalar, .exists, .in_query, .window => return null,
             .column => |c| if (try g.block.resolve(c) == null) {
                 if (c.table == null) if (namedItem(g.items, c.name)) |item| if (!sql.equal(item, e)) return try b.bind(item);
                 return b.fail("there is no column {s}", .{c.name});
             },
-            else => if (hasAggregate(e)) return null,
+            else => if (hasAggregate(e) or hasWindow(e)) return null,
         }
         // Subqueries inside of `e` are looked at when its parts are bound.
         if (hasQuery(e)) return null;
@@ -1516,6 +1549,181 @@ const Block = struct {
         return b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .lookup = .{ .arg = arg, .bits = bits } }, .min = 0, .max = 1, .nullable = n.nullable, .can_fail = n.can_fail });
     }
 
+    // --- Values that do not come from one row alone
+
+    /// Makes sure that the rows so far are settled.
+    fn fixRows(b: *Block) Error!*const run.JoinTable {
+        const arena = b.e.arena;
+        if (b.busy) return b.fail("this is not supported in the condition of an outer join yet", .{});
+        try b.settle(true);
+        if (b.settled) |t| return t;
+        const rows = b.relations.items[0].table.rows;
+        const t = try arena.create(run.JoinTable);
+        t.* = .{ .relations = try arena.dupe(u32, &.{0}), .rows = rows, .ids = try arena.dupe([]u32, &.{try b.positions(rows)}) };
+        b.relations.items[0].attached = true;
+        b.settled = t;
+        b.settled_set = single(0);
+        return t;
+    }
+
+    fn positions(b: *Block, rows: usize) Allocator.Error![]u32 {
+        const ids = try b.e.arena.alloc(u32, rows);
+        for (ids, 0..) |*id, i| id.* = @intCast(i);
+        return ids;
+    }
+
+    /// The values of some nodes for each settled row.
+    fn evaluate(b: *Block, nodes: []const NodeIndex) Error!*const Table {
+        const arena = b.e.arena;
+        const settled = try b.fixRows();
+        const p = try arena.create(run.Pipeline);
+        p.* = .{ .nodes = b.nodes.items, .relations = try b.runtime(0), .rows = settled.rows, .steps = &.{}, .sink = .{ .collect = nodes }, .source = settled };
+        const workers = try run.execute(b.e.gpa, arena, p, b.e.pool, b.e.diag);
+        defer run.free(workers);
+        const infos = try arena.alloc(run.ColumnInfo, nodes.len);
+        for (infos, nodes) |*info, node| info.* = .{ .name = "", .type = b.at(node).type, .strings = b.at(node).strings };
+        return b.tableOf(workers, infos);
+    }
+
+    /// A column with one value for each settled row, as if some table had it.
+    fn attachColumn(b: *Block, c: table.Column) Error!NodeIndex {
+        const arena = b.e.arena;
+        const settled = b.settled.?;
+        const t = try arena.create(Table);
+        if (b.aligned) |i| {
+            const r = &b.relations.items[i];
+            t.* = .{ .name = "", .columns = try std.mem.concat(arena, table.Column, &.{ r.table.columns, &.{c} }), .rows = settled.rows };
+            r.table = t;
+            return b.columnNode(i, t.columns.len - 1);
+        }
+        t.* = .{ .name = "", .columns = try arena.dupe(table.Column, &.{c}), .rows = settled.rows };
+        const i = try b.addRelation(.{ .name = "", .table = t, .kind = .inner, .visible = false, .attached = true });
+        const more = try arena.create(run.JoinTable);
+        more.* = settled.*;
+        more.relations = try std.mem.concat(arena, u32, &.{ settled.relations, &.{@as(u32, @intCast(i))} });
+        const ids = if (settled.rows == 0) &.{} else settled.ids;
+        more.ids = try std.mem.concat(arena, []u32, &.{ ids, &.{try b.positions(settled.rows)} });
+        b.settled = more;
+        b.settled_set |= single(i);
+        b.aligned = i;
+        return b.columnNode(i, 0);
+    }
+
+    fn windowFunction(b: *Block, func: window.Function, args: []const *const Expr, over: *const sql.Over) Error!NodeIndex {
+        const arena = b.e.arena;
+        const name = @tagName(func);
+        _ = try b.fixRows();
+        // First the keys of the partitions, then those of the order, then the arguments.
+        var nodes: std.ArrayList(NodeIndex) = .empty;
+        var order: std.ArrayList(run.OrderKey) = .empty;
+        for (over.partition) |e| {
+            try order.append(arena, .{ .column = nodes.items.len, .descending = false, .nulls_first = false });
+            try nodes.append(arena, try b.canonical(try b.value(e)));
+        }
+        const partitions = nodes.items.len;
+        for (over.order) |o| {
+            try order.append(arena, .{ .column = nodes.items.len, .descending = o.descending, .nulls_first = o.nulls_first });
+            try nodes.append(arena, try b.canonical(try b.value(o.expr)));
+        }
+        const orders = nodes.items.len;
+
+        const least: usize, const most: usize = switch (func) {
+            .row_number, .rank, .dense_rank, .percent_rank, .cume_dist => .{ 0, 0 },
+            .ntile, .first_value, .last_value, .sum, .avg, .min, .max => .{ 1, 1 },
+            .nth_value => .{ 2, 2 },
+            .count => .{ 0, 1 },
+            .lag, .lead => .{ 1, 3 },
+        };
+        if (args.len < least or args.len > most) return b.fail("{s} does not take {d} arguments", .{ name, args.len });
+        var call_: window.Call = .{ .function = func };
+        const counted: ?usize = switch (func) {
+            .ntile => 0,
+            .nth_value => 1,
+            .lag, .lead => if (args.len > 1) 1 else null,
+            else => null,
+        };
+        if (counted) |i| {
+            const node = try b.value(args[i]);
+            const n = b.constantOf(node);
+            if (n == null or b.at(node).type.kind != .bigint) return b.fail("{s} needs a constant whole number", .{name});
+            if (n.? < 1 and func != .lag and func != .lead) return b.fail("{s} needs a number above 0", .{name});
+            call_.offset = n.?;
+        }
+        var result: table.Column = .{ .name = "", .type = .{ .kind = .bigint } };
+        if (args.len > 0 and func != .ntile) {
+            var arg = try b.value(args[0]);
+            if (args.len == 3) {
+                // Both get the same type, and the same codes for strings.
+                var both_ = [2]NodeIndex{ try b.value(args[2]), arg };
+                _ = try b.case(&.{try b.boolean(false)}, &both_);
+                arg = both_[1];
+                try nodes.append(arena, arg);
+                try nodes.append(arena, both_[0]);
+            } else {
+                if ((func == .min or func == .max) and b.at(arg).type.kind == .varchar) arg = try sorted(b, arg);
+                try nodes.append(arena, arg);
+            }
+            const n = b.at(arg);
+            if ((func == .sum or func == .avg) and !isNumber(n.type) and n.type.kind != .double and n.op != .null)
+                return b.fail("{s} of {s} is not supported", .{ name, @tagName(n.type.kind) });
+            if (func != .count) {
+                result.type = n.type;
+                result.strings = n.strings;
+            }
+        }
+        switch (func) {
+            .avg, .percent_rank, .cume_dist => result.type = .{ .kind = .double },
+            else => {},
+        }
+        call_.frame.mode = over.frame.mode;
+        inline for (.{ "start", "end" }) |side| {
+            const from = @field(over.frame, side);
+            const to = &@field(call_.frame, side);
+            to.kind = from.kind;
+            if (from.offset) |e| to.offset = try b.frameOffset(e, over, if (over.order.len == 1) b.at(nodes.items[partitions]).type else null);
+        }
+
+        const t = try b.evaluate(nodes.items);
+        if (args.len > 0 and func != .ntile) call_.arg = &t.columns[orders];
+        if (args.len == 3) call_.default = &t.columns[orders + 1];
+        const since = b.e.start();
+        const in: window.Input = .{
+            .items = try run.sortedRows(b.e.gpa, arena, t, order.items, t.rows, b.e.pool),
+            .partition = t.columns[0..partitions],
+            .order = t.columns[partitions..orders],
+            .descending = over.order.len > 0 and over.order[0].descending,
+        };
+        const flags = try window.boundaries(arena, b.e.pool, in);
+        const out = try window.compute(b.e.gpa, arena, b.e.pool, in, flags, call_);
+        b.e.note(since, "  window function {s} on {d} rows", .{ name, t.rows });
+        if (out.overflow) return b.fail("a sum does not fit in 64 bits", .{});
+        result.values = .{ .w64 = out.values };
+        result.valid = out.valid;
+        if (t.rows > 0) result.min, result.max = result.values.range();
+        return b.attachColumn(result);
+    }
+
+    /// How far a frame reaches, in rows, groups, or units of the values.
+    fn frameOffset(b: *Block, e: *const Expr, over: *const sql.Over, key: ?Type) Error!i64 {
+        if (over.frame.mode != .range) {
+            const node = try b.value(e);
+            const n = b.constantOf(node);
+            if (n == null or n.? < 0 or b.at(node).type.kind != .bigint) return b.fail("a frame needs a constant whole number of rows", .{});
+            return n.?;
+        }
+        const t = key orelse return b.fail("RANGE with a distance needs one ORDER BY expression", .{});
+        if (e.* == .interval and t.kind == .date) {
+            if (e.interval.months != 0 or e.interval.days < 0) return b.fail("RANGE supports only intervals of days yet", .{});
+            return e.interval.days;
+        }
+        if (!isNumber(t)) return b.fail("RANGE with a distance is not supported for {s} yet", .{@tagName(t.kind)});
+        const node = try b.value(e);
+        if (!isNumber(b.at(node).type) or b.at(node).type.scale > t.scale) return b.fail("this distance does not fit the values of ORDER BY", .{});
+        const n = b.constantOf(try b.rescale(node, t.scale)) orelse return b.fail("a frame needs a constant distance", .{});
+        if (n < 0) return b.fail("a frame needs a distance that is not negative", .{});
+        return n;
+    }
+
     // --- Subqueries
 
     const Side = struct { inner: bool = false, outer: bool = false };
@@ -1590,9 +1798,9 @@ const Block = struct {
         const names = try b.e.with(q, b.names);
         const inner = try b.e.open(q, names);
         var c = try b.correlate(inner, q.where);
-        const plain = q.group_by.len == 0 and q.having == null and q.limit == null and q.offset == 0 and for (q.items) |item| {
+        const plain = q.group_by.len == 0 and q.having == null and q.qualify == null and q.limit == null and q.offset == 0 and for (q.items) |item| {
             if (item == .star and in != null) break false;
-            if (item == .expr and hasAggregate(item.expr.expr)) break false;
+            if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr))) break false;
         } else true;
         if (c.any() and !plain) return b.fail("a correlated subquery with groups or LIMIT is not supported yet", .{});
         if (in != null and (q.items.len != 1 or (plain and q.items[0] != .expr))) return b.fail("the subquery of IN needs one column", .{});
@@ -1705,6 +1913,12 @@ const Block = struct {
     }
 
     // --- Conditions and joins
+
+    fn addQualify(b: *Block, e: *const Expr) Error!void {
+        b.qualifying = true;
+        defer b.qualifying = false;
+        try b.addWhere(e);
+    }
 
     fn addWhere(b: *Block, e: *const Expr) Error!void {
         const arena = b.e.arena;
@@ -1965,7 +2179,7 @@ const Block = struct {
     /// Joins what there is so far, so that a correlated subquery can start from what is left.
     fn settle(b: *Block, again: bool) Error!void {
         const arena = b.e.arena;
-        if ((b.settled != null and !again) or b.busy or b.grouping != null) return;
+        if ((b.settled != null and !again) or b.busy or (b.grouping != null and !again)) return;
         if (b.settled != null and b.conjuncts.items.len == 0) {
             for (b.relations.items) |r| {
                 if (!r.attached) break;
@@ -1980,6 +2194,7 @@ const Block = struct {
         defer run.free(workers);
         b.settled = try run.joinTable(arena, b.e.pool, workers, relations, 0, 0);
         b.settled_set = set;
+        b.aligned = null;
         b.edges.clearRetainingCapacity();
         for (b.relations.items) |*r| {
             r.children = .empty;
@@ -2408,6 +2623,7 @@ const References = struct {
         if (q.where) |e| try f.visit(e);
         for (q.group_by) |e| try f.visit(e);
         if (q.having) |e| try f.visit(e);
+        if (q.qualify) |e| try f.visit(e);
         for (q.order_by) |o| try f.visit(o.expr);
     }
 
@@ -2662,7 +2878,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
     } else false;
     if (!everything) {
         var later: References = .{ .block = block };
-        const rest: sql.Select = .{ .items = q.items, .group_by = q.group_by, .having = q.having, .order_by = q.order_by };
+        const rest: sql.Select = .{ .items = q.items, .group_by = q.group_by, .having = q.having, .qualify = q.qualify, .order_by = q.order_by };
         try later.query(&rest);
         if (q.where) |w| {
             var conditions: std.ArrayList(*const Expr) = .empty;
@@ -2676,7 +2892,9 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
         };
     }
     for (block.on.items) |on| try block.addWhere(on);
+    block.items = q.items;
     if (q.where) |w| {
+        if (hasWindow(w)) return e.diag.fail("a window function is not allowed in WHERE", .{});
         if (hasAggregate(w)) return e.diag.fail("an aggregate is not allowed in WHERE", .{});
         try block.addWhere(w);
     }
@@ -2737,7 +2955,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
         key.* = .{ .column = index, .descending = o.descending, .nulls_first = o.nulls_first };
     }
 
-    var grouped = q.group_by.len > 0 or q.having != null;
+    var grouped = q.group_by.len > 0 or q.having != null or (q.qualify != null and hasAggregate(q.qualify.?));
     for (items.items) |item| grouped = grouped or hasAggregate(item.expr.expr);
     const names = try arena.alloc([]const u8, items.items.len);
     for (names, items.items) |*name, item| name.* = item.expr.name;
@@ -2747,6 +2965,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
         result = try group(e, block, q, items.items, order, nodes, names);
     } else {
         for (nodes, items.items) |*node, item| node.* = try block.value(item.expr.expr);
+        if (q.qualify) |x| try block.addQualify(x);
         result = try block.collect(nodes, names);
     }
     if (q.distinct) result = try distinct(e, result);
@@ -2784,10 +3003,14 @@ fn group(
     if (g.keys.items.len > run.max_keys) return e.diag.fail("GROUP BY supports up to {d} columns", .{run.max_keys});
     for (items) |item| try g.collect(item.expr.expr);
     if (q.having) |h| try g.collect(h);
+    if (q.qualify) |x| try g.collect(x);
 
     // If the order follows from keys and aggregates, only the first groups are needed.
     var early: std.ArrayList(run.OrderKey) = .empty;
-    const limited = q.limit != null and q.having == null and !q.distinct and for (order) |key| {
+    const windows = q.qualify != null or for (items) |item| {
+        if (hasWindow(item.expr.expr)) break true;
+    } else false;
+    const limited = q.limit != null and q.having == null and !q.distinct and !windows and for (order) |key| {
         const expr = items[key.column].expr.expr;
         const column = if (expr.* == .aggregate)
             g.keys.items.len + try g.aggregate(expr)
@@ -2820,6 +3043,10 @@ fn group(
     const aggregates = g.aggregates.items.len;
     if (q.having) |h| try after.addWhere(h);
     for (nodes, items) |*node, item| node.* = try after.value(item.expr.expr);
+    if (q.qualify) |x| {
+        after.items = items;
+        try after.addQualify(x);
+    }
     if (g.aggregates.items.len != aggregates) return e.diag.fail("this aggregate is not supported here", .{});
     return after.collect(nodes, names);
 }

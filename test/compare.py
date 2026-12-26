@@ -162,6 +162,25 @@ UPDATE t SET p = (SELECT max(q) FROM u WHERE u.a = t.a) WHERE EXISTS (SELECT 1 F
 DELETE FROM t WHERE a IN (SELECT a FROM v) AND s IS NOT NULL; SELECT count(*), min(id), max(id), max(p) FROM t
 DELETE FROM t WHERE a > 2; INSERT INTO t (id, a, s) SELECT id + 1000, a, s FROM u; SELECT id, a, s, d FROM t
 DELETE FROM u; INSERT INTO u (id) VALUES (3); SELECT * FROM u
+SELECT id, row_number() OVER (ORDER BY b, id), rank() OVER (PARTITION BY a ORDER BY b), dense_rank() OVER (PARTITION BY s ORDER BY b DESC NULLS FIRST) FROM t
+SELECT id, percent_rank() OVER (PARTITION BY a ORDER BY b), cume_dist() OVER (ORDER BY p), ntile(7) OVER (PARTITION BY ok ORDER BY id) FROM t
+SELECT id, lag(b) OVER (ORDER BY id), lead(s, 2) OVER (PARTITION BY a ORDER BY id), lag(s, 3, 'none') OVER (ORDER BY id), lead(p, 1, 0) OVER (ORDER BY id DESC) FROM t
+SELECT id, sum(b) OVER (PARTITION BY a), avg(p) OVER (ORDER BY b), count(*) OVER (), count(b) OVER (PARTITION BY s ORDER BY id) FROM t
+SELECT id, min(b) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), max(s) OVER (PARTITION BY a ORDER BY id ROWS 4 PRECEDING), max(x) OVER (ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) FROM t
+SELECT id, sum(x) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW), avg(x) OVER (PARTITION BY a ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), sum(x) OVER (ORDER BY id) FROM t
+SELECT id, sum(p) OVER (ORDER BY b RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING), count(*) OVER (PARTITION BY a ORDER BY p DESC RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW), count(b) OVER (ORDER BY d RANGE BETWEEN INTERVAL 3 DAYS PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM t
+SELECT id, sum(b) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING), count(*) OVER (ORDER BY a NULLS FIRST GROUPS 2 PRECEDING) FROM t
+SELECT id, first_value(s) OVER w, last_value(s) OVER w, nth_value(b, 3) OVER w FROM t WINDOW w AS (PARTITION BY a ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+SELECT id, a FROM t QUALIFY row_number() OVER (PARTITION BY a ORDER BY id) <= 2
+SELECT id, a, rank() OVER (PARTITION BY a ORDER BY p DESC) AS r FROM t WHERE b > 0 QUALIFY r = 1 ORDER BY id
+SELECT a, sum(p) AS total, rank() OVER (ORDER BY sum(p) DESC), sum(sum(p)) OVER () FROM t GROUP BY a ORDER BY 3 LIMIT 4
+SELECT a, count(*) FROM t GROUP BY a QUALIFY sum(count(*)) OVER (ORDER BY a) < 200
+SELECT t.id, u.id, row_number() OVER (PARTITION BY u.id ORDER BY t.id) + 1 FROM t LEFT JOIN u ON t.a = u.a WHERE t.id < 50
+SELECT id FROM t WHERE a IN (SELECT rank() OVER (ORDER BY n) FROM v)
+SELECT id, sum(a) FILTER (WHERE b > 0) OVER (PARTITION BY s ORDER BY id) FROM t
+SELECT a, count(*) FILTER (WHERE b > 0), sum(p) FILTER (b < 0), count(DISTINCT s) FILTER (WHERE ok) FROM t GROUP BY a
+SELECT count(*), max(n) FROM (SELECT row_number() OVER (ORDER BY id) AS n FROM t WHERE a > 100) z
+SELECT id, b + 1 AS c FROM t WHERE c > 3
 CREATE TABLE n AS SELECT a, s, p * 2 AS p FROM t WHERE b > 0; SELECT * FROM n
 CREATE TABLE n (a INTEGER, s VARCHAR, p DECIMAL(9,2)); INSERT INTO n SELECT a, s, p FROM t; INSERT INTO n (s) VALUES ('new'), (NULL); INSERT INTO n VALUES (7, 'ab', 1.5); SELECT s, count(*), sum(a), sum(p) FROM n GROUP BY s
 INSERT INTO v SELECT a, s, id FROM u; INSERT INTO v SELECT * FROM v; SELECT s, a, count(*), max(n) FROM v GROUP BY s, a
@@ -269,10 +288,18 @@ class Maker:
                 query += f" HAVING count(*) {r.choice(['>', '<'])} 3"
             return query
         columns = [self.number(tables) for _ in range(2)] + [self.column("text", tables)]
+        if r.random() < 0.25:
+            # Without a unique order, only some functions have one answer.
+            unique = ", ".join(f"{alias}.{c}" for alias, t in tables for c, _ in SCHEMA[t])
+            part = f"PARTITION BY {self.column(r.choice(['number', 'text']), tables)} " if r.random() < 0.6 else ""
+            bound = lambda: r.choice(["UNBOUNDED PRECEDING", "2 PRECEDING", "1 PRECEDING", "CURRENT ROW", "1 FOLLOWING", "3 FOLLOWING", "UNBOUNDED FOLLOWING"])
+            frame = r.choice(["", "", f"ROWS BETWEEN {bound()} AND {bound()}", f"GROUPS BETWEEN {bound()} AND {bound()}"])
+            f = r.choice([f"sum({self.number(tables, 1)})", f"count({self.number(tables, 1)})", f"min({self.number(tables, 1)})", f"max({self.column('text', tables)})", f"avg({self.column('number', tables)})", "row_number()", "count(*)"])
+            columns.append(f"{f} OVER ({part}ORDER BY {self.number(tables, 1)}, {unique} {frame if '(' in f and f != 'row_number()' else ''})")
         if r.random() < 0.2:
             return f"SELECT DISTINCT {', '.join(columns)} FROM {source}{tail}"
         if r.random() < 0.3:
-            order = ", ".join(f"{i} {r.choice(['', 'DESC', 'NULLS FIRST'])}" for i in (1, 2, 3))
+            order = ", ".join(f"{i} {r.choice(['', 'DESC', 'NULLS FIRST'])}" for i in range(1, len(columns) + 1))
             return f"SELECT {', '.join(columns)} FROM {source}{tail} ORDER BY {order} LIMIT {r.randint(0, 30)}"
         return f"SELECT {', '.join(columns)} FROM {source}{tail}"
 

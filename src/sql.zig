@@ -1,6 +1,7 @@
 //! SQL text to syntax tree. Everything is allocated in the arena passed to `Parser`.
 const std = @import("std");
 const table = @import("table.zig");
+const window = @import("window.zig");
 const Allocator = std.mem.Allocator;
 
 pub const BinaryOp = enum { add, sub, mul, div, int_div, mod, eq, ne, lt, le, gt, ge, @"and", @"or", concat };
@@ -32,8 +33,19 @@ pub const Expr = union(enum) {
     call: struct { name: []const u8, args: []const *const Expr },
     /// Only `count(*)` has no argument.
     aggregate: struct { func: AggregateFn, arg: ?*const Expr, distinct: bool = false },
+    window: struct { func: window.Function, args: []const *const Expr, over: *const Over },
 
     pub const Branch = struct { condition: *const Expr, value: *const Expr };
+};
+
+/// The rows that a window function sees.
+pub const Over = struct {
+    partition: []const *const Expr = &.{},
+    order: []const OrderItem = &.{},
+    frame: Frame = .{},
+
+    pub const Frame = struct { mode: window.Mode = .range, start: Bound = .{ .kind = .start }, end: Bound = .{ .kind = .current } };
+    pub const Bound = struct { kind: @FieldType(window.Bound, "kind"), offset: ?*const Expr = null };
 };
 
 /// Compares what expressions say, not where they are in memory. Names ignore case.
@@ -104,6 +116,8 @@ pub const Select = struct {
     /// GROUP BY ALL: by everything in `items` that has no aggregate.
     group_all: bool = false,
     having: ?*const Expr = null,
+    /// Conditions on the results of window functions.
+    qualify: ?*const Expr = null,
     order_by: []const OrderItem = &.{},
     limit: ?usize = null,
     offset: usize = 0,
@@ -159,6 +173,10 @@ pub const Parser = struct {
     depth: usize = 0,
     operators: usize = 0,
     combined: usize = 0,
+    /// Windows that were used by name before the WINDOW clause of their query.
+    named: std.ArrayList(Named) = .empty,
+
+    const Named = struct { name: []const u8, over: *Over };
 
     pub fn init(arena: Allocator, source: []const u8, diag: *Diagnostic) Error!Parser {
         var p: Parser = .{ .arena = arena, .source = source, .diag = diag };
@@ -376,23 +394,10 @@ pub const Parser = struct {
         const result = try p.sets();
         if (result.with.len > 0) return p.diag.fail("WITH inside of WITH needs parentheses around FROM", .{});
         result.with = with.items;
-        var order_by: std.ArrayList(OrderItem) = .empty;
-        if (try p.accept("order")) {
-            try p.expect("by");
-            while (true) {
-                var item: OrderItem = .{ .expr = try p.expr() };
-                if (try p.accept("desc")) item.descending = true else _ = try p.accept("asc");
-                if (try p.accept("nulls")) {
-                    item.nulls_first = try p.accept("first");
-                    if (!item.nulls_first) try p.expect("last");
-                }
-                try order_by.append(p.arena, item);
-                if (!try p.accept(",")) break;
-            }
-        }
+        const order_by = try p.orderBy();
         const limit = if (try p.accept("limit")) try p.unsigned() else null;
         const offset = if (try p.accept("offset")) try p.unsigned() else 0;
-        result.order_by = order_by.items;
+        result.order_by = order_by;
         result.limit = limit;
         result.offset = offset;
         return result;
@@ -444,6 +449,9 @@ pub const Parser = struct {
         }
         if (try p.accept("values")) return p.all(.{ .values = .{ .rows = try p.rows(), .alias = "", .columns = &.{} } });
         try p.expect("select");
+        const before = p.named;
+        p.named = .empty;
+        defer p.named = before;
         const distinct = try p.accept("distinct");
         var items: std.ArrayList(SelectItem) = .empty;
         while (true) {
@@ -467,8 +475,27 @@ pub const Parser = struct {
             };
         }
         const having = if (try p.accept("having")) try p.expr() else null;
-        for ([_][]const u8{ "window", "qualify" }) |word|
-            if (p.at(word)) return p.diag.fail("{s} is not supported yet", .{word});
+        // DuckDB takes these two in any order.
+        var qualify: ?*const Expr = null;
+        var defined: std.ArrayList(Named) = .empty;
+        while (true) {
+            if (qualify == null and try p.accept("qualify")) {
+                qualify = try p.expr();
+            } else if (defined.items.len == 0 and try p.accept("window")) {
+                while (true) {
+                    const name = try p.identifier();
+                    try p.expect("as");
+                    try p.expect("(");
+                    try defined.append(p.arena, .{ .name = name, .over = try p.over() });
+                    if (!try p.accept(",")) break;
+                }
+            } else break;
+        }
+        for (p.named.items) |use| {
+            use.over.* = for (defined.items) |d| {
+                if (std.ascii.eqlIgnoreCase(d.name, use.name)) break d.over.*;
+            } else return p.diag.fail("there is no window {s}", .{use.name});
+        }
         const result = try p.arena.create(Select);
         result.* = .{
             .distinct = distinct,
@@ -478,6 +505,7 @@ pub const Parser = struct {
             .group_by = group_by.items,
             .group_all = group_all,
             .having = having,
+            .qualify = qualify,
         };
         return result;
     }
@@ -778,9 +806,101 @@ pub const Parser = struct {
                 if (!try p.accept("(")) return p.columnOf(name);
                 const e = try p.call(name);
                 try p.expect(")");
-                return e;
+                return p.afterCall(name, e);
             },
             else => return p.unexpected("an expression"),
+        }
+    }
+
+    /// FILTER and OVER.
+    fn afterCall(p: *Parser, name: []const u8, call_: *const Expr) Error!*const Expr {
+        var e = call_;
+        if (e.* == .aggregate and try p.accept("filter")) {
+            try p.expect("(");
+            _ = try p.accept("where");
+            const condition = try p.expr();
+            try p.expect(")");
+            const value = e.aggregate.arg orelse try p.new(.{ .number = .{ .value = 1, .scale = 0 } });
+            const branches = try p.arena.dupe(Expr.Branch, &.{.{ .condition = condition, .value = value }});
+            e = try p.new(.{ .aggregate = .{ .func = e.aggregate.func, .distinct = e.aggregate.distinct, .arg = try p.new(.{ .case = .{ .operand = null, .branches = branches, .otherwise = null } }) } });
+        }
+        if (!try p.accept("over")) return e;
+        const over_ = if (try p.accept("(")) try p.over() else named: {
+            const o = try p.arena.create(Over);
+            o.* = .{};
+            try p.named.append(p.arena, .{ .name = try p.identifier(), .over = o });
+            break :named o;
+        };
+        switch (e.*) {
+            .aggregate => |a| {
+                if (a.distinct) return p.diag.fail("DISTINCT in window functions is not supported yet", .{});
+                const func = std.meta.stringToEnum(window.Function, @tagName(a.func)).?;
+                return p.new(.{ .window = .{ .func = func, .args = if (a.arg) |x| try p.arena.dupe(*const Expr, &.{x}) else &.{}, .over = over_ } });
+            },
+            .call => |c| for (std.enums.values(window.Function)) |f| if (std.ascii.eqlIgnoreCase(c.name, @tagName(f)))
+                return p.new(.{ .window = .{ .func = f, .args = c.args, .over = over_ } }),
+            else => {},
+        }
+        return p.diag.fail("the window function {s} is not supported", .{name});
+    }
+
+    /// What stands between the parentheses after OVER, and the closing one.
+    fn over(p: *Parser) Error!*Over {
+        var result: Over = .{};
+        if (try p.accept("partition")) {
+            try p.expect("by");
+            var keys: std.ArrayList(*const Expr) = .empty;
+            while (true) {
+                try keys.append(p.arena, try p.expr());
+                if (!try p.accept(",")) break;
+            }
+            result.partition = keys.items;
+        }
+        result.order = try p.orderBy();
+        if (result.order.len == 0) result.frame.end.kind = .end;
+        const mode: ?window.Mode = for (std.enums.values(window.Mode)) |m| {
+            if (try p.accept(@tagName(m))) break m;
+        } else null;
+        if (mode) |m| {
+            result.frame.mode = m;
+            const both = try p.accept("between");
+            result.frame.start = try p.bound();
+            if (both) try p.expect("and");
+            result.frame.end = if (both) try p.bound() else .{ .kind = .current };
+            if (p.at("exclude")) return p.diag.fail("EXCLUDE is not supported yet", .{});
+            if (@intFromEnum(result.frame.start.kind) > @intFromEnum(result.frame.end.kind) or result.frame.start.kind == .end or result.frame.end.kind == .start)
+                return p.diag.fail("the frame ends before it starts", .{});
+        }
+        try p.expect(")");
+        const o = try p.arena.create(Over);
+        o.* = result;
+        return o;
+    }
+
+    fn bound(p: *Parser) Error!Over.Bound {
+        if (try p.accept("current")) {
+            try p.expect("row");
+            return .{ .kind = .current };
+        }
+        const offset = if (try p.accept("unbounded")) null else try p.sum();
+        if (try p.accept("preceding")) return .{ .kind = if (offset == null) .start else .preceding, .offset = offset };
+        try p.expect("following");
+        return .{ .kind = if (offset == null) .end else .following, .offset = offset };
+    }
+
+    fn orderBy(p: *Parser) Error![]const OrderItem {
+        var order_by: std.ArrayList(OrderItem) = .empty;
+        if (!try p.accept("order")) return &.{};
+        try p.expect("by");
+        while (true) {
+            var item: OrderItem = .{ .expr = try p.expr() };
+            if (try p.accept("desc")) item.descending = true else _ = try p.accept("asc");
+            if (try p.accept("nulls")) {
+                item.nulls_first = try p.accept("first");
+                if (!item.nulls_first) try p.expect("last");
+            }
+            try order_by.append(p.arena, item);
+            if (!try p.accept(",")) return order_by.items;
         }
     }
 

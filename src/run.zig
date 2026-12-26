@@ -1708,6 +1708,12 @@ fn sortKeys(arena: Allocator, pool: *Pool, t: *const table.Table, order: []const
 /// The rows of `t` in order, without the first `offset`, and at most `limit` of them.
 pub fn sort(gpa: Allocator, arena: Allocator, t: *const table.Table, order: []const OrderKey, offset: usize, limit: ?usize, pool: *Pool) Allocator.Error!*table.Table {
     const wanted = @min((limit orelse t.rows) +| offset, t.rows);
+    const items = try sortedRows(gpa, arena, t, order, wanted, pool);
+    return pick(arena, t, items[@min(offset, wanted)..wanted], pool);
+}
+
+/// The positions of the first `wanted` rows in order.
+pub fn sortedRows(gpa: Allocator, arena: Allocator, t: *const table.Table, order: []const OrderKey, wanted: usize, pool: *Pool) Allocator.Error![]const sorting.Item {
     const Part = struct {
         keys: []const SortKey,
         items: []sorting.Item,
@@ -1754,7 +1760,7 @@ pub fn sort(gpa: Allocator, arena: Allocator, t: *const table.Table, order: []co
         items = try arena.alloc(sorting.Item, wanted);
         for (items, 0..) |*item, i| item.* = .{ .key = 0, .id = @intCast(i) };
     }
-    return pick(arena, t, items[@min(offset, wanted)..wanted], pool);
+    return items;
 }
 
 /// The rows of `t` that `items` name.
