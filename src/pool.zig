@@ -1,5 +1,6 @@
 //! Threads that wait for work, so that a query does not start new ones for each of its steps.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 pub const Pool = struct {
@@ -29,6 +30,11 @@ pub const Pool = struct {
         const p = try gpa.create(Pool);
         errdefer gpa.destroy(p);
         p.* = .{ .gpa = gpa, .io = io, .wanted = n, .threads = try gpa.alloc(std.Thread, n -| 1) };
+        // A Wasm build is single-threaded, and spawn is a compile error there.
+        if (builtin.single_threaded) {
+            p.started = 0;
+            return p;
+        }
         for (p.threads, 0..) |*t, i| t.* = std.Thread.spawn(.{}, loop, .{p}) catch {
             p.started = i;
             return p;

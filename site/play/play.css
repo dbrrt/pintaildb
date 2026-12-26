@@ -21,6 +21,11 @@
   font: 13px/1.4 "Commit Mono", ui-monospace, monospace;
 }
 .out { margin-top: 1.2rem; overflow-x: auto; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.pair h2 { font-size: 1.05rem; margin-bottom: .5rem; }
+.mismatch { margin-top: .8rem; color: #9a2f2f; }
+@media (prefers-color-scheme: dark) { .mismatch { color: #f0a0a0; } }
+@media (max-width: 40rem) { .pair { grid-template-columns: 1fr; } }
 .out table { margin-top: 0; }
 .out th .type { display: block; color: var(--muted); font-weight: 400; font-size: 12px; }
 .out .fail { color: #9a2f2f; }

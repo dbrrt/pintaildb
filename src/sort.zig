@@ -122,9 +122,9 @@ fn sortBucket(items: []Item, spare: []Item, context: anytype) void {
         const shift: u6 = @intCast(pass * digit_bits);
         const mask = (@as(u64, 1) << @intCast(digit_bits)) - 1;
         var places: [1 << 11]u32 = undefined;
-        const used = places[0 .. mask + 1];
+        const used = places[0..@as(usize, @intCast(mask + 1))];
         @memset(used, 0);
-        for (from) |item| used[((item.key - min) >> shift) & mask] += 1;
+        for (from) |item| used[@intCast(((item.key - min) >> shift) & mask)] += 1;
         var at: u32 = 0;
         for (used) |*p| {
             const n = p.*;
@@ -132,7 +132,7 @@ fn sortBucket(items: []Item, spare: []Item, context: anytype) void {
             at += n;
         }
         for (from) |item| {
-            const p = &used[((item.key - min) >> shift) & mask];
+            const p = &used[@intCast(((item.key - min) >> shift) & mask)];
             to[p.*] = item;
             p.* += 1;
         }

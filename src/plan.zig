@@ -52,7 +52,7 @@ pub const OpenFile = struct {
         errdefer file.close(io);
         const size = file.length(io) catch |e|
             return diag.fail("cannot read {s}: {s}", .{ path, @errorName(e) });
-        return .{ .file = file, .source = .{ .file = .{ .io = io, .file = file, .size = size } } };
+        return .{ .file = file, .source = .{ .file = .{ .io = io, .file = file, .size = @intCast(size) } } };
     }
 };
 

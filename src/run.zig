@@ -1,6 +1,7 @@
 //! Runs pipelines: threads scan a table in morsels and push batches through filters and joins
 //! into a sink, which collects rows, builds a join table, or groups.
 const std = @import("std");
+const builtin = @import("builtin");
 const Pool = @import("pool.zig").Pool;
 const sorting = @import("sort.zig");
 const sql = @import("sql.zig");
@@ -85,13 +86,13 @@ pub const JoinTable = struct {
     next: []u32 = &.{},
 
     inline fn has(bits: []const u64, slot: u64) bool {
-        return slot / 64 < bits.len and bits[slot / 64] >> @truncate(slot) & 1 != 0;
+        return slot / 64 < bits.len and bits[@intCast(slot / 64)] >> @truncate(slot) & 1 != 0;
     }
 
     /// How many keys come before this one.
     inline fn rank(bits: []const u64, ranks: []const u32, slot: u64) u32 {
-        const below = bits[slot / 64] & ((@as(u64, 1) << @truncate(slot)) - 1);
-        return ranks[slot / 64] + @popCount(below);
+        const below = bits[@intCast(slot / 64)] & ((@as(u64, 1) << @truncate(slot)) - 1);
+        return ranks[@intCast(slot / 64)] + @popCount(below);
     }
 
     inline fn matches(t: *const JoinTable, row: u32, keys: []const [vector_size]i64, i: usize) bool {
@@ -319,8 +320,8 @@ pub const Worker = struct {
         } else {
             hashKeys(s.keys, s.hashes[0..n]);
             const last = t.heads.len - 1;
-            if (last > 1 << 16) for (s.hashes[0..n]) |h| @prefetch(&t.heads[h & last], .{});
-            for (s.heads[0..n], s.hashes[0..n], 0..) |*to, h, row| to.* = if (vector.bit(&valid, row)) t.heads[h & last] else 0;
+            if (last > 1 << 16) for (s.hashes[0..n]) |h| @prefetch(&t.heads[@intCast(h & last)], .{});
+            for (s.heads[0..n], s.hashes[0..n], 0..) |*to, h, row| to.* = if (vector.bit(&valid, row)) t.heads[@intCast(h & last)] else 0;
             for (0..n) |row| {
                 var h = s.heads[row];
                 while (h != 0) : (h = t.next[h - 1]) {
@@ -362,7 +363,7 @@ pub const Worker = struct {
             hashKeys(s.keys, s.hashes[0..b.n]);
             for (s.hashes[0..b.n], 0..) |h, row| {
                 if (!vector.bit(valid, row)) continue;
-                s.heads[row] = t.heads[h & (t.heads.len - 1)];
+                s.heads[row] = t.heads[@intCast(h & (t.heads.len - 1))];
                 if (s.heads[row] == 0) continue;
                 s.active[active] = @intCast(row);
                 active += 1;
@@ -522,7 +523,13 @@ pub const Worker = struct {
 /// Sets a bit that threads share, and tells whether it was set before.
 fn setBit(bits: []u64, slot: u64) bool {
     const mask = @as(u64, 1) << @truncate(slot);
-    const word = &bits[slot / 64];
+    const word = &bits[@intCast(slot / 64)];
+    // A single-thread Wasm build cannot use 64-bit atomics.
+    if (builtin.single_threaded) {
+        const was = word.* & mask != 0;
+        word.* |= mask;
+        return was;
+    }
     // Reading is cheaper than writing.
     if (@atomicLoad(u64, word, .monotonic) & mask != 0) return true;
     return @atomicRmw(u64, word, .Or, mask, .monotonic) & mask != 0;
@@ -592,7 +599,7 @@ pub fn joinTable(arena: Allocator, pool: *Pool, workers: []Worker, relations: []
             for (p.offset..p.offset + p.worker.built_rows) |row| {
                 var h: u64 = 0;
                 for (t.keys) |k| h = mix(h, k[row]);
-                t.next[row] = @atomicRmw(u32, &t.heads[h & (t.heads.len - 1)], .Xchg, @intCast(row + 1), .monotonic);
+                t.next[row] = @atomicRmw(u32, &t.heads[@intCast(h & (t.heads.len - 1))], .Xchg, @intCast(row + 1), .monotonic);
             }
         }
 
@@ -867,10 +874,10 @@ pub const GroupPlan = struct {
         layout.stride = states + g.keys.len + @intFromBool(nullable);
         if (range <= std.math.maxInt(u32)) {
             if (range > 1 << 14 and range <= rows *| 2 and clustered) {
-                layout.direct = range;
+                layout.direct = @intCast(range);
                 layout.paged = true;
             } else if (range <= 4096 or (range * layout.stride <= max_direct_words and range <= rows / 4)) {
-                layout.direct = range;
+                layout.direct = @intCast(range);
             }
         }
         if (layout.direct == null) {
@@ -1013,7 +1020,7 @@ const Groups = struct {
     fn find(g: *Groups, h: u64, key: []const i64) Allocator.Error!u32 {
         const mask = g.slots.len - 1;
         const tag = h >> 32;
-        var slot = h & mask;
+        var slot: usize = @intCast(h & mask);
         while (g.slots[slot] != 0) : (slot = (slot + 1) & mask) {
             const entry = g.slots[slot];
             if (entry >> 32 != tag) continue;
@@ -1042,9 +1049,9 @@ const Groups = struct {
         @memset(slots, 0);
         const mask = slots.len - 1;
         for (0..g.count) |i| {
-            if (i + 16 < g.count) @prefetch(&slots[g.row(i + 16)[0] & mask], .{ .rw = .write });
+            if (i + 16 < g.count) @prefetch(&slots[@intCast(g.row(i + 16)[0] & mask)], .{ .rw = .write });
             const h = g.row(i)[0];
-            var slot = h & mask;
+            var slot: usize = @intCast(h & mask);
             while (slots[slot] != 0) slot = (slot + 1) & mask;
             slots[slot] = h >> 32 << 32 | (i + 1);
         }
@@ -1178,9 +1185,9 @@ const Grouper = struct {
             // Asks for the memory first, so that the misses of a vector overlap.
             const mask = g.slots.len - 1;
             if (g.slots.len > 1 << 14) {
-                for (hashes[0..n]) |h| @prefetch(&g.slots[h & mask], .{});
+                for (hashes[0..n]) |h| @prefetch(&g.slots[@intCast(h & mask)], .{});
                 for (hashes[0..n]) |h| {
-                    const entry = g.slots[h & mask];
+                    const entry = g.slots[@intCast(h & mask)];
                     if (entry != 0) @prefetch(g.row(@as(u32, @truncate(entry - 1))), .{ .rw = .write });
                 }
             }
@@ -1698,7 +1705,7 @@ const Merger = struct {
         const layout = m.shared.plan.layout;
         const mask = slots.len - 1;
         const tag = row[0] >> 32 << 48;
-        var slot = row[0] & mask;
+        var slot: usize = @intCast(row[0] & mask);
         while (slots[slot] != 0) : (slot = (slot + 1) & mask) {
             if (slots[slot] >> 48 << 48 != tag) continue;
             const other = rowOf(slots[slot]);
@@ -1716,8 +1723,9 @@ const Merger = struct {
         const plan = m.shared.plan;
         var rest = position;
         for (plan.keys, 0..) |key, k| {
-            const code = rest / key.factor;
-            rest %= key.factor;
+            const factor: usize = @intCast(key.factor);
+            const code = rest / factor;
+            rest %= factor;
             const is_null = key.nullable and code == key.codes - 1;
             row[plan.layout.keys + k] = if (is_null) 0 else @bitCast(key.min + @as(i64, @intCast(code)));
             if (is_null) row[plan.layout.nulls.?] |= @as(u64, 1) << @intCast(k);

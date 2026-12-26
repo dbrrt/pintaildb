@@ -1,10 +1,10 @@
 ---
 title: Playground
-description: Run DuckDB in the browser. scaupdb is not in this shell yet.
+description: Run the same SQL on DuckDB and on scaupdb in the browser.
 icon: play
 ---
 
-The [playground](https://dbrrt.github.io/scaupdb/play/) runs DuckDB-Wasm 1.32.0 in the page. It is a shell for SQL in the browser. scaupdb itself still runs from the command line or from a Zig program.
+The [playground](https://dbrrt.github.io/scaupdb/play/) runs DuckDB-Wasm 1.32.0 and a single-thread scaupdb module in the page. The same SQL is sent to both, and the two results sit side by side.
 
 Queries, uploaded CSV files and results stay in the browser. The page loads the pinned script `https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm` from jsDelivr, and that script loads the matching Wasm worker. It does not send the SQL or the file to a server.
 
@@ -24,4 +24,4 @@ The sample table `sales` is already in memory.
 
 ## What it is not
 
-This page does not run scaupdb. The engine uses threads, files and `std.Io`, and those do not yet have a browser build. The later [browser waves](/project/waves) add a scaupdb module beside DuckDB.
+The scaupdb module is a `wasm32-wasi` build with one thread. It does not open host files yet, so an uploaded CSV is read by DuckDB only. SQL that scaupdb does not support comes back as an error on that side. The [browser notes](/project/browser) list the remaining limits.

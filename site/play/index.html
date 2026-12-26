@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Playground — scaupdb</title>
-<meta name="description" content="Run DuckDB in the browser. The scaupdb engine stays out of this page until a later wave.">
+<meta name="description" content="Run the same SQL on DuckDB and on scaupdb in the browser.">
 <link rel="canonical" href="https://dbrrt.github.io/scaupdb/play/">
 <link rel="icon" href="../logo.svg" type="image/svg+xml">
 <link rel="preload" href="../fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
@@ -26,10 +26,10 @@
 </header>
 
 <main id="main" class="wrap play">
-  <h1>DuckDB in the browser</h1>
-  <p class="lead">This shell runs DuckDB-Wasm 1.32.0 in the page. Queries and files stay on this machine. scaupdb is not in this shell yet.</p>
+  <h1>SQL in the browser</h1>
+  <p class="lead">This shell runs DuckDB-Wasm 1.32.0 and a single-thread scaupdb module in the page. Queries and files stay on this machine.</p>
   <p id="status" class="status" role="status">Loading DuckDB…</p>
-  <p id="probe" class="status" role="status">Loading the scaupdb probe…</p>
+  <p id="probe" class="status" role="status">Loading scaupdb…</p>
   <p class="samples" aria-label="Sample queries">
     <button type="button" data-sql="SELECT 42 AS answer">Answer</button>
     <button type="button" data-sql="SELECT city, sum(sold * price) AS revenue FROM sales GROUP BY city ORDER BY revenue DESC">Sales</button>

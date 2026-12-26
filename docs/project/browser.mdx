@@ -1,14 +1,14 @@
 ---
 title: Browser
-description: What the website shell can run, and why scaupdb is not in it yet.
+description: What the website shell can run, and what the browser build still lacks.
 icon: globe
 ---
 
-The [playground](https://dbrrt.github.io/scaupdb/play/) runs DuckDB-Wasm 1.32.0. It does not run scaupdb.
+The [playground](https://dbrrt.github.io/scaupdb/play/) runs DuckDB-Wasm 1.32.0 and a single-thread scaupdb module. The scaupdb module answers in-memory SQL. It does not open host files.
 
-## Why the engine is not in the browser yet
+## What still blocks a full browser engine
 
-scaupdb is written for a native process. Three parts block a browser build today.
+scaupdb is written for a native process. These parts still limit the browser build.
 
 | Blocker | What the engine does | What the browser needs |
 | --- | --- | --- |
@@ -18,10 +18,10 @@ scaupdb is written for a native process. Three parts block a browser build today
 
 The engine also stores some indexes as `u64` and uses them as `usize`. That compiles on 64-bit hosts. `wasm32` has a 32-bit `usize`, so those indexes have to be cast before the library can build.
 
-A `wasm32-freestanding` probe that only returns 42 does load in the playground. That probe is not the engine.
+A `wasm32-freestanding` probe that only returns 42 loads in the playground. The query module is a separate `wasm32-wasi` build with one thread.
 
-## What the DuckDB shell does not do
+## What the shell still does not do
 
-The shell is DuckDB, so its SQL is not the [scaupdb limits](/reference/limits). It has no scaupdb database file, no `--threads`, and no command line. Uploaded files stay in the page. The pinned script comes from jsDelivr.
+The scaupdb side has no database file, no `--threads`, and no command line. An uploaded CSV is not registered for scaupdb yet. Unsupported SQL is an error, as in [Limits](/reference/limits). Uploaded files stay in the page. The pinned DuckDB script comes from jsDelivr.
 
-The later [browser waves](/project/waves) add a scaupdb module beside DuckDB, once the blockers above are gone.
+The later [browser waves](/project/waves) still have to register uploaded files for scaupdb.

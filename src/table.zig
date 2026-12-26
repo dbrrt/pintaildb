@@ -1,5 +1,6 @@
 //! Columns in memory, and CSV into columns.
 const std = @import("std");
+const builtin = @import("builtin");
 const Pool = @import("pool.zig").Pool;
 const storage = @import("store.zig");
 const parquet = @import("parquet.zig");
@@ -388,7 +389,7 @@ fn findFew(gpa: Allocator, pool: *Pool, items: []const []const u8) Allocator.Err
         fn find(f: *@This()) void {
             for (f.items[f.from..f.to], f.codes[f.from..f.to], f.from..) |text, *code, i| {
                 const h = std.hash.Wyhash.hash(0, text);
-                var at = h % slot_count;
+                var at: usize = @intCast(h % slot_count);
                 code.* = while (true) : (at = (at + 1) % slot_count) {
                     const other = f.slots[at];
                     if (other == 0) {
@@ -400,7 +401,7 @@ fn findFew(gpa: Allocator, pool: *Pool, items: []const []const u8) Allocator.Err
                     }
                     if (other >> 32 != h >> 32) continue;
                     const k = (other & std.math.maxInt(u32)) - 1;
-                    if (std.mem.eql(u8, f.items[f.first[k]], text)) break @intCast(k);
+                    if (std.mem.eql(u8, f.items[f.first[@intCast(k)]], text)) break @intCast(k);
                 };
             }
         }
@@ -456,16 +457,24 @@ pub fn findEqual(gpa: Allocator, pool: *Pool, items: []const []const u8) Allocat
             const h = std.hash.Wyhash.hash(0, text);
             // The upper half of the hash, and the position of the string plus one.
             const mine = h & (~@as(u64, 0) << 32) | (i + 1);
-            var at = h & (f.slots.len - 1);
+            var at: usize = @intCast(h & (f.slots.len - 1));
             while (true) : (at = (at + 1) & (f.slots.len - 1)) {
-                var other = @atomicLoad(u64, &f.slots[at], .monotonic);
-                if (other == 0) other = @cmpxchgStrong(u64, &f.slots[at], 0, mine, .monotonic, .monotonic) orelse {
-                    f.codes[i] = @intCast(i);
-                    return;
-                };
+                var other = if (builtin.single_threaded) f.slots[at] else @atomicLoad(u64, &f.slots[at], .monotonic);
+                if (other == 0) {
+                    if (builtin.single_threaded) {
+                        f.slots[at] = mine;
+                    } else other = @cmpxchgStrong(u64, &f.slots[at], 0, mine, .monotonic, .monotonic) orelse {
+                        f.codes[i] = @intCast(i);
+                        return;
+                    };
+                    if (builtin.single_threaded) {
+                        f.codes[i] = @intCast(i);
+                        return;
+                    }
+                }
                 if (other >> 32 != h >> 32) continue;
                 const k = (other & std.math.maxInt(u32)) - 1;
-                if (!std.mem.eql(u8, f.items[k], text)) continue;
+                if (!std.mem.eql(u8, f.items[@intCast(k)], text)) continue;
                 f.codes[i] = @intCast(k);
                 f.equal += 1;
                 return;

@@ -1,4 +1,5 @@
 import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm";
+import { wasiImports } from "./wasi.js";
 
 const BUNDLE = "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm";
 const ROW_CAP = 200;
@@ -21,6 +22,8 @@ let db = null;
 let conn = null;
 let lastTable = null;
 let lastNames = [];
+let scaup = null;
+let scaupMemory = null;
 
 function setStatus(text) {
   statusEl.textContent = text;
@@ -66,30 +69,27 @@ function tableCsv(table, names) {
   return `${lines.join("\n")}\n`;
 }
 
-function showTable(table, ms) {
-  lastTable = table;
-  lastNames = table.schema.fields.map((field) => field.name);
-  outEl.innerHTML = "";
-  const rows = table.toArray();
-  const shown = rows.slice(0, ROW_CAP);
+function tableNode(names, rows, types) {
   const wrap = document.createElement("table");
   const head = document.createElement("thead");
   const hr = document.createElement("tr");
-  for (const field of table.schema.fields) {
+  for (const name of names) {
     const th = document.createElement("th");
     th.scope = "col";
-    th.append(field.name);
-    const type = document.createElement("span");
-    type.className = "type";
-    type.textContent = typeName(field);
-    th.append(type);
+    th.append(name);
+    if (types && types[name]) {
+      const type = document.createElement("span");
+      type.className = "type";
+      type.textContent = types[name];
+      th.append(type);
+    }
     hr.append(th);
   }
   head.append(hr);
   const body = document.createElement("tbody");
-  for (const row of shown) {
+  for (const row of rows.slice(0, ROW_CAP)) {
     const tr = document.createElement("tr");
-    for (const name of lastNames) {
+    for (const name of names) {
       const td = document.createElement("td");
       td.textContent = cell(row[name]);
       tr.append(td);
@@ -97,17 +97,107 @@ function showTable(table, ms) {
     body.append(tr);
   }
   wrap.append(head, body);
-  const time = document.createElement("p");
-  time.className = "time";
-  time.textContent = `${rows.length} ${rows.length === 1 ? "row" : "rows"} in ${ms.toFixed(1)} ms`;
-  outEl.append(wrap, time);
+  return wrap;
+}
+
+function parseCsv(text) {
+  const lines = text.replace(/\n$/, "").split("\n");
+  if (!lines[0]) return { names: [], rows: [] };
+  const names = lines[0].split(",");
+  const rows = lines.slice(1).filter(Boolean).map((line) => {
+    const cells = line.split(",");
+    const row = {};
+    names.forEach((name, i) => {
+      row[name] = cells[i] === "" ? null : cells[i];
+    });
+    return row;
+  });
+  return { names, rows };
+}
+
+function sameCell(left, right) {
+  const a = cell(left);
+  const b = cell(right);
+  if (a === b) return true;
+  const an = Number(a);
+  const bn = Number(b);
+  return a !== "" && b !== "" && Number.isFinite(an) && Number.isFinite(bn) && an === bn;
+}
+
+function sameResult(duckRows, duckNames, other) {
+  if (!other || other.error) return false;
+  if (duckNames.join() !== other.names.join()) return false;
+  if (duckRows.length !== other.rows.length) return false;
+  return duckRows.every((row, i) => duckNames.every((name) => sameCell(row[name], other.rows[i][name])));
+}
+
+function showTable(table, ms, scaupResult, scaupMs) {
+  lastTable = table;
+  lastNames = table.schema.fields.map((field) => field.name);
+  outEl.innerHTML = "";
+  const rows = table.toArray();
+  const types = {};
+  for (const field of table.schema.fields) types[field.name] = typeName(field);
+  const pair = document.createElement("div");
+  pair.className = "pair";
+  const duckBox = document.createElement("section");
+  const duckTitle = document.createElement("h2");
+  duckTitle.textContent = "DuckDB";
+  duckBox.append(duckTitle, tableNode(lastNames, rows, types));
+  const duckTime = document.createElement("p");
+  duckTime.className = "time";
+  duckTime.textContent = `${rows.length} ${rows.length === 1 ? "row" : "rows"} in ${ms.toFixed(1)} ms`;
+  duckBox.append(duckTime);
+  pair.append(duckBox);
+  if (scaupResult) {
+    const box = document.createElement("section");
+    const title = document.createElement("h2");
+    title.textContent = "scaupdb";
+    box.append(title);
+    if (scaupResult.error) {
+      const fail = document.createElement("p");
+      fail.className = "fail";
+      fail.textContent = scaupResult.error;
+      box.append(fail);
+    } else {
+      box.append(tableNode(scaupResult.names, scaupResult.rows));
+      const time = document.createElement("p");
+      time.className = "time";
+      time.textContent = `${scaupResult.rows.length} ${scaupResult.rows.length === 1 ? "row" : "rows"} in ${scaupMs.toFixed(1)} ms`;
+      box.append(time);
+    }
+    pair.append(box);
+  }
+  outEl.append(pair);
   if (rows.length > ROW_CAP) {
     const cap = document.createElement("p");
     cap.className = "cap";
     cap.textContent = `Showing the first ${ROW_CAP} rows.`;
     outEl.append(cap);
   }
+  if (scaupResult && !scaupResult.error && !sameResult(rows, lastNames, scaupResult)) {
+    const mark = document.createElement("p");
+    mark.className = "mismatch";
+    mark.textContent = "The two results differ.";
+    outEl.append(mark);
+  }
   csvBtn.hidden = false;
+}
+
+function runScaup(sql) {
+  if (!scaup) return { error: "scaupdb is not ready." };
+  const data = new TextEncoder().encode(sql);
+  if (data.length > scaup.scaupdb_sql_cap()) return { error: "the SQL is too long" };
+  new Uint8Array(scaupMemory.buffer, scaup.scaupdb_sql_ptr(), data.length).set(data);
+  const n = scaup.scaupdb_query(data.length);
+  if (n < 0) {
+    const err = new TextDecoder().decode(
+      new Uint8Array(scaupMemory.buffer, scaup.scaupdb_err_ptr(), scaup.scaupdb_err_len()),
+    );
+    return { error: err };
+  }
+  const text = new TextDecoder().decode(new Uint8Array(scaupMemory.buffer, scaup.scaupdb_out_ptr(), n));
+  return parseCsv(text);
 }
 
 function readHistory() {
@@ -201,15 +291,33 @@ async function run() {
   runBtn.disabled = true;
   setStatus("Running…");
   const begin = performance.now();
+  const scaupBegin = performance.now();
+  const scaupResult = runScaup(sql);
+  const scaupMs = performance.now() - scaupBegin;
   try {
     let table = null;
     for (const statement of statements(sql)) {
       table = await conn.query(statement);
     }
-    showTable(table, performance.now() - begin);
+    showTable(table, performance.now() - begin, scaupResult, scaupMs);
     setStatus(statusEl.dataset.ready || "DuckDB is ready.");
   } catch (err) {
     showError(err);
+    if (scaupResult) {
+      const box = document.createElement("section");
+      const title = document.createElement("h2");
+      title.textContent = "scaupdb";
+      box.append(title);
+      if (scaupResult.error) {
+        const fail = document.createElement("p");
+        fail.className = "fail";
+        fail.textContent = scaupResult.error;
+        box.append(fail);
+      } else {
+        box.append(tableNode(scaupResult.names, scaupResult.rows));
+      }
+      outEl.append(box);
+    }
     setStatus("The query failed.");
   } finally {
     runBtn.disabled = false;
@@ -268,15 +376,24 @@ window.addEventListener("hashchange", () => {
 async function loadProbe() {
   const probeEl = document.querySelector("#probe");
   try {
-    const bytes = await fetch("probe.wasm").then((response) => {
+    const probeBytes = await fetch("probe.wasm").then((response) => {
       if (!response.ok) throw new Error("The probe module is missing.");
       return response.arrayBuffer();
     });
-    const { instance } = await WebAssembly.instantiate(bytes);
-    const answer = instance.exports.answer();
-    probeEl.textContent = answer === 42
-      ? "The scaupdb probe returned 42. The engine is not in this shell yet."
-      : `The scaupdb probe returned ${answer}.`;
+    const probe = await WebAssembly.instantiate(probeBytes);
+    if (probe.instance.exports.answer() !== 42) throw new Error("The scaupdb probe did not return 42.");
+    const bytes = await fetch("scaupdb.wasm").then((response) => {
+      if (!response.ok) throw new Error("The scaupdb module is missing.");
+      return response.arrayBuffer();
+    });
+    const imports = { wasi_snapshot_preview1: wasiImports(() => scaupMemory) };
+    const loaded = await WebAssembly.instantiate(bytes, imports);
+    scaup = loaded.instance.exports;
+    scaupMemory = scaup.memory;
+    const seeded = runScaup(`CREATE TABLE sales (city VARCHAR, sold BIGINT, price DECIMAL(10,2));
+      INSERT INTO sales VALUES ('Bern', 3, 1.50), ('Basel', 1, 2.25), ('Bern', 2, 0.80);`);
+    if (seeded.error) throw new Error(seeded.error);
+    probeEl.textContent = "scaupdb is ready.";
   } catch (err) {
     probeEl.textContent = err && err.message ? err.message : String(err);
   }

@@ -40,4 +40,23 @@ pub fn build(b: *std.Build) void {
     probe.rdynamic = true;
     const install_probe = b.addInstallArtifact(probe, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } });
     b.step("wasm-probe", "Build the browser probe that returns 42").dependOn(&install_probe.step);
+
+    const wasi_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
+    const query = b.addExecutable(.{
+        .name = "scaupdb",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wasm/query.zig"),
+            .target = wasi_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{.{ .name = "scaupdb", .module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = wasi_target,
+                .optimize = .ReleaseSmall,
+            }) }},
+        }),
+    });
+    query.entry = .disabled;
+    query.rdynamic = true;
+    const install_query = b.addInstallArtifact(query, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } });
+    b.step("wasm-query", "Build the single-thread browser query module").dependOn(&install_query.step);
 }
