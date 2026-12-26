@@ -1,6 +1,6 @@
 ---
 title: Limits
-description: What pintaildb cannot do yet, and where it differs from DuckDB.
+description: What scaupdb cannot do yet, and where it differs from DuckDB.
 icon: construction
 ---
 
@@ -27,7 +27,7 @@ The columns that a query reads have to fit in memory, and so do its groups and j
 
 These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1.
 
-| Case | pintaildb | DuckDB |
+| Case | scaupdb | DuckDB |
 | --- | --- | --- |
 | CSV number with more decimals than its column | An error | Rounds it |
 | Spaces around a number in CSV | An error | Ignores them |

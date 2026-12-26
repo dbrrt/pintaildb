@@ -36,11 +36,11 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 | `a NATURAL JOIN b` | The same, for all columns that both have |
 | `a, b` or `a CROSS JOIN b` | All pairs. Conditions in `WHERE` can join them |
 | `(SELECT ...) AS x` | The result of a subquery |
-| `'sales.csv'` | The rows of a CSV file. pintaildb finds out the delimiter, the names and the types from its first 20,480 lines |
+| `'sales.csv'` | The rows of a CSV file. scaupdb finds out the delimiter, the names and the types from its first 20,480 lines |
 | `read_csv('sales.txt', header = false, delim = ';')` | The same for any file, where you can say what you know. `all_varchar = true` reads everything as text |
 | `range(10)`, `range(2, 10, 3)` | Whole numbers up to the end, without it. `generate_series` includes the end |
 
-A table can get another name with `AS`, also with new names for its columns: `sales AS s (place, day)`. The order in which you write inner joins does not matter for speed: pintaildb scans the largest table and looks up the others.
+A table can get another name with `AS`, also with new names for its columns: `sales AS s (place, day)`. The order in which you write inner joins does not matter for speed: scaupdb scans the largest table and looks up the others.
 
 A query can join up to 64 tables. The right side of an outer join must be one table or subquery, not another join.
 

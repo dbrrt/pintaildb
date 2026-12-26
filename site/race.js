@@ -46,11 +46,11 @@ function draw() {
       bar.dataset.ms = d[who];
     }
     add(row, "span", "factor", `${(1 / parseFloat(d.ratio)).toFixed(1)}×`);
-    add(row, "em", "", `pintaildb ${d.us} ms, DuckDB ${d.duck} ms. Ratio ${d.ratio}`);
+    add(row, "em", "", `scaupdb ${d.us} ms, DuckDB ${d.duck} ms. Ratio ${d.ratio}`);
   }
   const sum = (who) => Math.round(data.reduce((s, d) => s + +d[who], 0));
-  race.querySelector(".sum").textContent = `All ${data.length} queries added up: pintaildb ${sum("us")} ms, DuckDB ${sum("duck")} ms.`;
-  race.querySelector(".speed").textContent = `Milliseconds, shorter is better. Replayed ${slow} times slower than measured. On the right, how many times faster pintaildb was.`;
+  race.querySelector(".sum").textContent = `All ${data.length} queries added up: scaupdb ${sum("us")} ms, DuckDB ${sum("duck")} ms.`;
+  race.querySelector(".speed").textContent = `Milliseconds, shorter is better. Replayed ${slow} times slower than measured. On the right, how many times faster scaupdb was.`;
   if (seen && !still.matches) play(); else stop();
 }
 

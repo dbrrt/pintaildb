@@ -1,10 +1,10 @@
 ---
 title: Use it from Zig
-description: Add pintaildb to a Zig program and run SQL in the same process.
+description: Add scaupdb to a Zig program and run SQL in the same process.
 icon: package
 ---
 
-pintaildb is a Zig module. It runs inside your program, with no server.
+scaupdb is a Zig module. It runs inside your program, with no server.
 
 ## Add the dependency
 
@@ -15,8 +15,8 @@ zig fetch --save git+https://github.com/dbrrt/scaupdb
 This records the current commit in your `build.zig.zon`. Then import the module in `build.zig`:
 
 ```zig
-const pintaildb = b.dependency("pintaildb", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("pintaildb", pintaildb.module("pintaildb"));
+const scaupdb = b.dependency("scaupdb", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("scaupdb", scaupdb.module("scaupdb"));
 ```
 
 ## Run a script
@@ -25,7 +25,7 @@ This program reads `sales.csv` from the [quickstart](/quickstart) and prints the
 
 ```zig
 const std = @import("std");
-const pintaildb = @import("pintaildb");
+const scaupdb = @import("scaupdb");
 
 const script =
     \\CREATE TABLE sales (city VARCHAR, day DATE, sold BIGINT, price DECIMAL(10,2));
@@ -34,7 +34,7 @@ const script =
 ;
 
 pub fn main(init: std.process.Init) !void {
-    var db: pintaildb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = 4 };
+    var db: scaupdb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = 4 };
     defer db.deinit();
 
     var arena: std.heap.ArenaAllocator = .init(init.gpa);
@@ -50,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
     try stdout.interface.flush();
 }
 
-fn run(db: *pintaildb.Database, arena: std.mem.Allocator, out: *std.Io.Writer) !void {
+fn run(db: *scaupdb.Database, arena: std.mem.Allocator, out: *std.Io.Writer) !void {
     var parser = try db.parser(arena, script);
     while (try parser.next()) |statement| {
         const result = try db.execute(arena, statement) orelse continue;

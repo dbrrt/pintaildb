@@ -2,11 +2,11 @@
 # requires-python = ">=3.10"
 # dependencies = ["duckdb==2.0.1"]
 # ///
-"""Runs small queries on tables full of NULL in pintaildb and in DuckDB, and compares the results.
+"""Runs small queries on tables full of NULL in scaupdb and in DuckDB, and compares the results.
 
-    uv run test/compare.py [--random 400] [--seed 1] [--binary zig-out/bin/pintaildb]
+    uv run test/compare.py [--random 400] [--seed 1] [--binary zig-out/bin/scaupdb]
 
-A query that pintaildb refuses is counted, but is not an error. A crash or another result is.
+A query that scaupdb refuses is counted, but is not an error. A crash or another result is.
 """
 import argparse, collections, concurrent.futures, csv, datetime, io, math, pathlib, random, subprocess, sys, tempfile, threading
 import duckdb
@@ -583,7 +583,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--random", type=int, default=400)
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--binary", default=str(ROOT / "zig-out/bin/pintaildb"))
+    p.add_argument("--binary", default=str(ROOT / "zig-out/bin/scaupdb"))
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--refused", action="store_true", help="show what is refused")
     p.add_argument("--stored", action="store_true", help="read the tables from a database file")

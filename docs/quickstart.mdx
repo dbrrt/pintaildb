@@ -1,6 +1,6 @@
 ---
 title: Quickstart
-description: Build pintaildb, load a CSV file and query it.
+description: Build scaupdb, load a CSV file and query it.
 icon: rocket
 ---
 
@@ -14,7 +14,7 @@ You need [Zig 0.16.0](https://ziglang.org/download/) and Git.
     zig build -Doptimize=ReleaseFast
     ```
 
-    The program is `zig-out/bin/pintaildb`. Without `-Doptimize=ReleaseFast` you get a debug build, which is much slower.
+    The program is `zig-out/bin/scaupdb`. Without `-Doptimize=ReleaseFast` you get a debug build, which is much slower.
   </Step>
   <Step title="Make a CSV file">
     ```sh
@@ -42,7 +42,7 @@ You need [Zig 0.16.0](https://ziglang.org/download/) and Git.
   </Step>
   <Step title="Run them">
     ```sh
-    ./zig-out/bin/pintaildb sales.sql
+    ./zig-out/bin/scaupdb sales.sql
     ```
 
     ```text

@@ -1,6 +1,6 @@
-# pintaildb Constitution
+# scaupdb Constitution
 
-pintaildb is an embedded analytical SQL database written in pure Zig: an alternative to DuckDB.
+scaupdb is an embedded analytical SQL database written in pure Zig: an alternative to DuckDB.
 DuckDB is its reference, for both results and speed.
 
 ## Core Principles
@@ -11,7 +11,7 @@ DuckDB is its reference, for both results and speed.
   MUST NOT contain DuckDB.
 - Codecs, parsers and file formats that the standard library lacks MUST be written in Zig here.
 - DuckDB and Python MAY be used by tests and benchmarks. They MUST NOT be needed to build or run
-  pintaildb.
+  scaupdb.
 
 Rationale: one toolchain builds everything for every target, and the whole hot path can be read
 and tuned.
@@ -35,7 +35,7 @@ and tuned.
   peak memory and in size on disk. A wave MUST win the measurements of what it ships, or name the
   later wave that will. Only the owner may waive one, with a written reason.
 - A change MUST NOT lose a measurement that was won before.
-- Queries that pintaildb loses MUST stay in the published table.
+- Queries that scaupdb loses MUST stay in the published table.
 - A change made for speed MUST show before and after results beyond run-to-run variation.
 
 ### IV. Vectors, Morsels, No Hidden Allocation

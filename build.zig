@@ -6,16 +6,16 @@ pub fn build(b: *std.Build) void {
 
     const filters = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this") orelse &.{};
 
-    const pintaildb = b.addModule("pintaildb", .{
+    const scaupdb = b.addModule("scaupdb", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const exe = b.addExecutable(.{ .name = "pintaildb", .root_module = b.createModule(.{
+    const exe = b.addExecutable(.{ .name = "scaupdb", .root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "pintaildb", .module = pintaildb }},
+        .imports = &.{.{ .name = "scaupdb", .module = scaupdb }},
     }) });
     b.installArtifact(exe);
 
@@ -24,6 +24,6 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run.addArgs(args);
     b.step("run", "Run the command line program").dependOn(&run.step);
 
-    const tests = b.addTest(.{ .root_module = pintaildb, .filters = filters });
+    const tests = b.addTest(.{ .root_module = scaupdb, .filters = filters });
     b.step("test", "Run the test suite").dependOn(&b.addRunArtifact(tests).step);
 }

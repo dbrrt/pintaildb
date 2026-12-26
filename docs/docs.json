@@ -1,6 +1,6 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "name": "pintaildb",
+  "name": "scaupdb",
   "description": "An analytical SQL database in pure Zig.",
   "theme": "aspen",
   "version": 2,

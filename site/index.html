@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pintaildb: an analytical SQL database in pure Zig</title>
-<meta name="description" content="pintaildb loads CSV files into memory and answers analytical SQL on all threads, inside your Zig program or from the command line.">
-<meta property="og:title" content="pintaildb">
+<title>scaupdb: an analytical SQL database in pure Zig</title>
+<meta name="description" content="scaupdb loads CSV files into memory and answers analytical SQL on all threads, inside your Zig program or from the command line.">
+<meta property="og:title" content="scaupdb">
 <meta property="og:description" content="An analytical SQL database in pure Zig.">
 <meta property="og:url" content="https://dbrrt.github.io/scaupdb/">
 <link rel="canonical" href="https://dbrrt.github.io/scaupdb/">
@@ -17,7 +17,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="wrap top">
-  <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">pintaildb</a>
+  <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">scaupdb</a>
   <nav aria-label="Main">
     <a href="docs/">Docs</a>
     <a href="#benchmark">Benchmark</a>
@@ -29,7 +29,7 @@
   <section class="wrap hero">
     <div class="pitch">
       <h1>Analytical SQL, in pure Zig</h1>
-      <p>pintaildb loads CSV files into memory and answers queries on all threads. It runs inside your program or from the command line, with no dependency but the Zig standard library.</p>
+      <p>scaupdb loads CSV files into memory and answers queries on all threads. It runs inside your program or from the command line, with no dependency but the Zig standard library.</p>
       <p class="actions"><a class="button" href="docs/quickstart/">Run a first query</a> <a href="docs/">Read the docs</a></p>
     </div>
     <svg class="tail" viewBox="0 0 300 330" aria-hidden="true">
@@ -55,7 +55,7 @@
 <b>ORDER BY</b> revenue <b>DESC</b>;</code></pre>
       </figure>
       <figure class="answer">
-        <figcaption>pintaildb sales.sql</figcaption>
+        <figcaption>scaupdb sales.sql</figcaption>
         <table>
           <thead><tr><th scope="col">city</th><th scope="col">n</th><th scope="col">revenue</th></tr></thead>
           <tbody>
@@ -111,14 +111,14 @@
         <button class="replay" type="button">Replay</button>
       </div>
       <div class="chart" hidden>
-        <p class="legend"><span class="us">pintaildb</span><span class="duck">DuckDB 2.0.1</span><span class="clock" aria-hidden="true"></span></p>
+        <p class="legend"><span class="us">scaupdb</span><span class="duck">DuckDB 2.0.1</span><span class="clock" aria-hidden="true"></span></p>
         <p class="speed"></p>
         <div class="plot" role="img" aria-label="Bars with the time of each query. The table has the same numbers."></div>
         <p class="sum"></p>
       </div>
       <div class="numbers">
         <div class="scroll"><table>
-          <thead><tr><th scope="col">Measured</th><th scope="col">Threads</th><th scope="col">pintaildb</th><th scope="col">DuckDB</th><th scope="col">Ratio (95% interval)</th></tr></thead>
+          <thead><tr><th scope="col">Measured</th><th scope="col">Threads</th><th scope="col">scaupdb</th><th scope="col">DuckDB</th><th scope="col">Ratio (95% interval)</th></tr></thead>
           <tbody>
             <!-- numbers -->
             <tr data-suite="tpch" data-threads="1" data-kind="query"><th scope="row">TPC-H Q1</th><td>1</td><td>72.8</td><td>209.0</td><td>0.35 (0.32 to 0.43)</td></tr>
@@ -194,7 +194,7 @@
 
     <div class="whole">
       <h3>Faster on all 22 queries of TPC-H</h3>
-      <p>On the 22 queries of TPC-H, each on 1 and on 8 threads, pintaildb took from 0.16 to 0.80 of the time of DuckDB. TPC-H is one benchmark: other data and queries can give other results.</p>
+      <p>On the 22 queries of TPC-H, each on 1 and on 8 threads, scaupdb took from 0.16 to 0.80 of the time of DuckDB. TPC-H is one benchmark: other data and queries can give other results.</p>
       <p class="note">Provisional: measured on 2026-12-26 on a laptop on which other programs used up to 10% of the processor. The script checks that both give the same results before it prints a time. <a href="docs/project/benchmark/">Method, and how to run it yourself</a></p>
     </div>
   </section>
@@ -206,7 +206,7 @@
       <pre class="line"><code>zig fetch --save git+https://github.com/dbrrt/scaupdb</code></pre>
       <p><a href="docs/zig/">The guide has a complete program</a></p>
     </div>
-<pre class="code"><code><b>var</b> db: pintaildb.Database = .{
+<pre class="code"><code><b>var</b> db: scaupdb.Database = .{
     .gpa = gpa, .io = io, .threads = 4,
 };
 <b>defer</b> db.deinit();
@@ -221,7 +221,7 @@
 </main>
 
 <footer class="wrap">
-  <p>pintaildb 0.0.1</p>
+  <p>scaupdb 0.0.1</p>
   <nav aria-label="Footer">
     <a href="docs/quickstart/">Quickstart</a>
     <a href="docs/project/internals/">How it works</a>

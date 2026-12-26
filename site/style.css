@@ -1,7 +1,7 @@
 @font-face { font-family: Archivo; src: url(fonts/archivo.woff2) format("woff2"); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
 @font-face { font-family: "Commit Mono"; src: url(fonts/commit-mono.woff2) format("woff2"); font-display: swap; }
 
-/* The colours of a pintail drake: grey flanks, chocolate head, white breast. */
+/* Cool greys with the warm brown of the brand. */
 :root {
   color-scheme: light dark;
   --ground: #e6e9ea;

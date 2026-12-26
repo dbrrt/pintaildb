@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["duckdb==2.0.1"]
 # ///
-"""Compares database files of pintaildb and DuckDB: how long it takes to write, open and change
+"""Compares database files of scaupdb and DuckDB: how long it takes to write, open and change
 them, the first query after opening, and their size.
 
     uv run bench/store.py [--sf 1] [--threads 8] [--rounds 7]
@@ -22,7 +22,7 @@ def main():
     p.add_argument("--sf", type=float, default=1)
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--rounds", type=int, default=7)
-    p.add_argument("--binary", default=str(ROOT / "zig-out/bin/pintaildb"))
+    p.add_argument("--binary", default=str(ROOT / "zig-out/bin/scaupdb"))
     p.add_argument("--folder", help="where to put the files, for example on another disk")
     a = p.parse_args()
     data = generate(a.sf)
@@ -51,7 +51,7 @@ def main():
             print(f"| {what} | {x:.2f} | {y:.2f} | {x / y:.2f} |", flush=True)
 
         print(f"DuckDB {duckdb.__version__}, scale factor {a.sf:g}, {a.threads} threads, medians in ms\n")
-        print("| Measured | pintaildb | DuckDB | pintaildb / DuckDB |\n| --- | ---: | ---: | ---: |")
+        print("| Measured | scaupdb | DuckDB | scaupdb / DuckDB |\n| --- | ---: | ---: | ---: |")
         times = [(ours(f"p{i}.db", load)[0], theirs(f"d{i}.db", load + "CHECKPOINT;")[0]) for i in range(2)]
         row("Load the CSV into a file", *zip(*times))
         row("Size, MB", [(folder / "p0.db").stat().st_size / 1e6], [(folder / "d0.db").stat().st_size / 1e6])

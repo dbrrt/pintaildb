@@ -5,7 +5,7 @@
 """Runs the 22 TPC-H or the 99 TPC-DS queries, as DuckDB ships them, and compares every result with
 DuckDB.
 
-    uv run bench/tpch.py --sf 0.1 [--suite tpcds] [--binary zig-out/bin/pintaildb] [--threads 1 8]
+    uv run bench/tpch.py --sf 0.1 [--suite tpcds] [--binary zig-out/bin/scaupdb] [--threads 1 8]
 
 Rows that ORDER BY leaves in any order are compared in any order.
 """
@@ -73,7 +73,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--suite", choices=GENERATORS, default="tpch")
     p.add_argument("--sf", type=float, default=0.1)
-    p.add_argument("--binary", default=str(ROOT / "zig-out/bin/pintaildb"))
+    p.add_argument("--binary", default=str(ROOT / "zig-out/bin/scaupdb"))
     p.add_argument("--threads", type=int, nargs="+", default=[1, 8])
     p.add_argument("--jobs", type=int, default=4, help="queries to check at the same time")
     p.add_argument("--only", nargs="*")
@@ -115,7 +115,7 @@ def main():
             lines = [l for l in out.stderr.splitlines() if "panic" in l or "src/" in l] or [out.stderr.strip()]
             return f"{name} @{threads}: FAILED " + " | ".join(l.strip()[:200] for l in lines[:4])
         if not same(rows, expected):
-            return f"{name} @{threads}: WRONG, {len(rows)} rows for {len(expected)}\n  pintaildb {rows[:2]}\n  duckdb    {expected[:2]}"
+            return f"{name} @{threads}: WRONG, {len(rows)} rows for {len(expected)}\n  scaupdb {rows[:2]}\n  duckdb    {expected[:2]}"
 
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         problems = [p for p in pool.map(check, jobs) if p]

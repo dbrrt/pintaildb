@@ -1,9 +1,9 @@
 const std = @import("std");
-const pintaildb = @import("pintaildb");
+const scaupdb = @import("scaupdb");
 
 const usage =
-    \\usage: pintaildb [options] <file.sql>
-    \\       pintaildb [options] -c "<sql>"
+    \\usage: scaupdb [options] <file.sql>
+    \\       scaupdb [options] -c "<sql>"
     \\
     \\  --database F  open the database file F, or make it, and use it
     \\  --threads N   threads for a query (default: all)
@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var buffer: [64 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    var db: pintaildb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = threads, .profile = profile };
+    var db: scaupdb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = threads, .profile = profile };
     defer db.deinit();
     if (path) |p| open(&db, p) catch |e| return fail("{s}", .{if (e == error.Sql) db.diag.message else @errorName(e)});
     script(&db, init.io, text.?, repeat, timer, &stdout.interface) catch |e| {
@@ -60,12 +60,12 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn open(db: *pintaildb.Database, path: []const u8) !void {
+fn open(db: *scaupdb.Database, path: []const u8) !void {
     try db.attach(path, null, false);
     try db.use(db.stores.items[0].name);
 }
 
-fn script(db: *pintaildb.Database, io: std.Io, text: []const u8, repeat: usize, timer: bool, out: *std.Io.Writer) !void {
+fn script(db: *scaupdb.Database, io: std.Io, text: []const u8, repeat: usize, timer: bool, out: *std.Io.Writer) !void {
     var parse_arena: std.heap.ArenaAllocator = .init(db.allocator());
     defer parse_arena.deinit();
     var parser = try db.parser(parse_arena.allocator(), text);

@@ -5,8 +5,8 @@ icon: terminal
 ---
 
 ```text
-pintaildb [options] <file.sql>
-pintaildb [options] -c "<sql>"
+scaupdb [options] <file.sql>
+scaupdb [options] -c "<sql>"
 ```
 
 | Option | What it does |
@@ -25,7 +25,7 @@ At the first error, the program prints it to stderr and exits with 1. Results of
 ## Time a query
 
 ```sh
-pintaildb --timer --repeat 3 sales.sql
+scaupdb --timer --repeat 3 sales.sql
 ```
 
 ```text
@@ -41,7 +41,7 @@ A time covers parsing and running, not printing the result.
 ## See where the time goes
 
 ```sh
-pintaildb --profile sales.sql
+scaupdb --profile sales.sql
 ```
 
 ```text

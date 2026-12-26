@@ -21,7 +21,7 @@ const Table = table.Table;
 const Diagnostic = sql.Diagnostic;
 const Error = sql.Error;
 
-const magic = "pintail\n";
+const magic = "scaupdb\n";
 /// Goes up with every change of the format.
 const version = 2;
 const block_size = 4096;
@@ -198,9 +198,9 @@ pub const Store = struct {
             return s;
         }
         const h = newest orelse return if (other_version)
-            diag.fail("{s} was written by another version of pintaildb, with a format that this one does not know", .{path})
+            diag.fail("{s} was written by another version of scaupdb, with a format that this one does not know", .{path})
         else
-            diag.fail("{s} is not a pintaildb database, or its beginning is damaged", .{path});
+            diag.fail("{s} is not a scaupdb database, or its beginning is damaged", .{path});
         const blocks = size / block_size;
         if (h.block < 2 or h.block > blocks or h.size > size - h.block * block_size) return s.damaged(diag);
         s.generation = h.generation;
@@ -1114,7 +1114,7 @@ test "what cannot be opened is refused" {
     defer db.deinit();
     try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = "SELECT 1" });
     try testing.expectError(error.Sql, db.attach(p.path(), null, false));
-    try testing.expect(std.mem.endsWith(u8, db.diag.message, "is not a pintaildb database, or its beginning is damaged"));
+    try testing.expect(std.mem.endsWith(u8, db.diag.message, "is not a scaupdb database, or its beginning is damaged"));
     var block: [2 * block_size]u8 = @splat(0);
     for (0..2) |i| {
         const to = block[i * block_size ..][0..block_size];

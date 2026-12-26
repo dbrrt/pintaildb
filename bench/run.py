@@ -2,13 +2,13 @@
 # requires-python = ">=3.10"
 # dependencies = ["duckdb==2.0.1"]
 # ///
-"""The scoreboard: pintaildb against DuckDB on TPC-H data, as a Markdown table.
+"""The scoreboard: scaupdb against DuckDB on TPC-H data, as a Markdown table.
 
     uv run bench/run.py [--sf 1] [--threads 1 8] [--rounds 3] [--runs 5]
     uv run bench/run.py --suite tpch                       (the 22 queries, all tables)
     uv run bench/run.py --suite tpcds                      (99 queries, all tables)
     uv run bench/run.py --suite operators                  (windows, text, recursion and sorting)
-    uv run bench/run.py --against <older pintaildb binary>
+    uv run bench/run.py --against <older scaupdb binary>
     uv run bench/run.py --record bench/results/<name>.json     (idle machine only)
     uv run bench/run.py --ratchet bench/results/<name>.json
 
@@ -16,7 +16,7 @@ Both programs load the same CSV into memory and run the same SQL, each in a proc
 its own. Every result must be equal, or the script stops. A time covers parsing, planning,
 running and handing over the result. Rounds alternate between the programs, so that a busy
 moment does not hit only one of them. A cell is won when the whole 95% confidence interval
-of the time ratio is below 1. DuckDB is only needed here, never by pintaildb itself.
+of the time ratio is below 1. DuckDB is only needed here, never by scaupdb itself.
 """
 import argparse, csv, io, json, math, os, pathlib, platform, random, re, statistics, subprocess, sys, tempfile, time
 import duckdb
@@ -142,7 +142,7 @@ def measure(command):
         return out.read(), err.read().splitlines(), usage.ru_maxrss / 1024
 
 
-def run_pintaildb(binary, script, threads, runs):
+def run_scaupdb(binary, script, threads, runs):
     out, err, memory = measure([binary, "--threads", threads, "--repeat", runs, "--timer", script])
     timed = [line.split() for line in err]
     selects = [int(t) / 1e6 for s, t in timed if s == "select"]
@@ -197,9 +197,9 @@ def check(queries, ours, theirs):
     for name, result in zip(queries, theirs["results"]):
         mine, rows = rows[1:1 + len(result)], rows[1 + len(result):]
         if not tpch.same(mine, result):
-            sys.exit(f"{name}: the results differ\npintaildb {mine[:3]}\nduckdb    {result[:3]}")
+            sys.exit(f"{name}: the results differ\nscaupdb {mine[:3]}\nduckdb    {result[:3]}")
     if rows:
-        sys.exit(f"pintaildb printed rows that DuckDB does not have: {rows[:3]}")
+        sys.exit(f"scaupdb printed rows that DuckDB does not have: {rows[:3]}")
 
 
 def alike(ours, theirs):
@@ -236,7 +236,7 @@ def main():
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--runs", type=int, default=5)
     p.add_argument("--only", nargs="+", metavar="TEXT", help="only queries whose name ends with one of these, such as Q13")
-    p.add_argument("--against", help="compare with this pintaildb binary instead of DuckDB")
+    p.add_argument("--against", help="compare with this scaupdb binary instead of DuckDB")
     p.add_argument("--record", help="write the raw times to this file")
     p.add_argument("--ratchet", help="fail if a cell that is won in this file is not won now")
     p.add_argument("--duckdb-worker", help=argparse.SUPPRESS)
@@ -245,7 +245,7 @@ def main():
         return duckdb_worker(a.suite, a.duckdb_worker, a.threads[0], a.runs, a.only)
 
     subprocess.run(["zig", "build", "-Doptimize=ReleaseFast"], cwd=ROOT, check=True)
-    binary = ROOT / "zig-out/bin/pintaildb"
+    binary = ROOT / "zig-out/bin/scaupdb"
     queries = {n: q for n, q in queries_of(a.suite).items() if not a.only or n.endswith(tuple(a.only))}
     prepare = lineitem(a.sf) if a.suite == "lineitem" else (tpch.generate(a.sf, "tpcds" if a.suite == "tpcds" else "tpch") / "load.sql").read_text()
     if a.suite == "operators":
@@ -261,8 +261,8 @@ def main():
     for threads in a.threads:
         for turn in range(a.rounds):
             load.append(busy())
-            runs = [lambda: run_pintaildb(binary, script, threads, a.runs),
-                    lambda: run_pintaildb(a.against, script, threads, a.runs) if a.against else run_duckdb(a.suite, script, threads, a.runs, a.only)]
+            runs = [lambda: run_scaupdb(binary, script, threads, a.runs),
+                    lambda: run_scaupdb(a.against, script, threads, a.runs) if a.against else run_duckdb(a.suite, script, threads, a.runs, a.only)]
             order = (0, 1) if turn % 2 == 0 else (1, 0)
             done = {i: runs[i]() for i in order}
             if a.against and not alike(done[0]["rows"], done[1]["rows"]):
@@ -280,8 +280,8 @@ def main():
     commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     other = "the older build" if a.against else "DuckDB"
     state = "idle machine" if idle else "PROVISIONAL: other programs used up to " + (f"{max(known):.0%} of the machine" if known else "an unknown share")
-    print(f"{cpu()}; pintaildb {commit}; DuckDB {duckdb.__version__}; scale factor {a.sf:g}; {state}\n")
-    print(f"| Measured | Threads | pintaildb | {other} | pintaildb / {other} (95% interval) | |\n| --- | ---: | ---: | ---: | ---: | --- |")
+    print(f"{cpu()}; scaupdb {commit}; DuckDB {duckdb.__version__}; scale factor {a.sf:g}; {state}\n")
+    print(f"| Measured | Threads | scaupdb | {other} | scaupdb / {other} (95% interval) | |\n| --- | ---: | ---: | ---: | ---: | --- |")
     verdicts = {}
     for name in [*queries, "Load the CSV", "Peak memory, MB"]:
         for threads in a.threads:
@@ -296,7 +296,7 @@ def main():
         pathlib.Path(a.record).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(a.record).write_text(json.dumps({
             "commit": commit, "cpu": cpu(), "duckdb": duckdb.__version__, "sf": a.sf, "verdicts": verdicts,
-            "cells": {f"{n} @{t}": {"pintaildb": o, "duckdb": d} for (n, t), (o, d) in cells.items()},
+            "cells": {f"{n} @{t}": {"scaupdb": o, "duckdb": d} for (n, t), (o, d) in cells.items()},
         }, indent=1) + "\n")
     if a.ratchet:
         before = json.loads(pathlib.Path(a.ratchet).read_text())["verdicts"]

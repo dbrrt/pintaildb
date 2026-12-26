@@ -1,5 +1,5 @@
 ---
-title: pintaildb
+title: scaupdb
 sidebarTitle: Introduction
 description: An analytical SQL database in pure Zig. It loads CSV files into memory and answers queries on all threads.
 icon: house
@@ -9,7 +9,7 @@ hideFooterPagination: true
 
 # An analytical database in pure Zig
 
-pintaildb loads CSV files into memory and answers analytical SQL on all threads. It runs inside your program or from the command line, and needs nothing but the Zig standard library.
+scaupdb loads CSV files into memory and answers analytical SQL on all threads. It runs inside your program or from the command line, and needs nothing but the Zig standard library.
 
 ```sql
 CREATE TABLE sales (city VARCHAR, day DATE, sold BIGINT, price DECIMAL(10,2));
@@ -24,7 +24,7 @@ ORDER BY revenue DESC;
 
 <Columns cols={2}>
   <Card title="Quickstart" icon="rocket" href="/quickstart">
-    Build pintaildb and run a first query.
+    Build scaupdb and run a first query.
   </Card>
   <Card title="Use it from Zig" icon="package" href="/zig">
     Add the database to your own program as a module.
@@ -33,12 +33,12 @@ ORDER BY revenue DESC;
     Joins, subqueries, groups and everything else that works today.
   </Card>
   <Card title="Benchmark" icon="gauge" href="/project/benchmark">
-    The times of pintaildb and DuckDB, query by query.
+    The times of scaupdb and DuckDB, query by query.
   </Card>
 </Columns>
 
 <Warning>
-  pintaildb is at version 0.0.1. It answers all 22 queries of TPC-H and all 99 of TPC-DS, and can keep its tables in a database file, where long texts are not compressed yet. The columns that a query reads have to fit in memory. [Limits](/reference/limits) lists what else is missing.
+  scaupdb is at version 0.0.1. It answers all 22 queries of TPC-H and all 99 of TPC-DS, and can keep its tables in a database file, where long texts are not compressed yet. The columns that a query reads have to fit in memory. [Limits](/reference/limits) lists what else is missing.
 </Warning>
 
 ## What it aims for

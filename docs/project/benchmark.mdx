@@ -1,10 +1,10 @@
 ---
 title: Benchmark
-description: pintaildb against DuckDB on TPC-H, and how to run it yourself.
+description: scaupdb against DuckDB on TPC-H, and how to run it yourself.
 icon: gauge
 ---
 
-pintaildb 1ec4a38 against DuckDB 2.0.1, on TPC-H data (scale factor 1, 6 million rows in `lineitem`) in memory. Times are in milliseconds, and lower is better. "Won" means that the whole 95% confidence interval is below 1.
+scaupdb 1ec4a38 against DuckDB 2.0.1, on TPC-H data (scale factor 1, 6 million rows in `lineitem`) in memory. Times are in milliseconds, and lower is better. "Won" means that the whole 95% confidence interval is below 1.
 
 <Warning>
   These numbers are provisional. They were measured on 2026-12-26 on a laptop (Intel Core Ultra 7 165H, Linux) on which other programs used up to 10% of the processor.
@@ -12,13 +12,13 @@ pintaildb 1ec4a38 against DuckDB 2.0.1, on TPC-H data (scale factor 1, 6 million
 
 ## TPC-DS
 
-pintaildb is not yet faster on all 99 queries of TPC-DS. In a provisional run of 7e1069b on a laptop in use (scale factor 1, 8 threads), it was clearly faster in 84 of them, 12 were too close to call, and it was slower in 3: Q95 (1.64 times the time of DuckDB), Q97 (1.39) and Q64 (1.14). In the geometric mean it took 0.46 of the time of DuckDB. To run it yourself: `uv run bench/run.py --suite tpcds`.
+scaupdb is not yet faster on all 99 queries of TPC-DS. In a provisional run of 7e1069b on a laptop in use (scale factor 1, 8 threads), it was clearly faster in 84 of them, 12 were too close to call, and it was slower in 3: Q95 (1.64 times the time of DuckDB), Q97 (1.39) and Q64 (1.14). In the geometric mean it took 0.46 of the time of DuckDB. To run it yourself: `uv run bench/run.py --suite tpcds`.
 
 ## Database files
 
 TPC-H at scale factor 1 in a file, on the same laptop in use, 8 threads, with files that the system had in memory. Medians in milliseconds. To run it yourself: `uv run bench/store.py`.
 
-| Measured | pintaildb | DuckDB | pintaildb / DuckDB |
+| Measured | scaupdb | DuckDB | scaupdb / DuckDB |
 | --- | ---: | ---: | ---: |
 | Load the CSV into a file | 1638 | 8563 | 0.19 |
 | Open, and count the rows of a table | 2.1 | 17.5 | 0.12 |
@@ -27,7 +27,7 @@ TPC-H at scale factor 1 in a file, on the same laptop in use, 8 threads, with fi
 | One of 50 small commits | 1.70 | 1.57 | 1.08 |
 | Size, MB | 493 | 293 | 1.68 |
 
-In the three large tables, each column of numbers, dates or strings that repeat is smaller than in DuckDB. The file as a whole is larger, because pintaildb does not compress long texts yet, here the comments.
+In the three large tables, each column of numbers, dates or strings that repeat is smaller than in DuckDB. The file as a whole is larger, because scaupdb does not compress long texts yet, here the comments.
 
 ## All 22 TPC-H queries
 
@@ -37,7 +37,7 @@ The queries are unchanged and use all 8 tables. The [home page](https://dbrrt.gi
 
 <Accordion title="Show the table">
 
-| Measured | Threads | pintaildb | DuckDB | pintaildb / DuckDB (95% interval) | |
+| Measured | Threads | scaupdb | DuckDB | scaupdb / DuckDB (95% interval) | |
 | --- | ---: | ---: | ---: | ---: | --- |
 | TPC-H Q1 | 1 | 72.8 | 209.0 | 0.35 (0.32 to 0.43) | won |
 | TPC-H Q1 | 8 | 19.9 | 42.5 | 0.47 (0.44 to 0.48) | won |
@@ -94,7 +94,7 @@ The queries are unchanged and use all 8 tables. The [home page](https://dbrrt.gi
 
 <Accordion title="Show the table">
 
-| Measured | Threads | pintaildb | DuckDB | pintaildb / DuckDB (95% interval) | |
+| Measured | Threads | scaupdb | DuckDB | scaupdb / DuckDB (95% interval) | |
 | --- | ---: | ---: | ---: | ---: | --- |
 | TPC-H Q1: 8 aggregates, 4 groups | 1 | 68.3 | 185.9 | 0.37 (0.36 to 0.39) | won |
 | TPC-H Q1: 8 aggregates, 4 groups | 8 | 16.4 | 48.8 | 0.34 (0.30 to 0.45) | won |
@@ -130,7 +130,7 @@ You need [uv](https://docs.astral.sh/uv/), which downloads the pinned DuckDB ver
 ```sh
 uv run bench/run.py                              # against DuckDB
 uv run bench/run.py --suite tpch                 # all 22 TPC-H queries
-uv run bench/run.py --against path/to/pintaildb  # against another build
+uv run bench/run.py --against path/to/scaupdb  # against another build
 ```
 
 | Option | Default | What it does |
