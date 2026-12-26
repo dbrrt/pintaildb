@@ -4,6 +4,7 @@
 //! comes after is planned with their real sizes. Every result between two steps is a table.
 const std = @import("std");
 const Pool = @import("pool.zig").Pool;
+const sorting = @import("sort.zig");
 const sql = @import("sql.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
@@ -162,7 +163,7 @@ pub const Engine = struct {
         const keys = try arena.alloc(NodeIndex, n);
         for (keys, 0..) |*k, i| k.* = try b.columnNode(0, i);
         const arg = try b.columnNode(0, n);
-        const t = try grouped_(e, b, keys, &.{ .{ .func = .min, .arg = arg, .distinct = false }, .{ .func = .max, .arg = arg, .distinct = false } }, &.{}, null);
+        const t = try grouped_(e, b, keys, &.{ .{ .func = .min, .arg = arg, .distinct = false }, .{ .func = .max, .arg = arg, .distinct = false } }, &.{}, null, &.{});
         const after = try e.blockOf(t);
         const least = try after.columnNode(0, n);
         const most = try after.columnNode(0, n + 1);
@@ -621,7 +622,7 @@ const Block = struct {
                     .string => |s| s,
                     else => return b.fail("LIKE needs a constant pattern", .{}),
                 };
-                return b.lookup(try b.value(x.value), .{ .like = pattern });
+                return b.lookup(try b.value(x.value), .{ .like = try .init(b.e.arena, pattern) });
             },
             .cast => |x| return b.cast(try b.value(x.value), x.type),
             .call => |x| return b.call(x.name, x.args),
@@ -1810,24 +1811,42 @@ const Block = struct {
         return hints.items;
     }
 
+    /// The keys of one side of a join as a bitmap, or null if a key comes twice although it must
+    /// not, or if there are too many possible keys.
+    fn markKeys(b: *Block, c: usize, once: bool, probes: usize, hints: []const Hint) Error!?*const run.JoinTable {
+        const arena = b.e.arena;
+        const child = b.relations.items[c];
+        if (child.residual.items.len > 0 or child.inner_keys.items.len != 1) return null;
+        const key = b.at(child.inner_keys.items[0]);
+        const range = @as(i128, key.max) - key.min + 1;
+        if (key.can_fail or key.type.kind == .double or range <= 0 or range > run.maxRange(child.table.rows, probes)) return null;
+        // If keys must repeat, there is no need to try.
+        if (once and range * 10 < @as(i128, child.table.rows) * 9) return null;
+        const bits = try arena.alloc(u64, table.bitWords(@intCast(range)));
+        @memset(bits, 0);
+        const conjuncts = if (once) try arena.dupe(NodeIndex, b.conjuncts.items) else &.{};
+        var repeated: std.atomic.Value(bool) = .init(false);
+        run.free(try b.runTree(c, .{ .mark = .{ .key = child.inner_keys.items[0], .min = key.min, .bits = bits, .repeated = if (once) &repeated else null } }, 0, hints));
+        if (repeated.load(.monotonic)) {
+            // The next try must check all conditions again.
+            b.conjuncts.clearRetainingCapacity();
+            try b.conjuncts.appendSlice(arena, conjuncts);
+            return null;
+        }
+        const t = try arena.create(run.JoinTable);
+        t.* = .{ .relations = &.{}, .min = key.min, .bits = bits, .only_keys = true };
+        for (bits) |word| t.rows += @popCount(word);
+        return t;
+    }
+
     /// Runs one side of a join and makes it searchable. `needs` is what is read of its rows.
     fn runChild(b: *Block, c: usize, needs: Set, probes: usize, hints: []const Hint) Error!*const run.JoinTable {
         const arena = b.e.arena;
         const child = b.relations.items[c];
-        if (child.kind == .semi or child.kind == .anti) if (child.residual.items.len == 0 and child.inner_keys.items.len == 1) {
-            // It only matters which keys exist.
-            const key = b.at(child.inner_keys.items[0]);
-            const range = @as(i128, key.max) - key.min + 1;
-            if (!key.can_fail and key.type.kind != .double and range > 0 and range <= run.maxRange(child.table.rows, probes)) {
-                const bits = try arena.alloc(u64, table.bitWords(@intCast(range)));
-                @memset(bits, 0);
-                run.free(try b.runTree(c, .{ .mark = .{ .key = child.inner_keys.items[0], .min = key.min, .bits = bits } }, 0, hints));
-                const t = try arena.create(run.JoinTable);
-                t.* = .{ .relations = &.{}, .min = key.min, .bits = bits };
-                for (bits) |word| t.rows += @popCount(word);
-                return t;
-            }
-        };
+        // Often it only matters which keys exist.
+        const exists = child.kind == .semi or child.kind == .anti;
+        if (exists or (child.kind == .inner and b.subtree(c) & needs == 0))
+            if (try b.markKeys(c, !exists, probes, hints)) |t| return t;
         const relations = try b.members(b.subtree(c) & needs);
         const workers = try b.runTree(c, .{ .build = .{ .keys = child.inner_keys.items, .relations = relations } }, needs, hints);
         defer run.free(workers);
@@ -1937,7 +1956,7 @@ const Block = struct {
             var residual: ?NodeIndex = null;
             for (child.residual.items) |c| residual = if (residual) |x| try b.both(x, c) else c;
             try stages.append(arena, .{
-                .probe = .{ .table = j.table, .keys = child.outer_keys.items, .kind = child.kind, .residual = residual },
+                .probe = .{ .table = j.table, .keys = child.outer_keys.items, .kind = if (child.kind == .inner and j.table.only_keys) .semi else child.kind, .residual = residual },
                 .live = have,
             });
             if (child.kind == .inner or child.kind == .left) have |= b.subtree(j.child);
@@ -2073,13 +2092,13 @@ const TextChange = union(enum) {
 
 const StringTest = union(enum) {
     compare: struct { op: vector.CompareOp, text: []const u8 },
-    like: []const u8,
+    like: Pattern,
     any: []const []const u8,
 
     fn check(t: *const StringTest, item: []const u8) bool {
         switch (t.*) {
             .compare => |c| return holds(c.op, std.mem.order(u8, item, c.text)),
-            .like => |pattern| return like(item, pattern),
+            .like => |pattern| return pattern.matches(item),
             .any => |texts| {
                 for (texts) |text| if (std.mem.eql(u8, item, text)) return true;
                 return false;
@@ -2148,19 +2167,54 @@ test indexOf {
     }
 }
 
-/// `%` stands for any text, and `_` for one character.
-pub fn like(text: []const u8, pattern: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, pattern, '_') == null) {
-        var parts = std.mem.splitScalar(u8, pattern, '%');
-        const first = parts.next().?;
-        if (!std.mem.startsWith(u8, text, first)) return false;
-        var at = first.len;
-        while (parts.next()) |part| {
-            if (parts.peek() == null) return text.len - at >= part.len and std.mem.endsWith(u8, text, part);
-            at = (indexOf(text, at, part) orelse return false) + part.len;
+/// A pattern of LIKE, where `%` stands for any text, and `_` for one character.
+const Pattern = struct {
+    text: []const u8,
+    /// What stands between the `%`, if there is no `_`.
+    parts: ?[]const []const u8 = null,
+
+    fn init(arena: Allocator, text: []const u8) Allocator.Error!Pattern {
+        if (std.mem.indexOfScalar(u8, text, '_') != null) return .{ .text = text };
+        var parts: std.ArrayList([]const u8) = .empty;
+        var split = std.mem.splitScalar(u8, text, '%');
+        while (split.next()) |part| {
+            // Between two others, an empty part says nothing.
+            if (part.len == 0 and parts.items.len > 0 and split.peek() != null) continue;
+            try parts.append(arena, part);
         }
-        return at == text.len; // no % at all
+        return .{ .text = text, .parts = parts.items };
     }
+
+    fn matches(p: Pattern, text: []const u8) bool {
+        const parts = p.parts orelse return like(text, p.text);
+        const first = parts[0];
+        if (parts.len == 1) return std.mem.eql(u8, text, first);
+        if (first.len > 0 and !std.mem.startsWith(u8, text, first)) return false;
+        var at = first.len;
+        for (parts[1 .. parts.len - 1]) |part| at = (indexOf(text, at, part) orelse return false) + part.len;
+        const last = parts[parts.len - 1];
+        return last.len == 0 or (text.len - at >= last.len and std.mem.endsWith(u8, text, last));
+    }
+};
+
+test Pattern {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var random: std.Random.DefaultPrng = .init(4);
+    const r = random.random();
+    for (0..50_000) |_| {
+        var text: [8]u8 = undefined;
+        for (&text) |*c| c.* = 'a' + r.uintLessThan(u8, 2);
+        var pattern: [6]u8 = undefined;
+        for (&pattern) |*c| c.* = "ab%%"[r.uintLessThan(usize, 4)];
+        const t = text[0..r.uintAtMost(usize, text.len)];
+        const p = try arena.allocator().dupe(u8, pattern[0..r.uintAtMost(usize, pattern.len)]);
+        try std.testing.expectEqual(like(t, p), (try Pattern.init(arena.allocator(), p)).matches(t));
+    }
+}
+
+/// Handles every pattern, one character at a time.
+fn like(text: []const u8, pattern: []const u8) bool {
     var t: usize = 0;
     var p: usize = 0;
     var star: ?usize = null; // where the pattern goes on after the last %
@@ -2307,7 +2361,7 @@ fn finish(e: *Engine, b: *const Block, q: *const sql.Select) Error!*const Table 
         result = try block.collect(nodes, names);
     }
     if (q.distinct) result = try distinct(e, result);
-    if (order.len > 0 or q.limit != null or q.offset > 0) result = try run.sort(e.gpa, arena, result, order, q.offset, q.limit);
+    if (order.len > 0 or q.limit != null or q.offset > 0) result = try run.sort(e.gpa, arena, result, order, q.offset, q.limit, e.pool);
     if (visible < items.items.len) {
         const less = try arena.create(Table);
         less.* = .{ .name = "", .columns = result.columns[0..visible], .rows = result.rows };
@@ -2354,7 +2408,22 @@ fn group(
             std.mem.indexOfScalar(NodeIndex, g.keys.items, try block.value(expr)) orelse break false;
         try early.append(arena, .{ .column = column, .descending = key.descending, .nulls_first = key.nulls_first });
     } else true;
-    const t = try groups(e, block, &g, early.items, if (limited) q.limit.? +| q.offset else null);
+    // Groups that HAVING drops for sure do not need to be written.
+    var having: std.ArrayList(run.Having) = .empty;
+    if (q.having) |h| {
+        var conditions: std.ArrayList(*const Expr) = .empty;
+        try conjunctsOf(arena, h, &conditions);
+        for (conditions.items) |c| {
+            if (c.* != .binary or c.binary.left.* != .aggregate or c.binary.right.* != .number) continue;
+            const a = c.binary.left.aggregate;
+            if (a.func == .avg) continue;
+            const op = std.meta.stringToEnum(vector.CompareOp, @tagName(c.binary.op)) orelse continue;
+            if (a.func != .count and !Block.isNumber(block.at(try block.value(a.arg.?)).type)) continue;
+            const number = c.binary.right.number;
+            try having.append(arena, .{ .column = g.keys.items.len + try g.aggregate(c.binary.left), .op = op, .value = number.value, .scale = number.scale });
+        }
+    }
+    const t = try groups(e, block, &g, early.items, if (limited) q.limit.? +| q.offset else null, having.items);
 
     const after = try arena.create(Block);
     after.* = .{ .e = e, .names = block.names, .grouping = &g };
@@ -2367,7 +2436,7 @@ fn group(
 }
 
 /// Groups the rows of a block: a table of the keys, then the aggregates.
-fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, limit: ?usize) Error!*const Table {
+fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, limit: ?usize, having: []const run.Having) Error!*const Table {
     const arena = e.arena;
     const distinct_arg: ?NodeIndex = for (g.aggregates.items) |a| {
         if (a.distinct) break a.arg;
@@ -2378,7 +2447,7 @@ fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, 
         const keys = try arena.alloc(NodeIndex, g.keys.items.len + 1);
         @memcpy(keys[0..g.keys.items.len], g.keys.items);
         keys[g.keys.items.len] = arg;
-        const once = try grouped_(e, block, keys, &.{}, &.{}, null);
+        const once = try grouped_(e, block, keys, &.{}, &.{}, null, &.{});
         const next = try arena.create(Block);
         next.* = .{ .e = e, .names = null };
         _ = try next.addRelation(.{ .name = "", .table = once, .kind = .inner });
@@ -2386,9 +2455,9 @@ fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, 
         for (outer, 0..) |*k, i| k.* = try next.columnNode(0, i);
         const list = try arena.dupe(Grouping.Item, g.aggregates.items);
         for (list) |*a| a.* = .{ .func = a.func, .arg = try next.columnNode(0, outer.len), .distinct = false };
-        return grouped_(e, next, outer, list, order, limit);
+        return grouped_(e, next, outer, list, order, limit, having);
     }
-    return grouped_(e, block, g.keys.items, g.aggregates.items, order, limit);
+    return grouped_(e, block, g.keys.items, g.aggregates.items, order, limit, having);
 }
 
 /// Computes the aggregates for each DISTINCT on their own. All results have the same groups, so in
@@ -2414,7 +2483,7 @@ fn separately(e: *Engine, block: *Block, g: *Grouping) Error!*const Table {
             try places.append(arena, keys + k);
         }
         block.busy = false;
-        const t = try run.sort(e.gpa, arena, try groups(e, block, &part, &.{}, null), order, 0, null);
+        const t = try run.sort(e.gpa, arena, try groups(e, block, &part, &.{}, null, &.{}), order, 0, null, e.pool);
         result.rows = t.rows;
         @memcpy(result.columns[0..keys], t.columns[0..keys]);
         for (places.items, t.columns[keys..]) |to, c| result.columns[to] = c;
@@ -2422,7 +2491,7 @@ fn separately(e: *Engine, block: *Block, g: *Grouping) Error!*const Table {
     return result;
 }
 
-fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates: []const Grouping.Item, order: []const run.OrderKey, limit: ?usize) Error!*const Table {
+fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates: []const Grouping.Item, order: []const run.OrderKey, limit: ?usize, having: []const run.Having) Error!*const Table {
     const arena = e.arena;
     var rows: u128 = 1;
     for (block.relations.items) |r| if (r.kind == .inner or r.kind == .left) {
@@ -2485,7 +2554,7 @@ fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates
     const workers = try block.runTree(root, .{ .groups = plan }, needs, &.{});
     defer run.free(workers);
     const since = e.start();
-    const result = try run.groupTable(e.gpa, arena, workers, plan, columns, order, limit, e.pool, e.diag);
+    const result = try run.groupTable(e.gpa, arena, workers, plan, columns, order, limit, having, e.pool, e.diag);
     e.note(since, "  {d} groups, {s}", .{ result.rows, if (plan.layout.paged) "paged" else if (plan.layout.direct != null) "direct" else "hash" });
     return result;
 }
@@ -2503,18 +2572,12 @@ fn sorted(block: *Block, arg: NodeIndex) Error!NodeIndex {
     const n = block.at(arg);
     if (n.op == .null) return arg;
     const items = n.strings.?.items;
-    const order = try arena.alloc(u32, items.len);
-    for (order, 0..) |*o, i| o.* = @intCast(i);
-    std.mem.sortUnstable(u32, order, items, struct {
-        fn f(all: []const []const u8, x: u32, y: u32) bool {
-            return std.mem.order(u8, all[x], all[y]) == .lt;
-        }
-    }.f);
+    const order = try sorting.strings(arena, block.e.pool, items);
     const codes = try arena.alloc(i32, items.len);
     const list = try arena.alloc([]const u8, items.len);
     for (order, 0..) |from, to| {
-        codes[from] = @intCast(to);
-        list[to] = items[from];
+        codes[from.id] = @intCast(to);
+        list[to] = items[from.id];
     }
     const strings = try arena.create(Strings);
     strings.* = .{ .items = list };
@@ -2528,7 +2591,7 @@ fn distinct(e: *Engine, t: *const Table) Error!*const Table {
     if (t.columns.len > run.max_keys) return e.diag.fail("DISTINCT supports up to {d} columns", .{run.max_keys});
     const keys = try e.arena.alloc(NodeIndex, t.columns.len);
     for (keys, 0..) |*k, i| k.* = try block.columnNode(0, i);
-    const result = try grouped_(e, block, keys, &.{}, &.{}, null);
+    const result = try grouped_(e, block, keys, &.{}, &.{}, null, &.{});
     const names = try e.arena.alloc([]const u8, t.columns.len);
     for (names, t.columns) |*name, c| name.* = c.name;
     return e.rename(result, names);

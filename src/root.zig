@@ -573,4 +573,5 @@ test {
     _ = Pool;
     _ = Recycler;
     _ = csv;
+    _ = @import("sort.zig");
 }

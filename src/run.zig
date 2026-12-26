@@ -2,6 +2,7 @@
 //! into a sink, which collects rows, builds a join table, or groups.
 const std = @import("std");
 const Pool = @import("pool.zig").Pool;
+const sorting = @import("sort.zig");
 const sql = @import("sql.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
@@ -36,7 +37,13 @@ pub const Sink = union(enum) {
     collect: []const NodeIndex,
     build: struct { keys: []const NodeIndex, relations: []const u32 },
     /// Only notes which keys there are, as bits from `min` on.
-    mark: struct { key: NodeIndex, min: i64, bits: []u64 },
+    mark: struct {
+        key: NodeIndex,
+        min: i64,
+        bits: []u64,
+        /// If set, a key that comes twice is noted here and stops the pipeline.
+        repeated: ?*std.atomic.Value(bool) = null,
+    },
 };
 
 pub const Pipeline = struct {
@@ -63,6 +70,8 @@ pub const JoinTable = struct {
     rows: usize = 0,
     ids: []const []u32 = &.{},
     unique: bool = true,
+    /// It only knows which keys there are, not in which rows.
+    only_keys: bool = false,
 
     min: i64 = 0,
     bits: ?[]const u64 = null,
@@ -391,11 +400,16 @@ pub const Worker = struct {
             },
             .mark => |mark| {
                 const operand = m.eval(mark.key, b);
+                var before = false;
                 for (0..b.n) |row| {
                     if (operand.valid) |v| if (!vector.bit(v, row)) continue;
                     const slot: u64 = @bitCast((operand.constant orelse operand.values[row]) -% mark.min);
-                    _ = setBit(mark.bits, slot);
+                    before = setBit(mark.bits, slot) or before;
                 }
+                if (before) if (mark.repeated) |repeated| {
+                    repeated.store(true, .monotonic);
+                    w.pipeline.next_row.store(w.pipeline.rows, .monotonic);
+                };
             },
             .build => |build| {
                 // A NULL key matches nothing.
@@ -715,6 +729,12 @@ pub const Layout = struct {
     /// The rows are in pages that exist once a key needs them. For many possible keys in data
     /// that is roughly sorted, so that each thread needs few pages.
     paged: bool = false,
+    /// All keys are in one word, as if they were addressed directly.
+    packed_: bool = false,
+
+    fn keyWords(l: *const Layout, keys: usize) usize {
+        return if (l.packed_) 1 else keys;
+    }
 };
 
 pub const max_keys = 64;
@@ -731,7 +751,7 @@ pub const GroupPlan = struct {
 
     /// Chooses how to find groups. `clustered` tells whether close rows have close first keys.
     pub fn arrange(g: *GroupPlan, nodes: []const Node, rows: usize, clustered: bool) void {
-        var layout: Layout = .{ .stride = 1 + g.keys.len };
+        var layout: Layout = .{};
         var range: u64 = 1;
         var nullable = false;
         var k = g.keys.len;
@@ -744,22 +764,24 @@ pub const GroupPlan = struct {
             range *|= key.codes;
             nullable = nullable or node.nullable;
         }
-        layout.stride += @intFromBool(nullable);
-        for (g.states) |state| layout.stride += if (state.kind == .sum128) 2 else 1;
+        var states: usize = 1;
+        for (g.states) |state| states += if (state.kind == .sum128) 2 else 1;
+        layout.stride = states + g.keys.len + @intFromBool(nullable);
         if (range <= std.math.maxInt(u32)) {
-            if (range <= 4096 or (range * layout.stride <= max_direct_words and range <= rows / 4)) {
-                layout.direct = range;
-            } else if (range <= rows *| 2 and clustered) {
+            if (range > 1 << 14 and range <= rows *| 2 and clustered) {
                 layout.direct = range;
                 layout.paged = true;
+            } else if (range <= 4096 or (range * layout.stride <= max_direct_words and range <= rows / 4)) {
+                layout.direct = range;
             }
         }
         if (layout.direct == null) {
             layout.keys = 1;
-            layout.stride += 1;
+            layout.packed_ = range < std.math.maxInt(u64) and g.keys.len + @intFromBool(nullable) > 1;
+            layout.stride = 1 + states + layout.keyWords(g.keys.len) + @intFromBool(nullable and !layout.packed_);
         }
-        layout.count = layout.keys + g.keys.len;
-        if (nullable) {
+        layout.count = layout.keys + layout.keyWords(g.keys.len);
+        if (nullable and !layout.packed_) {
             layout.nulls = layout.count;
             layout.count += 1;
         }
@@ -998,7 +1020,7 @@ const Grouper = struct {
         } else {
             const nulls = &w.key_registers[plan.keys.len];
             if (layout.nulls != null) @memset(nulls[0..n], 0);
-            for (plan.keys, w.key_registers[0..plan.keys.len], 0..) |key, *register, k| {
+            if (layout.packed_) w.pack(m, b) else for (plan.keys, w.key_registers[0..plan.keys.len], 0..) |key, *register, k| {
                 const operand = m.eval(key.node, b);
                 if (operand.constant) |c| @memset(register[0..n], c) else @memcpy(register[0..n], operand.values[0..n]);
                 if (operand.valid) |valid| for (register[0..n], nulls[0..n], 0..) |*v, *bits, i| {
@@ -1007,7 +1029,7 @@ const Grouper = struct {
                     bits.* |= @as(i64, 1) << @intCast(k);
                 };
             }
-            const registers = w.key_registers[0 .. plan.keys.len + @intFromBool(layout.nulls != null)];
+            const registers = w.key_registers[0 .. layout.keyWords(plan.keys.len) + @intFromBool(layout.nulls != null)];
             var hashes: [vector_size]u64 = undefined;
             hashKeys(registers, hashes[0..n]);
             if (!w.spilling and g.count >= spill_check and w.rows_seen < g.count * 4) w.spilling = true;
@@ -1056,6 +1078,26 @@ const Grouper = struct {
             for (ids[0..n], rows[0..n]) |id, *row| row.* = first + id * stride;
         }
         w.update(rows[0..n], m, b);
+    }
+
+    /// Puts the codes of all keys into the first register.
+    fn pack(w: *Grouper, m: *vector.Machine, b: *const Batch) void {
+        const out = w.key_registers[0][0..b.n];
+        @memset(out, 0);
+        for (w.plan.keys) |key| {
+            const operand = m.eval(key.node, b);
+            const factor: i64 = @bitCast(key.factor);
+            const null_code: i64 = @bitCast(key.codes -% 1);
+            if (operand.constant) |c| {
+                const code = if (operand.valid == null) c -% key.min else null_code;
+                for (out) |*o| o.* +%= code *% factor;
+            } else if (operand.valid) |valid| {
+                for (out, operand.values[0..b.n], 0..) |*o, v, i|
+                    o.* +%= (if (vector.bit(valid, i)) v -% key.min else null_code) *% factor;
+            } else for (out, operand.values[0..b.n]) |*o, v| {
+                o.* +%= (v -% key.min) *% factor;
+            }
+        }
     }
 
     /// Adds each row of the batch to its group.
@@ -1167,17 +1209,83 @@ fn compareDoubles(a: f64, b: f64) std.math.Order {
     return std.math.order(a, b);
 }
 
+/// Something that a group must fulfil: an aggregate compared with a number.
+pub const Having = struct {
+    column: usize,
+    op: vector.CompareOp,
+    value: i64,
+    scale: u8,
+};
+
 /// Turns the rows of groups into cells.
 const Output = struct {
     plan: *const GroupPlan,
     columns: []const GroupColumn,
     order: []const OrderKey,
+    having: []const Having = &.{},
+
+    fn wanted(o: *const Output, row: [*]const u64) bool {
+        for (o.having) |h| {
+            const v = switch (o.cell(row, h.column)) {
+                .integer => |v| v,
+                else => return false,
+            };
+            // Both sides get the same number of decimals. Sums stay far below the limits of 128 bits.
+            const scale = o.columns[h.column].info.type.scale;
+            const left = v *| table.pow10(h.scale -| scale);
+            const right = @as(i128, h.value) * table.pow10(scale -| h.scale);
+            if (!switch (h.op) {
+                .eq => left == right,
+                .ne => left != right,
+                .lt => left < right,
+                .le => left <= right,
+                .gt => left > right,
+                .ge => left >= right,
+            }) return false;
+        }
+        return true;
+    }
+
+    /// Copies a column whose cells are one word each and never NULL. Returns false for others.
+    fn copyWords(o: *const Output, rows: []const [*]const u64, column: usize, out: []i64) bool {
+        const layout = o.plan.layout;
+        const at = switch (o.columns[column].source) {
+            .key => |k| at: {
+                if (layout.packed_) {
+                    const key = o.plan.keys[k];
+                    if (key.nullable) return false;
+                    for (out, rows) |*v, row| v.* = key.min +% @as(i64, @bitCast(row[layout.keys] / key.factor % key.codes));
+                    return true;
+                }
+                if (layout.nulls != null) return false;
+                break :at layout.keys + k;
+            },
+            .aggregate => |a| at: {
+                if (a.known != null) return false;
+                if (a.func == .count) break :at if (a.count) |state| o.plan.states[state].at else layout.count;
+                if (a.count != null or a.func == .avg or o.plan.keys.len == 0) return false;
+                const state = o.plan.states[a.state];
+                switch (state.kind) {
+                    .count, .sum64, .min, .max => break :at state.at,
+                    else => return false,
+                }
+            },
+        };
+        for (out, rows) |*v, row| v.* = @bitCast(row[at]);
+        return true;
+    }
 
     fn cell(o: *const Output, row: [*]const u64, column: usize) Cell {
         const c = o.columns[column];
         const layout = o.plan.layout;
         const a = switch (c.source) {
             .key => |k| {
+                if (layout.packed_) {
+                    const key = o.plan.keys[k];
+                    const code = row[layout.keys] / key.factor % key.codes;
+                    if (key.nullable and code == key.codes - 1) return .null;
+                    return .{ .integer = key.min +% @as(i64, @bitCast(code)) };
+                }
                 if (layout.nulls) |at| if (row[at] >> @intCast(k) & 1 != 0) return .null;
                 const word: i64 = @bitCast(row[layout.keys + k]);
                 return if (c.info.type.kind == .double) .{ .double = vector.asDouble(word) } else .{ .integer = word };
@@ -1290,7 +1398,7 @@ const Merger = struct {
                         const row = rows + k * stride;
                         if (row[layout.count] == 0) continue;
                         m.writeKeys(row, i * page_rows + k);
-                        try m.best.add(row);
+                        try m.add(row);
                     }
                 }
                 continue;
@@ -1303,13 +1411,13 @@ const Merger = struct {
                     const row = first.row(i);
                     if (row[layout.count] == 0 and s.plan.keys.len > 0) continue;
                     m.writeKeys(row, i);
-                    try m.best.add(row);
+                    try m.add(row);
                 }
                 continue;
             }
             if (s.workers.len == 1 and !s.workers[0].grouper.?.spilling) {
                 const w = &s.workers[0].grouper.?;
-                for (w.order[w.starts[p]..w.starts[p + 1]]) |i| try m.best.add(first.row(i));
+                for (w.order[w.starts[p]..w.starts[p + 1]]) |i| try m.add(first.row(i));
                 continue;
             }
             var expected: usize = 0;
@@ -1339,8 +1447,12 @@ const Merger = struct {
                     for (0..used) |i| m.merge(slots, block + i * stride);
                 }
             }
-            for (slots) |slot| if (slot != 0) try m.best.add(rowOf(slot));
+            for (slots) |slot| if (slot != 0) try m.add(rowOf(slot));
         }
+    }
+
+    fn add(m: *Merger, row: [*]const u64) Allocator.Error!void {
+        if (m.shared.output.wanted(row)) try m.best.add(row);
     }
 
     fn rowOf(slot: u64) [*]u64 {
@@ -1395,7 +1507,9 @@ const Merger = struct {
             const valids = try arena.alloc(?*const Mask, output.columns.len);
             for (columns, valids, 0..) |*column, *valid, c| {
                 const values = try arena.alloc(i64, part.len);
+                column.* = values;
                 valid.* = null;
+                if (output.copyWords(part, c, values)) continue;
                 var mask: ?*Mask = null;
                 // NULLs take the place of a value of the column, so that they do not widen it.
                 var other: i64 = 0;
@@ -1417,7 +1531,6 @@ const Merger = struct {
                         v.* = other;
                     },
                 };
-                column.* = values;
                 valid.* = mask;
             }
             try m.chunks.append(arena, .{ .order = 0, .n = part.len, .columns = columns, .valid = valids });
@@ -1435,10 +1548,11 @@ pub fn groupTable(
     columns: []const GroupColumn,
     order: []const OrderKey,
     limit: ?usize,
+    having: []const Having,
     pool: *Pool,
     diag: *sql.Diagnostic,
 ) sql.Error!*table.Table {
-    const output: Output = .{ .plan = plan, .columns = columns, .order = order };
+    const output: Output = .{ .plan = plan, .columns = columns, .order = order, .having = having };
     var shared: Merger.Shared = .{ .gpa = gpa, .plan = plan, .workers = workers, .output = &output };
     var groups: usize = 0;
     for (workers) |*w| groups += if (w.grouper.?.spilling) 1 << 20 else w.grouper.?.groups.count;
@@ -1486,11 +1600,13 @@ pub fn cellOf(c: *const table.Column, row: usize) Cell {
     return if (c.type.kind == .double) .{ .double = vector.asDouble(v) } else .{ .integer = v };
 }
 
+/// Compares the rows of a table by some columns.
 const RowOrder = struct {
     columns: []const table.Column,
+    /// The columns that the integers of the rows do not cover.
     order: []const OrderKey,
 
-    fn before(o: *const RowOrder, a: u32, b: u32) bool {
+    pub fn tie(o: RowOrder, a: u32, b: u32) bool {
         for (o.order) |key| {
             const c = &o.columns[key.column];
             const order = compareCells(cellOf(c, a), cellOf(c, b), .{ .name = "", .type = c.type, .strings = c.strings }, key);
@@ -1498,38 +1614,186 @@ const RowOrder = struct {
         }
         return a < b;
     }
+
+    fn before(o: *const RowOrder, a: sorting.Item, b: sorting.Item) bool {
+        return if (a.key != b.key) a.key < b.key else o.tie(a.id, b.id);
+    }
 };
 
-/// The rows of `t` in order, without the first `offset`, and at most `limit` of them.
-pub fn sort(gpa: Allocator, arena: Allocator, t: *const table.Table, order: []const OrderKey, offset: usize, limit: ?usize) Allocator.Error!*table.Table {
-    const context: RowOrder = .{ .columns = t.columns, .order = order };
-    var best: Best(u32, RowOrder) = .{ .gpa = gpa, .context = &context, .ordered = order.len > 0, .limit = (limit orelse t.rows) +| offset };
-    defer best.items.deinit(gpa);
-    for (0..t.rows) |i| try best.add(@intCast(i));
-    best.cut();
-    const ids = best.items.items[@min(offset, best.items.items.len)..];
-    const result = try arena.create(table.Table);
-    result.* = .{ .name = t.name, .columns = try arena.alloc(table.Column, t.columns.len), .rows = ids.len };
-    for (result.columns, t.columns) |*to, from| {
-        to.* = from;
-        if (ids.len == 0) {
-            to.values = .empty;
-            to.valid = null;
-            continue;
+/// How one column becomes a part of the integer that rows are sorted by.
+const SortKey = struct {
+    column: *const table.Column,
+    descending: bool,
+    nulls_first: bool,
+    /// For strings: the place of each in alphabetical order, or null to use their first bytes.
+    ranks: ?[]const u32,
+    /// The largest code of a value. NULL is outside of these, if there are any.
+    largest: u64,
+    shift: u6,
+
+    fn codeOf(k: *const SortKey, v: i64) u64 {
+        const c = k.column;
+        if (c.type.kind == .double) {
+            // NaN is the largest. Negative numbers sort backwards by their bits.
+            const d = vector.asDouble(v);
+            const bits: u64 = @bitCast(if (std.math.isNan(d)) std.math.nan(f64) else d);
+            return if (bits >> 63 != 0) ~bits else bits | 1 << 63;
         }
-        switch (from.values) {
-            inline else => |items, tag| {
-                const values = try arena.alloc(std.meta.Elem(@TypeOf(items)), ids.len);
-                for (values, ids) |*v, id| v.* = items[id];
-                to.values = @unionInit(table.Values, @tagName(tag), values);
+        if (c.strings) |strings| {
+            if (k.ranks) |ranks| return ranks[@intCast(v)];
+            return sorting.prefix(strings.items[@intCast(v)]);
+        }
+        return @bitCast(v -% c.min);
+    }
+
+    /// Adds this column to the integers of the rows from `start` on.
+    fn add(k: *const SortKey, start: usize, items: []sorting.Item) void {
+        const c = k.column;
+        // Values take the codes after or before the one of NULL.
+        const first: u64 = @intFromBool(c.valid != null and k.nulls_first);
+        const null_code: u64 = if (k.nulls_first) 0 else k.largest +% 1;
+        switch (c.values) {
+            inline else => |values| for (items, values[start..][0..items.len], start..) |*item, v, row| {
+                if (c.valid) |valid| if (!table.getBit(valid, row)) {
+                    item.key |= null_code << k.shift;
+                    continue;
+                };
+                const code = k.codeOf(v);
+                item.key |= ((if (k.descending) k.largest - code else code) + first) << k.shift;
             },
         }
-        if (from.valid) |bits| {
-            const valid = try arena.alloc(u64, table.bitWords(ids.len));
-            @memset(valid, std.math.maxInt(u64));
-            for (ids, 0..) |id, i| if (!table.getBit(bits, id)) table.clearBit(valid, i);
-            to.valid = valid;
-        }
     }
+};
+
+/// Packs as many columns as fit into 64 bits, and returns how many that are.
+fn sortKeys(arena: Allocator, pool: *Pool, t: *const table.Table, order: []const OrderKey, keys: *std.ArrayList(SortKey)) Allocator.Error!usize {
+    var free_bits: u7 = 64;
+    for (order, 0..) |o, i| {
+        const c = &t.columns[o.column];
+        var k: SortKey = .{ .column = c, .descending = o.descending, .nulls_first = o.nulls_first, .ranks = null, .largest = 0, .shift = 0 };
+        var exact = true;
+        if (c.type.kind == .double) {
+            k.largest = std.math.maxInt(u64);
+        } else if (c.strings) |strings| {
+            if (strings.items.len <= t.rows / 2 + 1000 and strings.items.len < std.math.maxInt(u32)) {
+                const ranks = try arena.alloc(u32, strings.items.len);
+                const sorted = try sorting.strings(arena, pool, strings.items);
+                var rank: u32 = 0;
+                for (sorted, 0..) |item, at| {
+                    if (at > 0 and !std.mem.eql(u8, strings.items[item.id], strings.items[sorted[at - 1].id])) rank += 1;
+                    ranks[item.id] = rank;
+                }
+                k.ranks = ranks;
+                k.largest = rank;
+            } else {
+                k.largest = std.math.maxInt(u64);
+                exact = false;
+            }
+        } else k.largest = @bitCast(c.max -% c.min);
+        // One more code for NULL does not fit next to 64 bits.
+        if (c.valid != null and k.largest == std.math.maxInt(u64)) return i;
+        const codes = k.largest + @intFromBool(c.valid != null);
+        const bits: u7 = 64 - @as(u7, @clz(codes));
+        if (bits > free_bits) return i;
+        free_bits -= bits;
+        if (bits > 0) {
+            k.shift = @intCast(free_bits);
+            try keys.append(arena, k);
+        }
+        if (!exact) return i;
+    }
+    return order.len;
+}
+
+/// The rows of `t` in order, without the first `offset`, and at most `limit` of them.
+pub fn sort(gpa: Allocator, arena: Allocator, t: *const table.Table, order: []const OrderKey, offset: usize, limit: ?usize, pool: *Pool) Allocator.Error!*table.Table {
+    const wanted = @min((limit orelse t.rows) +| offset, t.rows);
+    const Part = struct {
+        keys: []const SortKey,
+        items: []sorting.Item,
+        start: usize,
+        best: ?Best(sorting.Item, RowOrder),
+        err: ?Allocator.Error = null,
+
+        fn work(p: *@This()) void {
+            var from: usize = 0;
+            while (from < p.items.len) : (from += vector_size) {
+                const items = p.items[from..@min(from + vector_size, p.items.len)];
+                for (items, p.start + from..) |*item, row| item.* = .{ .key = 0, .id = @intCast(row) };
+                for (p.keys) |*k| k.add(p.start + from, items);
+                if (p.best) |*best| for (items) |item| best.add(item) catch |e| {
+                    p.err = e;
+                    return;
+                };
+            }
+            if (p.best) |*best| best.cut();
+        }
+    };
+    var items: []sorting.Item = &.{};
+    if (order.len > 0 and wanted > 0) {
+        var keys: std.ArrayList(SortKey) = .empty;
+        const covered = try sortKeys(arena, pool, t, order, &keys);
+        const context: RowOrder = .{ .columns = t.columns, .order = order[covered..] };
+        const all = try arena.alloc(sorting.Item, t.rows);
+        const few = wanted <= t.rows / 16;
+        const parts = try arena.alloc(Part, std.math.clamp(t.rows / 16384, 1, pool.size()));
+        for (parts, 0..) |*p, i| {
+            const start = t.rows * i / parts.len;
+            p.* = .{ .keys = keys.items, .items = all[start .. t.rows * (i + 1) / parts.len], .start = start, .best = if (few) .{ .gpa = gpa, .context = &context, .ordered = true, .limit = wanted } else null };
+        }
+        defer for (parts) |*p| if (p.best) |*best| best.items.deinit(gpa);
+        pool.parallel(Part, parts, Part.work);
+        for (parts) |p| if (p.err) |e| return e;
+        if (few) {
+            const best = &parts[0].best.?;
+            for (parts[1..]) |*p| try best.items.appendSlice(gpa, p.best.?.items.items);
+            best.cut();
+            items = try arena.dupe(sorting.Item, best.items.items);
+        } else items = try sorting.sort(arena, pool, all, context);
+    } else {
+        items = try arena.alloc(sorting.Item, wanted);
+        for (items, 0..) |*item, i| item.* = .{ .key = 0, .id = @intCast(i) };
+    }
+    return pick(arena, t, items[@min(offset, wanted)..wanted], pool);
+}
+
+/// The rows of `t` that `items` name.
+fn pick(arena: Allocator, t: *const table.Table, items: []const sorting.Item, pool: *Pool) Allocator.Error!*table.Table {
+    const Job = struct {
+        to: *table.Column,
+        from: *const table.Column,
+        items: []const sorting.Item,
+        start: usize,
+
+        fn work(j: *@This()) void {
+            switch (j.from.values) {
+                inline else => |values, tag| for (@field(j.to.values, @tagName(tag))[j.start..][0..j.items.len], j.items) |*v, item| {
+                    v.* = values[item.id];
+                },
+            }
+            if (j.from.valid) |bits| for (j.items, j.start..) |item, i| if (!table.getBit(bits, item.id)) table.clearBit(j.to.valid.?, i);
+        }
+    };
+    const result = try arena.create(table.Table);
+    result.* = .{ .name = t.name, .columns = try arena.alloc(table.Column, t.columns.len), .rows = items.len };
+    const size = 1 << 16; // whole words of the bits for NULL
+    var jobs: std.ArrayList(Job) = .empty;
+    for (result.columns, t.columns) |*to, *from| {
+        to.* = from.*;
+        to.valid = null;
+        to.values = .empty;
+        if (items.len == 0) continue;
+        switch (from.values) {
+            inline else => |values, tag| to.values = @unionInit(table.Values, @tagName(tag), try arena.alloc(std.meta.Elem(@TypeOf(values)), items.len)),
+        }
+        if (from.valid != null) {
+            to.valid = try arena.alloc(u64, table.bitWords(items.len));
+            @memset(to.valid.?, std.math.maxInt(u64));
+        }
+        var start: usize = 0;
+        while (start < items.len) : (start += size)
+            try jobs.append(arena, .{ .to = to, .from = from, .items = items[start..@min(start + size, items.len)], .start = start });
+    }
+    pool.parallel(Job, jobs.items, Job.work);
     return result;
 }

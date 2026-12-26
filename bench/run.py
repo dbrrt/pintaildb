@@ -115,12 +115,12 @@ def run_pintaildb(binary, script, threads, runs):
     }
 
 
-def run_duckdb(suite, script, threads, runs):
-    out, _, memory = measure([sys.executable, __file__, "--duckdb-worker", script, "--suite", suite, "--threads", threads, "--runs", runs])
+def run_duckdb(suite, script, threads, runs, only):
+    out, _, memory = measure([sys.executable, __file__, "--duckdb-worker", script, "--suite", suite, "--threads", threads, "--runs", runs, *(["--only", *only] if only else [])])
     return json.loads(out) | {"memory": memory}
 
 
-def duckdb_worker(suite, script, threads, runs):
+def duckdb_worker(suite, script, threads, runs, only):
     con = duckdb.connect()
     con.execute(f"SET threads={threads}")
     answer = {"load": [0], "times": [], "results": []}
@@ -131,7 +131,9 @@ def duckdb_worker(suite, script, threads, runs):
             answer["load"][0] += (time.perf_counter() - begin) * 1e3
         elif statement.startswith("CREATE"):
             con.execute(statement)
-    for query in queries_of(suite).values():
+    for name, query in queries_of(suite).items():
+        if only and not name.endswith(tuple(only)):
+            continue
         times = []
         for _ in range(runs):
             begin = time.perf_counter()
@@ -179,17 +181,18 @@ def main():
     p.add_argument("--threads", type=int, nargs="+", default=[1, 8])
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--runs", type=int, default=5)
+    p.add_argument("--only", nargs="+", metavar="TEXT", help="only queries whose name ends with one of these, such as Q13")
     p.add_argument("--against", help="compare with this pintaildb binary instead of DuckDB")
     p.add_argument("--record", help="write the raw times to this file")
     p.add_argument("--ratchet", help="fail if a cell that is won in this file is not won now")
     p.add_argument("--duckdb-worker", help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.duckdb_worker:
-        return duckdb_worker(a.suite, a.duckdb_worker, a.threads[0], a.runs)
+        return duckdb_worker(a.suite, a.duckdb_worker, a.threads[0], a.runs, a.only)
 
     subprocess.run(["zig", "build", "-Doptimize=ReleaseFast"], cwd=ROOT, check=True)
     binary = ROOT / "zig-out/bin/pintaildb"
-    queries = queries_of(a.suite)
+    queries = {n: q for n, q in queries_of(a.suite).items() if not a.only or n.endswith(tuple(a.only))}
     prepare = lineitem(a.sf) if a.suite == "lineitem" else (tpch.generate(a.sf) / "load.sql").read_text()
     for path in re.findall(r"FROM '([^']+)'", prepare):
         with open(path, "rb") as f:  # both programs read it from the page cache
@@ -203,7 +206,7 @@ def main():
         for turn in range(a.rounds):
             load.append(busy())
             runs = [lambda: run_pintaildb(binary, script, threads, a.runs),
-                    lambda: run_pintaildb(a.against, script, threads, a.runs) if a.against else run_duckdb(a.suite, script, threads, a.runs)]
+                    lambda: run_pintaildb(a.against, script, threads, a.runs) if a.against else run_duckdb(a.suite, script, threads, a.runs, a.only)]
             order = (0, 1) if turn % 2 == 0 else (1, 0)
             done = {i: runs[i]() for i in order}
             if a.against and done[0]["rows"] != done[1]["rows"]:
