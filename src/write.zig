@@ -30,6 +30,49 @@ pub fn writeCell(w: *Writer, c: *const table.Column, row: usize, style: Style) W
     }
 }
 
+/// Writes a whole number, and returns how many bytes it took.
+pub fn printInteger(to: []u8, v: i64) usize {
+    const pairs = comptime pairs: {
+        var text: [200]u8 = undefined;
+        for (0..100) |i| {
+            text[i * 2] = '0' + i / 10;
+            text[i * 2 + 1] = '0' + i % 10;
+        }
+        break :pairs text;
+    };
+    to[0] = '-';
+    const sign: usize = @intFromBool(v < 0);
+    var rest: u64 = @abs(v);
+    // The number of digits, at first maybe one too few.
+    const bits: usize = 64 - @as(usize, @clz(rest | 1));
+    var digits = bits * 1233 >> 12;
+    digits += @intFromBool(rest >= powers[digits]);
+    digits = @max(digits, 1);
+    const end = sign + digits;
+    var at = end;
+    while (at >= sign + 2) {
+        at -= 2;
+        to[at..][0..2].* = pairs[@intCast(rest % 100 * 2)..][0..2].*;
+        rest /= 100;
+    }
+    if (at > sign) to[sign] = '0' + @as(u8, @intCast(rest));
+    return end;
+}
+
+const powers = powers: {
+    var list: [20]u64 = undefined;
+    for (&list, 0..) |*p, i| p.* = std.math.pow(u64, 10, i);
+    break :powers list;
+};
+
+test printInteger {
+    var buffer: [24]u8 = undefined;
+    var expected: [24]u8 = undefined;
+    for ([_]i64{ 0, 1, 9, 10, 11, 99, 100, 1023, 1024, 9999, 10000, 123456789, 999999999999999999, 1000000000000000000, std.math.maxInt(i64) }) |x| for ([_]i64{ x, -x, x -| 1 }) |v|
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{d}", .{v}), buffer[0..printInteger(&buffer, v)]);
+    try std.testing.expectEqualStrings("-9223372036854775808", buffer[0..printInteger(&buffer, std.math.minInt(i64))]);
+}
+
 /// A value that is stored as an integer, but not a string.
 pub fn writeInteger(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
     switch (t.kind) {
@@ -41,7 +84,10 @@ pub fn writeInteger(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
             try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @abs(d.year), d.month, d.day });
         },
         .bigint, .decimal => {
-            if (t.scale == 0) return w.printInt(v, 10, .lower, .{});
+            if (t.scale == 0) {
+                var buffer: [24]u8 = undefined;
+                return w.writeAll(buffer[0..printInteger(&buffer, v)]);
+            }
             const unit: u64 = @intCast(table.pow10(t.scale));
             if (v < 0) try w.writeByte('-');
             try w.printInt(@abs(v) / unit, 10, .lower, .{});

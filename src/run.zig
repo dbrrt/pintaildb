@@ -702,8 +702,10 @@ pub fn tableOf(arena: Allocator, chunks: []const Chunk, infos: []const ColumnInf
 
 /// What one word, or two, of a group hold.
 pub const State = struct {
-    kind: enum { count, sum64, sum128, sum_double, min, max, min_double, max_double },
+    kind: enum { count, sum64, sum128, sum_double, min, max, min_double, max_double, min_text, max_text },
     arg: NodeIndex,
+    /// For the least and greatest text. The state is the code of a string, or -1.
+    strings: ?*const table.Strings = null,
     /// Position in the row of a group.
     at: usize = 0,
 };
@@ -808,6 +810,15 @@ fn double(word: *u64) *f64 {
     return @ptrCast(word);
 }
 
+fn stepText(comptime greatest: bool, strings: *const table.Strings, word: *u64, v: i64) void {
+    const best = signed(word);
+    if (best.* >= 0) {
+        const order = std.mem.order(u8, strings.items[@intCast(v)], strings.items[@intCast(best.*)]);
+        if (order != if (greatest) std.math.Order.gt else std.math.Order.lt) return;
+    }
+    best.* = v;
+}
+
 fn partitionOf(hash: u64) usize {
     return @intCast(hash >> 57);
 }
@@ -851,7 +862,7 @@ const Groups = struct {
     /// Whether zero is not the right start for some state.
     fn hasLimits(g: *const Groups) bool {
         for (g.plan.states) |state| switch (state.kind) {
-            .min, .max, .min_double, .max_double => return true,
+            .min, .max, .min_double, .max_double, .min_text, .max_text => return true,
             else => {},
         };
         return false;
@@ -875,6 +886,7 @@ const Groups = struct {
             .max => signed(&to[state.at]).* = std.math.minInt(i64),
             .min_double => double(&to[state.at]).* = std.math.inf(f64),
             .max_double => double(&to[state.at]).* = -std.math.inf(f64),
+            .min_text, .max_text => signed(&to[state.at]).* = -1,
         };
     }
 
@@ -939,6 +951,7 @@ const Groups = struct {
                 .max => signed(a).* = @max(signed(a).*, signed(b).*),
                 .min_double => double(a).* = @min(double(a).*, double(b).*),
                 .max_double => double(a).* = @max(double(a).*, double(b).*),
+                inline .min_text, .max_text => |kind| if (signed(b).* >= 0) stepText(kind == .max_text, state.strings.?, a, signed(b).*),
             }
         }
     }
@@ -1105,21 +1118,22 @@ const Grouper = struct {
     /// Adds each row of the batch to its group.
     fn update(w: *Grouper, rows: []const [*]u64, m: *vector.Machine, b: *const Batch) void {
         for (rows) |row| row[w.plan.layout.count] += 1;
-        for (w.plan.states) |state| {
+        for (w.plan.states) |*state| {
             const operand = m.eval(state.arg, b);
             switch (state.kind) {
                 inline else => |kind| if (operand.valid) |valid| {
                     for (rows, 0..) |row, i| if (vector.bit(valid, i)) {
-                        step(kind, row, state.at, operand.constant orelse operand.values[i]);
+                        step(kind, row, state, operand.constant orelse operand.values[i]);
                     };
                 } else if (operand.constant) |c| {
-                    for (rows) |row| step(kind, row, state.at, c);
-                } else for (rows, operand.values[0..rows.len]) |row, v| step(kind, row, state.at, v),
+                    for (rows) |row| step(kind, row, state, c);
+                } else for (rows, operand.values[0..rows.len]) |row, v| step(kind, row, state, v),
             }
         }
     }
 
-    inline fn step(comptime kind: @FieldType(State, "kind"), row: [*]u64, at: usize, v: i64) void {
+    inline fn step(comptime kind: @FieldType(State, "kind"), row: [*]u64, state: *const State, v: i64) void {
+        const at = state.at;
         const word = &row[at];
         switch (kind) {
             .count => word.* += 1,
@@ -1130,6 +1144,7 @@ const Grouper = struct {
             .max => signed(word).* = @max(signed(word).*, v),
             .min_double => double(word).* = @min(double(word).*, vector.asDouble(v)),
             .max_double => double(word).* = @max(double(word).*, vector.asDouble(v)),
+            .min_text, .max_text => stepText(kind == .max_text, state.strings.?, word, v),
         }
     }
 
@@ -1137,7 +1152,7 @@ const Grouper = struct {
     fn addAll(w: *Grouper, m: *vector.Machine, b: *const Batch) void {
         const row = w.groups.row(0);
         row[w.plan.layout.count] += b.n;
-        for (w.plan.states) |state| {
+        for (w.plan.states) |*state| {
             const node = m.nodes[state.arg];
             if (state.kind == .sum64 and node.op == .column and !node.nullable and node.op.column.relation == 0) if (b.dense) |base| {
                 switch (m.relations[0].columns[node.op.column.index].values) {
@@ -1148,14 +1163,14 @@ const Grouper = struct {
             const operand = m.eval(state.arg, b);
             switch (state.kind) {
                 inline else => |kind| if (operand.valid) |valid| {
-                    for (0..b.n) |i| if (vector.bit(valid, i)) step(kind, row, state.at, operand.constant orelse operand.values[i]);
+                    for (0..b.n) |i| if (vector.bit(valid, i)) step(kind, row, state, operand.constant orelse operand.values[i]);
                 } else if (operand.constant) |c| {
-                    for (0..b.n) |_| step(kind, row, state.at, c);
+                    for (0..b.n) |_| step(kind, row, state, c);
                 } else if (kind == .sum64) {
                     var sum: i64 = 0;
                     for (operand.values[0..b.n]) |v| sum +%= v;
                     signed(&row[state.at]).* +%= sum;
-                } else for (operand.values[0..b.n]) |v| step(kind, row, state.at, v),
+                } else for (operand.values[0..b.n]) |v| step(kind, row, state, v),
             }
         }
     }
@@ -1268,7 +1283,7 @@ const Output = struct {
                 if (a.count != null or a.func == .avg or o.plan.keys.len == 0) return false;
                 const state = o.plan.states[a.state];
                 switch (state.kind) {
-                    .count, .sum64, .min, .max => break :at state.at,
+                    .count, .sum64, .min, .max, .min_text, .max_text => break :at state.at,
                     else => return false,
                 }
             },

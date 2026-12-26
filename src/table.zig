@@ -354,8 +354,73 @@ pub fn remove(gpa: Allocator, t: *Table, ids: []const u32) Allocator.Error!void 
     t.rows = rows;
 }
 
+/// Finds strings that are equal, if there are few different ones. Each thread has a small table,
+/// which stays in its cache. Null if there are too many.
+fn findFew(gpa: Allocator, pool: *Pool, items: []const []const u8) Allocator.Error!?[]const i32 {
+    const slot_count = 1 << 13;
+    const Finder = struct {
+        items: []const []const u8,
+        codes: []i32,
+        from: usize,
+        to: usize,
+        stop: *std.atomic.Value(bool),
+        count: usize = 0,
+        /// The upper half of a hash, and the position in `first` plus one.
+        slots: [slot_count]u64 = @splat(0),
+        first: [slot_count / 2]u32 = undefined,
+        /// The code of each of the first ones among all threads.
+        final: [slot_count / 2]i32 = undefined,
+
+        fn find(f: *@This()) void {
+            for (f.items[f.from..f.to], f.codes[f.from..f.to], f.from..) |text, *code, i| {
+                const h = std.hash.Wyhash.hash(0, text);
+                var at = h % slot_count;
+                code.* = while (true) : (at = (at + 1) % slot_count) {
+                    const other = f.slots[at];
+                    if (other == 0) {
+                        if (f.count == f.first.len or f.stop.load(.monotonic)) return f.stop.store(true, .monotonic);
+                        f.first[f.count] = @intCast(i);
+                        f.count += 1;
+                        f.slots[at] = h >> 32 << 32 | f.count;
+                        break @intCast(f.count - 1);
+                    }
+                    if (other >> 32 != h >> 32) continue;
+                    const k = (other & std.math.maxInt(u32)) - 1;
+                    if (std.mem.eql(u8, f.items[f.first[k]], text)) break @intCast(k);
+                };
+            }
+        }
+
+        fn rename(f: *@This()) void {
+            for (f.codes[f.from..f.to]) |*code| code.* = f.final[@intCast(code.*)];
+        }
+    };
+    const codes = try gpa.alloc(i32, items.len);
+    errdefer gpa.free(codes);
+    const finders = try gpa.alloc(Finder, @min(pool.size(), items.len / slot_count));
+    defer gpa.free(finders);
+    var stop: std.atomic.Value(bool) = .init(false);
+    for (finders, 0..) |*f, i| f.* = .{ .items = items, .codes = codes, .from = items.len * i / finders.len, .to = items.len * (i + 1) / finders.len, .stop = &stop };
+    pool.parallel(Finder, finders, Finder.find);
+    if (stop.load(.monotonic)) {
+        gpa.free(codes);
+        return null;
+    }
+    var all: std.StringHashMapUnmanaged(i32) = .empty;
+    defer all.deinit(gpa);
+    for (finders) |*f| for (f.first[0..f.count], f.final[0..f.count]) |row, *final| {
+        const entry = try all.getOrPut(gpa, items[row]);
+        if (!entry.found_existing) entry.value_ptr.* = @intCast(row);
+        final.* = entry.value_ptr.*;
+    };
+    pool.parallel(Finder, finders, Finder.rename);
+    return codes;
+}
+
 /// Finds strings that are equal. The threads share one hash table.
 pub fn findEqual(gpa: Allocator, pool: *Pool, items: []const []const u8) Allocator.Error!Equal {
+    if (items.len > 1 << 16) if (try findFew(gpa, pool, items)) |codes| return .{ .codes = codes };
+
     const Finder = struct {
         items: []const []const u8,
         codes: []i32,
