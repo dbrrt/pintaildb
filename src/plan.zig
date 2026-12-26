@@ -3,6 +3,7 @@
 //! Planning and running take turns: subqueries and the small sides of joins run first, and what
 //! comes after is planned with their real sizes. Every result between two steps is a table.
 const std = @import("std");
+const Pool = @import("pool.zig").Pool;
 const sql = @import("sql.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
@@ -25,9 +26,23 @@ fn single(relation: usize) Set {
 pub const Engine = struct {
     gpa: Allocator,
     arena: Allocator,
-    threads: usize,
+    pool: *Pool,
     diag: *sql.Diagnostic,
-    tables: []const Table,
+    tables: []Table,
+    /// Strings that repeat, and the same strings with codes that do not.
+    twins: std.AutoHashMapUnmanaged(*const Strings, *const Strings) = .empty,
+    /// Set if every step should print its time.
+    profile: ?std.Io = null,
+
+    fn start(e: *const Engine) ?std.Io.Timestamp {
+        return if (e.profile) |io| .now(io, .awake) else null;
+    }
+
+    fn note(e: *const Engine, since: ?std.Io.Timestamp, comptime fmt: []const u8, args: anytype) void {
+        const s = since orelse return;
+        const time: f64 = @floatFromInt(s.untilNow(e.profile.?, .awake).toNanoseconds());
+        std.debug.print("{d:9.2} ms  " ++ fmt ++ "\n", .{time / 1e6} ++ args);
+    }
 
     pub fn select(e: *Engine, q: *const sql.Select) Error!*const Table {
         return e.query(q, null, null);
@@ -82,7 +97,7 @@ pub const Engine = struct {
             view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
             for (view.columns, t.columns) |*c, *base| if (c.type.kind == .varchar) {
                 const strings = try e.arena.create(Strings);
-                strings.* = .{ .items = base.dictionary.keys(), .lookup = &base.dictionary };
+                strings.* = if (base.texts) |all| .{ .items = all, .repeats = &base.equal } else .{ .items = base.dictionary.keys(), .lookup = &base.dictionary };
                 c.strings = strings;
             };
             for (view.columns) |*c| c.type.bits = 64;
@@ -499,8 +514,10 @@ const Block = struct {
             left.* = try b.rescale(left.*, scale);
             right.* = try b.rescale(right.*, scale);
         } else if (l.type.kind == .varchar and r.type.kind == .varchar) {
-            const a = l.strings.?;
-            const c = r.strings.?;
+            left.* = try b.canonical(left.*);
+            right.* = try b.canonical(right.*);
+            const a = b.at(left.*).strings.?;
+            const c = b.at(right.*).strings.?;
             if (a == c or a.items.ptr == c.items.ptr) return;
             var index: table.Dictionary = .empty;
             const lookup_table = a.lookup orelse table_: {
@@ -550,6 +567,30 @@ const Block = struct {
         return b.compare(kind, left, right);
     }
 
+    /// Makes sure that equal strings have equal codes.
+    fn canonical(b: *Block, arg: NodeIndex) Error!NodeIndex {
+        const e = b.e;
+        const n = b.at(arg);
+        if (n.type.kind != .varchar or n.op == .null) return arg;
+        const strings = n.strings.?;
+        const equal = strings.repeats orelse return arg;
+        if (equal.* == .unknown) {
+            const since = e.start();
+            equal.* = try table.findEqual(e.gpa, e.pool, strings.items);
+            e.note(since, "  equal ones of {d} strings", .{strings.items.len});
+        }
+        const twin = try e.twins.getOrPut(e.arena, strings);
+        if (!twin.found_existing) {
+            const same = try e.arena.create(Strings);
+            same.* = .{ .items = strings.items };
+            twin.value_ptr.* = same;
+        }
+        var result = n;
+        result.strings = twin.value_ptr.*;
+        if (equal.* == .codes) result.op = .{ .map = .{ .arg = arg, .codes = equal.codes } };
+        return b.add(result);
+    }
+
     fn compare(b: *Block, op_in: vector.CompareOp, left_in: NodeIndex, right_in: NodeIndex) Error!NodeIndex {
         var op = op_in;
         var left = left_in;
@@ -568,7 +609,7 @@ const Block = struct {
         if (b.at(left).type.kind == .varchar) if (b.textOf(right)) |text| {
             if (b.textOf(left)) |other| return b.boolean(holds(op, std.mem.order(u8, other, text)));
             const n = b.at(left);
-            if (op != .eq and op != .ne) return b.lookup(left, .{ .compare = .{ .op = op, .text = text } });
+            if ((op != .eq and op != .ne) or n.strings.?.repeats != null) return b.lookup(left, .{ .compare = .{ .op = op, .text = text } });
             const code: i64 = if (n.strings.?.find(text)) |i|
                 @intCast(i)
             else if (n.nullable or n.can_fail)
@@ -924,13 +965,15 @@ const Block = struct {
                 }
             }
         };
-        const jobs = try b.e.arena.alloc(Job, std.math.clamp(items.len / 16384, 1, @max(b.e.threads, 1)));
+        const jobs = try b.e.arena.alloc(Job, std.math.clamp(items.len / 16384, 1, b.e.pool.size()));
         for (jobs, 0..) |*j, i| {
             const start = bits.len * i / jobs.len;
             const end = bits.len * (i + 1) / jobs.len;
             j.* = .{ .items = items[start * 64 .. @min(end * 64, items.len)], .bits = bits[start..end], .what = &what };
         }
-        table.parallel(Job, jobs, Job.work);
+        const since = b.e.start();
+        b.e.pool.parallel(Job, jobs, Job.work);
+        b.e.note(since, "  condition on {d} strings", .{items.len});
         return b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .lookup = .{ .arg = arg, .bits = bits } }, .min = 0, .max = 1, .nullable = n.nullable, .can_fail = n.can_fail });
     }
 
@@ -1358,7 +1401,7 @@ const Block = struct {
         const relations = try b.members(set);
         const workers = try b.runTree(root, .{ .build = .{ .keys = &.{}, .relations = relations } }, set);
         defer run.free(workers);
-        b.settled = try run.joinTable(arena, workers, relations, 0, 0);
+        b.settled = try run.joinTable(arena, b.e.pool, workers, relations, 0, 0);
         b.settled_set = set;
         b.edges.clearRetainingCapacity();
         for (b.relations.items) |*r| {
@@ -1382,7 +1425,7 @@ const Block = struct {
             if (b.uses(node) & ~b.settled_set != 0) continue;
             const p = try arena.create(run.Pipeline);
             p.* = .{ .nodes = b.nodes.items, .relations = try b.runtime(0), .rows = settled.rows, .steps = &.{}, .sink = .{ .collect = try arena.dupe(NodeIndex, &.{node}) }, .source = settled };
-            const workers = try run.execute(b.e.gpa, arena, p, b.e.threads, b.e.diag);
+            const workers = try run.execute(b.e.gpa, arena, p, b.e.pool, b.e.diag);
             defer run.free(workers);
             const n = b.at(node);
             const t = try b.tableOf(workers, &.{.{ .name = "", .type = n.type, .strings = n.strings }});
@@ -1413,7 +1456,7 @@ const Block = struct {
                 return x.order < y.order;
             }
         }.f);
-        return run.tableOf(b.e.arena, chunks.items, infos, b.e.threads);
+        return run.tableOf(b.e.arena, chunks.items, infos, b.e.pool);
     }
 
     fn joinUses(b: *const Block, child: usize) Set {
@@ -1434,12 +1477,12 @@ const Block = struct {
             // It only matters which keys exist.
             const key = b.at(child.inner_keys.items[0]);
             const range = @as(i128, key.max) - key.min + 1;
-            if (!key.can_fail and key.type.kind != .double and range > 0 and range <= @max(child.table.rows * 64, 1 << 20)) {
+            if (!key.can_fail and key.type.kind != .double and range > 0 and range <= run.maxRange(child.table.rows, probes)) {
                 const bits = try arena.alloc(u64, table.bitWords(@intCast(range)));
                 @memset(bits, 0);
                 run.free(try b.runTree(c, .{ .mark = .{ .key = child.inner_keys.items[0], .min = key.min, .bits = bits } }, 0));
                 const t = try arena.create(run.JoinTable);
-                t.* = .{ .relations = &.{}, .direct = key.min, .bits = bits };
+                t.* = .{ .relations = &.{}, .min = key.min, .bits = bits };
                 for (bits) |word| t.rows += @popCount(word);
                 return t;
             }
@@ -1447,7 +1490,10 @@ const Block = struct {
         const relations = try b.members(b.subtree(c) & needs);
         const workers = try b.runTree(c, .{ .build = .{ .keys = child.inner_keys.items, .relations = relations } }, needs);
         defer run.free(workers);
-        return run.joinTable(arena, workers, relations, child.inner_keys.items.len, probes);
+        const since = b.e.start();
+        const t = try run.joinTable(arena, b.e.pool, workers, relations, child.inner_keys.items.len, @max(probes, 1));
+        b.e.note(since, "  join table of {d} rows", .{t.rows});
+        return t;
     }
 
     /// Runs the pipeline that starts with `root`, after everything that it joins with. The sink
@@ -1602,7 +1648,17 @@ const Block = struct {
             b.conjuncts.clearRetainingCapacity();
             b.conjuncts.appendSliceAssumeCapacity(late.items);
         }
-        return run.execute(e.gpa, arena, p, e.threads, e.diag);
+        const since = e.start();
+        const workers = try run.execute(e.gpa, arena, p, e.pool, e.diag);
+        if (since != null) {
+            var text: std.Io.Writer.Allocating = .init(arena);
+            for (steps.items) |x_step| switch (x_step.what) {
+                .filter => text.writer.writeAll(" > filter") catch {},
+                .probe => |x| text.writer.print(" > {s} {d}{s}", .{ @tagName(x.kind), x.table.rows, if (x.table.bits == null) " hash" else if (x.table.unique) "" else " repeated" }) catch {},
+            };
+            e.note(since, "{s}{s}: {d} rows{s} > {s}, {d} workers", .{ if (source != null) "rows left of " else "", r.table.name, rows, text.written(), @tagName(sink), workers.len });
+        }
+        return workers;
     }
 
     fn swapped(relation: u32, root: usize) u32 {
@@ -1948,13 +2004,15 @@ fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, 
     return grouped_(e, block, g.keys.items, g.aggregates.items, order, limit);
 }
 
-fn grouped_(e: *Engine, block: *Block, keys: []const NodeIndex, aggregates: []const Grouping.Item, order: []const run.OrderKey, limit: ?usize) Error!*const Table {
+fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates: []const Grouping.Item, order: []const run.OrderKey, limit: ?usize) Error!*const Table {
     const arena = e.arena;
     var rows: u128 = 1;
     for (block.relations.items) |r| if (r.kind == .inner or r.kind == .left) {
         rows *|= @max(r.table.rows, 1);
     };
     const plan = try arena.create(run.GroupPlan);
+    const keys = try arena.alloc(NodeIndex, given_keys.len);
+    for (keys, given_keys) |*k, given| k.* = try block.canonical(given);
     const plan_keys = try arena.alloc(run.Key, keys.len);
     const columns = try arena.alloc(run.GroupColumn, keys.len + aggregates.len);
     for (plan_keys, columns[0..keys.len], keys, 0..) |*key, *c, node, i| {
@@ -2008,7 +2066,10 @@ fn grouped_(e: *Engine, block: *Block, keys: []const NodeIndex, aggregates: []co
     for (plan.states) |state| needs |= block.uses(state.arg);
     const workers = try block.runTree(root, .{ .groups = plan }, needs);
     defer run.free(workers);
-    return run.groupTable(e.gpa, arena, workers, plan, columns, order, limit, e.threads, e.diag);
+    const since = e.start();
+    const result = try run.groupTable(e.gpa, arena, workers, plan, columns, order, limit, e.pool, e.diag);
+    e.note(since, "  {d} groups, {s}", .{ result.rows, if (plan.layout.paged) "paged" else if (plan.layout.direct != null) "direct" else "hash" });
+    return result;
 }
 
 /// sum(x) and avg(x) share a state.

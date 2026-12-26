@@ -7,6 +7,7 @@ const usage =
     \\
     \\  --threads N   threads for a query (default: all)
     \\  --repeat N    run every SELECT N times and print the last result
+    \\  --profile     print the steps of every SELECT, with rows and milliseconds, to stderr
     \\  --timer       print the nanoseconds of every run to stderr
     \\
 ;
@@ -16,6 +17,7 @@ pub fn main(init: std.process.Init) !u8 {
     var threads = std.Thread.getCpuCount() catch 1;
     var repeat: usize = 1;
     var timer = false;
+    var profile = false;
     var text: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -23,6 +25,8 @@ pub fn main(init: std.process.Init) !u8 {
         const more = i + 1 < args.len;
         if (std.mem.eql(u8, arg, "--timer")) {
             timer = true;
+        } else if (std.mem.eql(u8, arg, "--profile")) {
+            profile = true;
         } else if (more and (std.mem.eql(u8, arg, "--threads") or std.mem.eql(u8, arg, "--repeat"))) {
             i += 1;
             const n = std.fmt.parseInt(usize, args[i], 10) catch 0;
@@ -40,7 +44,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var buffer: [64 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    var db: pintaildb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = threads };
+    var db: pintaildb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = threads, .profile = profile };
     defer db.deinit();
     script(&db, init.io, text.?, repeat, timer, &stdout.interface) catch |e| {
         try stdout.interface.flush();
@@ -51,7 +55,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn script(db: *pintaildb.Database, io: std.Io, text: []const u8, repeat: usize, timer: bool, out: *std.Io.Writer) !void {
-    var parse_arena: std.heap.ArenaAllocator = .init(db.gpa);
+    var parse_arena: std.heap.ArenaAllocator = .init(db.allocator());
     defer parse_arena.deinit();
     var parser = try db.parser(parse_arena.allocator(), text);
     while (true) {
@@ -59,7 +63,7 @@ fn script(db: *pintaildb.Database, io: std.Io, text: []const u8, repeat: usize, 
         const start = parser;
         var left = repeat;
         while (left > 0) : (left -= 1) {
-            var arena: std.heap.ArenaAllocator = .init(db.gpa);
+            var arena: std.heap.ArenaAllocator = .init(db.allocator());
             defer arena.deinit();
             parser = start;
             const begin = std.Io.Timestamp.now(io, .awake);

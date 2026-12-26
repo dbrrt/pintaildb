@@ -1,5 +1,6 @@
 //! Columns in memory, and CSV into columns.
 const std = @import("std");
+const Pool = @import("pool.zig").Pool;
 const Allocator = std.mem.Allocator;
 
 pub const Kind = enum { bigint, decimal, date, varchar, boolean, double };
@@ -62,20 +63,41 @@ pub const Column = struct {
     min: i64 = 0,
     max: i64 = 0,
     dictionary: Dictionary = .empty,
+    /// Set if the strings hardly repeat. They are then all here, once for each time they were read,
+    /// and `dictionary` is only the owner of some.
+    texts: ?[]const []const u8 = null,
+    heap: Heap = .{},
+    /// Which of `texts` are equal, once a query has asked.
+    equal: Equal = .unknown,
     /// What the values of a string column stand for, in results of queries.
     strings: ?*const Strings = null,
+
+    /// All strings that the values stand for.
+    pub fn allTexts(c: *const Column) []const []const u8 {
+        return c.texts orelse c.dictionary.keys();
+    }
+
+    pub fn forget(c: *Column, gpa: Allocator) void {
+        if (c.equal == .codes) gpa.free(c.equal.codes);
+        c.equal = .unknown;
+    }
 
     fn deinit(c: *Column, gpa: Allocator) void {
         if (c.valid) |bits| gpa.free(bits);
         freeDictionary(&c.dictionary, gpa);
+        if (c.texts) |t| gpa.free(t);
+        c.heap.deinit(gpa);
+        c.forget(gpa);
         c.values.free(gpa);
         gpa.free(c.name);
     }
 };
 
-/// Different strings, whose positions stand for them.
+/// Strings, whose positions stand for them.
 pub const Strings = struct {
     items: []const []const u8,
+    /// If set, some may be equal. This is where to find out, and to note it.
+    repeats: ?*Equal = null,
     lookup: ?*const Dictionary = null,
 
     pub fn find(s: *const Strings, text: []const u8) ?usize {
@@ -84,6 +106,98 @@ pub const Strings = struct {
         return null;
     }
 };
+
+pub const Equal = union(enum) {
+    unknown,
+    none,
+    /// For each string the position of the one that stands for all that are equal.
+    codes: []const i32,
+};
+
+/// Text in large pieces.
+pub const Heap = struct {
+    pieces: std.ArrayList([]u8) = .empty,
+    /// What is left of the last piece.
+    rest: []u8 = &.{},
+
+    pub fn deinit(h: *Heap, gpa: Allocator) void {
+        for (h.pieces.items) |p| gpa.free(p);
+        h.pieces.deinit(gpa);
+        h.* = .{};
+    }
+
+    pub fn add(h: *Heap, gpa: Allocator, text: []const u8) Allocator.Error![]const u8 {
+        if (text.len > h.rest.len) {
+            const size = @as(usize, 1 << 16) << @intCast(@min(h.pieces.items.len, 6));
+            try h.pieces.ensureUnusedCapacity(gpa, 1);
+            h.rest = try gpa.alloc(u8, @max(size, text.len));
+            h.pieces.appendAssumeCapacity(h.rest);
+        }
+        const result = h.rest[0..text.len];
+        @memcpy(result, text);
+        h.rest = h.rest[text.len..];
+        return result;
+    }
+
+    /// Takes the text of another heap.
+    pub fn take(h: *Heap, gpa: Allocator, other: *Heap) Allocator.Error!void {
+        try h.pieces.appendSlice(gpa, other.pieces.items);
+        other.pieces.deinit(gpa);
+        other.* = .{};
+    }
+};
+
+/// Finds strings that are equal. The threads share one hash table.
+pub fn findEqual(gpa: Allocator, pool: *Pool, items: []const []const u8) Allocator.Error!Equal {
+    const Finder = struct {
+        items: []const []const u8,
+        codes: []i32,
+        slots: []u64,
+        next: *std.atomic.Value(usize),
+        equal: usize = 0,
+
+        fn run(f: *@This()) void {
+            const step = 4096;
+            while (true) {
+                const start = f.next.fetchAdd(step, .monotonic);
+                if (start >= f.items.len) return;
+                for (start..@min(start + step, f.items.len)) |i| f.add(i);
+            }
+        }
+
+        fn add(f: *@This(), i: usize) void {
+            const text = f.items[i];
+            const h = std.hash.Wyhash.hash(0, text);
+            // The upper half of the hash, and the position of the string plus one.
+            const mine = h & (~@as(u64, 0) << 32) | (i + 1);
+            var at = h & (f.slots.len - 1);
+            while (true) : (at = (at + 1) & (f.slots.len - 1)) {
+                var other = @atomicLoad(u64, &f.slots[at], .monotonic);
+                if (other == 0) other = @cmpxchgStrong(u64, &f.slots[at], 0, mine, .monotonic, .monotonic) orelse {
+                    f.codes[i] = @intCast(i);
+                    return;
+                };
+                if (other >> 32 != h >> 32) continue;
+                const k = (other & std.math.maxInt(u32)) - 1;
+                if (!std.mem.eql(u8, f.items[k], text)) continue;
+                f.codes[i] = @intCast(k);
+                f.equal += 1;
+                return;
+            }
+        }
+    };
+    const codes = try gpa.alloc(i32, items.len);
+    errdefer gpa.free(codes);
+    const slots = try gpa.alloc(u64, std.math.ceilPowerOfTwoAssert(usize, items.len * 2 + 1));
+    defer gpa.free(slots);
+    @memset(slots, 0);
+    var next: std.atomic.Value(usize) = .init(0);
+    var finders: [64]Finder = @splat(.{ .items = items, .codes = codes, .slots = slots, .next = &next });
+    pool.parallel(Finder, finders[0..@min(finders.len, pool.size())], Finder.run);
+    for (finders) |f| if (f.equal > 0) return .{ .codes = codes };
+    gpa.free(codes);
+    return .none;
+}
 
 /// The keys own their text.
 pub const Dictionary = std.StringArrayHashMapUnmanaged(void);
@@ -117,18 +231,6 @@ pub const Table = struct {
         return null;
     }
 };
-
-/// Runs `work` on every item, each on a thread of its own as far as threads can be had.
-pub fn parallel(comptime T: type, items: []T, comptime work: fn (*T) void) void {
-    var threads: [256]?std.Thread = @splat(null);
-    const extra = @min(items.len, threads.len + 1) -| 1;
-    for (threads[0..extra], items[items.len - extra ..]) |*thread, *item|
-        thread.* = std.Thread.spawn(.{}, work, .{item}) catch null;
-    for (items[0 .. items.len - extra]) |*item| work(item);
-    for (threads[0..extra], items[items.len - extra ..]) |thread, *item| {
-        if (thread) |t| t.join() else work(item);
-    }
-}
 
 pub fn bitWords(n: usize) usize {
     return (n + 63) / 64;

@@ -5,6 +5,7 @@
 //! load starts again, and first counts quotes to know which blocks begin inside of them.
 //! An empty field is NULL, with quotes or without, as in DuckDB.
 const std = @import("std");
+const Pool = @import("pool.zig").Pool;
 const table = @import("table.zig");
 const Allocator = std.mem.Allocator;
 const Table = table.Table;
@@ -35,7 +36,9 @@ pub const Source = union(enum) {
 pub const Options = struct {
     header: bool,
     delimiter: u8,
-    threads: usize = 1,
+    pool: *Pool,
+    /// From this many different strings on, a column can do without a dictionary.
+    plain_from: usize = 1 << 13,
     block_size: usize = 1 << 20,
 };
 
@@ -62,6 +65,9 @@ const Worker = struct {
     load: *Load,
     index: usize,
     dictionaries: []table.Dictionary,
+    /// Strings that were not looked up in the dictionary, since most were new anyway. Their codes
+    /// follow those of the dictionary.
+    texts: []Texts,
     columns: []std.ArrayList(i64),
     /// Rows of the block that are NULL.
     nulls: []std.ArrayList(u32),
@@ -73,6 +79,29 @@ const Worker = struct {
     /// Where the damaged line starts.
     bad_offset: usize = 0,
     bad_column: usize = 0,
+
+    const Texts = struct {
+        plain: bool = false,
+        rows: usize = 0,
+        items: std.ArrayList([]const u8) = .empty,
+        heap: table.Heap = .{},
+    };
+
+    /// The code of a string.
+    fn code(w: *Worker, k: usize, string: []const u8) Error!i64 {
+        const gpa = w.load.gpa;
+        const d = &w.dictionaries[k];
+        const t = &w.texts[k];
+        if (!t.plain) return table.intern(d, gpa, string);
+        try t.items.append(gpa, try t.heap.add(gpa, string));
+        return @intCast(d.count() + t.items.items.len - 1);
+    }
+
+    fn textOf(w: *const Worker, k: usize, c: i64) []const u8 {
+        const i: usize = @intCast(c);
+        const d = &w.dictionaries[k];
+        return if (i < d.count()) d.keys()[i] else w.texts[k].items.items[i - d.count()];
+    }
 
     const Last = struct { text: []const u8 = "", code: i64 = -1 };
 
@@ -153,6 +182,10 @@ const Worker = struct {
         @memset(pieces, .{});
         load.blocks[i] = .{ .rows = rows, .worker = w.index, .pieces = pieces };
         if (rows == 0) return;
+        for (w.texts, w.dictionaries) |*t, d| {
+            t.rows += rows;
+            t.plain = t.plain or (d.count() > 2 * load.options.plain_from and d.count() > t.rows / 2);
+        }
         for (pieces, w.columns, w.nulls) |*piece, c, nulls| {
             piece.nulls = try gpa.dupe(u32, nulls.items);
             if (nulls.items.len > 0) {
@@ -203,7 +236,7 @@ const Worker = struct {
         if (is_last and text[i] == '\r') i += 1;
         if (text[i] != if (is_last) '\n' else w.load.options.delimiter) return error.BadValue;
         if (c.type.kind == .varchar and w.unquoted.items.len > 0) {
-            try w.columns[k].append(gpa, try table.intern(&w.dictionaries[k], gpa, w.unquoted.items));
+            try w.columns[k].append(gpa, try w.code(k, w.unquoted.items));
             return i + 1;
         }
         // Other types mean the same with quotes as without.
@@ -280,8 +313,8 @@ const Worker = struct {
                 }
                 const last = &w.last[k];
                 if (last.code < 0 or !std.mem.eql(u8, last.text, string)) {
-                    last.code = try table.intern(&w.dictionaries[k], gpa, string);
-                    last.text = w.dictionaries[k].keys()[@intCast(last.code)];
+                    last.code = try w.code(k, string);
+                    last.text = w.textOf(k, last.code);
                 }
                 value = last.code;
             },
@@ -335,13 +368,13 @@ const QuoteCounter = struct {
     }
 };
 
-fn findQuotes(arena: Allocator, load: *const Load, threads: usize) Error![]bool {
+fn findQuotes(arena: Allocator, load: *const Load, pool: *Pool) Error![]bool {
     const odd = try arena.alloc(bool, load.blocks.len);
-    const counters = try arena.alloc(QuoteCounter, threads);
+    const counters = try arena.alloc(QuoteCounter, pool.size());
     var next: std.atomic.Value(usize) = .init(0);
     for (counters) |*q| q.* = .{ .load = load, .odd = odd, .next = &next };
     defer for (counters) |*q| q.buffer.deinit(load.gpa);
-    table.parallel(QuoteCounter, counters, QuoteCounter.run);
+    pool.parallel(QuoteCounter, counters, QuoteCounter.run);
     for (counters) |q| if (q.err) |e| return e;
     const inside = try arena.alloc(bool, odd.len + 1);
     inside[0] = false;
@@ -365,31 +398,37 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
         gpa.free(b.pieces);
     };
     var load: Load = .{ .gpa = gpa, .table = t, .source = source, .options = options, .blocks = blocks };
-    const workers = try arena.alloc(Worker, std.math.clamp(blocks.len, 1, @max(options.threads, 1)));
+    const workers = try arena.alloc(Worker, std.math.clamp(blocks.len, 1, options.pool.size()));
     for (workers, 0..) |*w, i| {
         w.* = .{
             .load = &load,
             .index = i,
             .dictionaries = try arena.alloc(table.Dictionary, t.columns.len),
+            .texts = try arena.alloc(Worker.Texts, t.columns.len),
             .columns = try arena.alloc(std.ArrayList(i64), t.columns.len),
             .nulls = try arena.alloc(std.ArrayList(u32), t.columns.len),
             .last = try arena.alloc(Worker.Last, t.columns.len),
         };
         @memset(w.dictionaries, .empty);
+        @memset(w.texts, .{});
         @memset(w.columns, .empty);
         @memset(w.nulls, .empty);
         @memset(w.last, .{});
     }
     defer for (workers) |*w| {
         for (w.dictionaries) |*d| table.freeDictionary(d, gpa);
+        for (w.texts) |*x| {
+            x.items.deinit(gpa);
+            x.heap.deinit(gpa);
+        }
         for (w.columns) |*c| c.deinit(gpa);
         for (w.nulls) |*n| n.deinit(gpa);
         w.unquoted.deinit(gpa);
         w.buffer.deinit(gpa);
     };
-    table.parallel(Worker, workers, Worker.run);
+    options.pool.parallel(Worker, workers, Worker.run);
     for (workers) |w| if (w.err != null and w.err.? == error.Quoted) {
-        load.inside = try findQuotes(arena, &load, workers.len);
+        load.inside = try findQuotes(arena, &load, options.pool);
         load.next.store(0, .monotonic);
         load.failed.store(false, .monotonic);
         for (blocks) |*b| {
@@ -401,7 +440,7 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
             b.* = .{};
         }
         for (workers) |*again| again.err = null;
-        table.parallel(Worker, workers, Worker.run);
+        options.pool.parallel(Worker, workers, Worker.run);
         break;
     };
 
@@ -424,16 +463,45 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
     }
     if (rows == t.rows) return;
 
-    // Codes of the workers become codes of the table.
-    const maps = try arena.alloc([]const []const i64, workers.len);
-    for (maps, workers) |*of_worker, *w| {
-        const of_column = try arena.alloc([]const i64, t.columns.len);
-        for (of_column, t.columns, w.dictionaries) |*map, *c, d| {
-            const codes = try arena.alloc(i64, d.count());
-            for (codes, d.keys()) |*code, key| code.* = try table.intern(&c.dictionary, gpa, key);
-            map.* = codes;
+    // Codes of the workers become codes of the table. Strings that hardly repeat are only put
+    // behind each other.
+    const maps = try arena.alloc([]Merge.Map, workers.len);
+    for (maps) |*of_worker| of_worker.* = try arena.alloc(Merge.Map, t.columns.len);
+    for (t.columns, 0..) |*c, k| {
+        if (c.type.kind != .varchar) continue;
+        c.forget(gpa);
+        var plain = c.texts != null;
+        var count: usize = 0;
+        for (workers) |*w| {
+            plain = plain or w.texts[k].plain;
+            count += w.dictionaries[k].count() + w.texts[k].items.items.len;
         }
-        of_worker.* = of_column;
+        plain = plain or (count > options.plain_from and count > (rows - t.rows) / 2);
+        if (!plain) {
+            for (maps, workers) |of_worker, *w| {
+                const codes = try arena.alloc(i64, w.dictionaries[k].count());
+                for (codes, w.dictionaries[k].keys()) |*code, key| code.* = try table.intern(&c.dictionary, gpa, key);
+                of_worker[k] = .{ .codes = codes };
+            }
+            continue;
+        }
+        const old = c.allTexts();
+        const all = try gpa.alloc([]const u8, old.len + count);
+        errdefer gpa.free(all);
+        var at = old.len;
+        const jobs = try arena.alloc(Gather, workers.len);
+        for (jobs, maps, workers) |*job, of_worker, *w| {
+            const n = w.dictionaries[k].count() + w.texts[k].items.items.len;
+            of_worker[k] = .{ .first = if (n == 0) 0 else at };
+            job.* = .{ .gpa = gpa, .to = all[at..][0..n], .dictionary = &w.dictionaries[k], .texts = &w.texts[k] };
+            at += n;
+        }
+        options.pool.parallel(Gather, jobs, Gather.run);
+        for (jobs) |j| if (j.failed) return error.OutOfMemory;
+        for (workers) |*w| try c.heap.take(gpa, &w.texts[k].heap);
+        @memcpy(all[0..old.len], old);
+        if (c.texts) |before| gpa.free(before);
+        c.texts = all;
     }
 
     const merged = try arena.alloc(Piece, t.columns.len);
@@ -444,7 +512,7 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
         m.max = if (t.rows > 0) c.max else std.math.minInt(i64);
         if (c.type.kind == .varchar) {
             m.min = 0;
-            m.max = @intCast(c.dictionary.count() -| 1);
+            m.max = @intCast(c.allTexts().len -| 1);
         } else for (blocks) |b| if (b.rows > 0) {
             m.min = @min(m.min, b.pieces[k].min);
             m.max = @max(m.max, b.pieces[k].max);
@@ -475,7 +543,7 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
     const mergers = try arena.alloc(*Merge, workers.len);
     @memset(mergers, &merge);
     for (merged, t.columns) |m, c| if (t.rows > 0) m.values.copyFrom(0, c.values);
-    table.parallel(*Merge, mergers, Merge.run);
+    options.pool.parallel(*Merge, mergers, Merge.run);
     for (merged, t.columns, valid) |m, *c, v| {
         if (c.valid) |old| gpa.free(old);
         c.valid = v;
@@ -487,9 +555,29 @@ pub fn append(gpa: Allocator, t: *Table, source: Source, options: Options, bad: 
     t.rows = rows;
 }
 
+/// Collects the strings of one worker.
+const Gather = struct {
+    gpa: Allocator,
+    to: [][]const u8,
+    dictionary: *const table.Dictionary,
+    texts: *Worker.Texts,
+    failed: bool = false,
+
+    fn run(g: *Gather) void {
+        const keys = g.dictionary.keys();
+        for (g.to[0..keys.len], keys) |*to, key| to.* = g.texts.heap.add(g.gpa, key) catch {
+            g.failed = true;
+            return;
+        };
+        @memcpy(g.to[keys.len..], g.texts.items.items);
+    }
+};
+
 const Merge = struct {
+    const Map = union(enum) { codes: []const i64, first: usize };
+
     blocks: []const Block,
-    maps: []const []const []const i64,
+    maps: []const []const Map,
     table: *const Table,
     merged: []const Piece,
     next: std.atomic.Value(usize) = .init(0),
@@ -506,9 +594,14 @@ const Merge = struct {
                     to.values.copyFrom(b.first_row, piece.values);
                 } else switch (to.values) {
                     inline else => |out| switch (piece.values) {
-                        inline else => |codes| for (out[b.first_row..][0..b.rows], codes) |*o, code| {
+                        inline else => |codes| switch (map) {
+                            .first => |first| for (out[b.first_row..][0..b.rows], codes) |*o, code| {
+                                o.* = @intCast(@as(i64, code) + @as(i64, @intCast(first)));
+                            },
                             // A column of nothing but NULLs has no strings.
-                            o.* = if (map.len == 0) 0 else @intCast(map[@intCast(code)]);
+                            .codes => |new| for (out[b.first_row..][0..b.rows], codes) |*o, code| {
+                                o.* = if (new.len == 0) 0 else @intCast(new[@intCast(code)]);
+                            },
                         },
                     },
                 }

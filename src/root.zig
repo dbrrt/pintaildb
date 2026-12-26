@@ -1,5 +1,7 @@
 //! An analytical SQL database in Zig, with no dependency but the standard library.
 const std = @import("std");
+const Pool = @import("pool.zig").Pool;
+const Recycler = @import("memory.zig").Recycler;
 const sql = @import("sql.zig");
 const table = @import("table.zig");
 const plan = @import("plan.zig");
@@ -62,14 +64,39 @@ pub const Result = struct {
 pub const Database = struct {
     gpa: Allocator,
     io: std.Io,
+    /// Threads for a statement. May change between statements.
     threads: usize = 1,
+    pool: ?*Pool = null,
+    /// Memory of queries that is used again.
+    recycler: Recycler = .{ .backing = undefined },
+    /// Prints the time of every step of a query to stderr.
+    profile: bool = false,
     tables: std.ArrayList(table.Table) = .empty,
     /// Says what went wrong after `error.Sql`.
     diag: Diagnostic = .{},
 
+    /// The threads start with the first statement that can use them.
+    fn workers(db: *Database) Allocator.Error!*Pool {
+        if (db.pool) |p| {
+            if (p.wanted == db.threads) return p;
+            p.destroy();
+            db.pool = null;
+        }
+        db.pool = try .create(db.gpa, db.io, db.threads);
+        return db.pool.?;
+    }
+
     pub fn deinit(db: *Database) void {
-        for (db.tables.items) |*t| t.deinit(db.gpa);
-        db.tables.deinit(db.gpa);
+        if (db.pool) |p| p.destroy();
+        for (db.tables.items) |*t| t.deinit(db.allocator());
+        db.tables.deinit(db.allocator());
+        db.recycler.deinit();
+    }
+
+    /// Memory of `gpa`, where large blocks are used again. An arena for `execute` is faster on it.
+    pub fn allocator(db: *Database) Allocator {
+        db.recycler.backing = db.gpa;
+        return db.recycler.allocator();
     }
 
     /// Runs one statement. A SELECT returns its result, which is valid until the
@@ -86,10 +113,10 @@ pub const Database = struct {
                 defer file.close(db.io);
                 const size = file.length(db.io) catch |e|
                     return db.diag.fail("cannot read {s}: {s}", .{ c.path, @errorName(e) });
-                try db.load(t, .{ .file = .{ .io = db.io, .file = file, .size = size } }, .{ .header = c.header, .delimiter = c.delimiter, .threads = db.threads });
+                try db.load(t, .{ .file = .{ .io = db.io, .file = file, .size = size } }, .{ .header = c.header, .delimiter = c.delimiter, .pool = try db.workers() });
             },
             .select => |q| {
-                var engine: plan.Engine = .{ .gpa = db.gpa, .arena = arena, .threads = db.threads, .diag = &db.diag, .tables = db.tables.items };
+                var engine: plan.Engine = .{ .gpa = db.allocator(), .arena = arena, .pool = try db.workers(), .diag = &db.diag, .tables = db.tables.items, .profile = if (db.profile) db.io else null };
                 return .{ .table = try engine.select(q) };
             },
         }
@@ -102,7 +129,7 @@ pub const Database = struct {
 
     fn load(db: *Database, t: *table.Table, source: csv.Source, options: csv.Options) !void {
         var bad: csv.BadRow = .{};
-        csv.append(db.gpa, t, source, options, &bad) catch |e| switch (e) {
+        csv.append(db.allocator(), t, source, options, &bad) catch |e| switch (e) {
             error.BadValue => return db.diag.fail("line {d}: no valid value for {s}, or too many fields", .{ bad.line, bad.column }),
             error.ReadFailed => return db.diag.fail("the file could not be read to its end", .{}),
             error.OutOfMemory => return error.OutOfMemory,
@@ -120,15 +147,15 @@ pub const Database = struct {
             return db.diag.fail("the table {s} exists already", .{name});
         for (defs, 0..) |a, i| for (defs[0..i]) |b| if (std.ascii.eqlIgnoreCase(a.name, b.name))
             return db.diag.fail("the column {s} is there twice", .{a.name});
-        try db.tables.ensureUnusedCapacity(db.gpa, 1);
-        const owned_name = try db.gpa.dupe(u8, name);
-        errdefer db.gpa.free(owned_name);
-        const columns = try db.gpa.alloc(table.Column, defs.len);
-        errdefer db.gpa.free(columns);
+        try db.tables.ensureUnusedCapacity(db.allocator(), 1);
+        const owned_name = try db.allocator().dupe(u8, name);
+        errdefer db.allocator().free(owned_name);
+        const columns = try db.allocator().alloc(table.Column, defs.len);
+        errdefer db.allocator().free(columns);
         var done: usize = 0;
-        errdefer for (columns[0..done]) |c| db.gpa.free(c.name);
+        errdefer for (columns[0..done]) |c| db.allocator().free(c.name);
         for (columns, defs) |*c, def| {
-            c.* = .{ .name = try db.gpa.dupe(u8, def.name), .type = def.type, .not_null = def.not_null };
+            c.* = .{ .name = try db.allocator().dupe(u8, def.name), .type = def.type, .not_null = def.not_null };
             done += 1;
         }
         db.tables.appendAssumeCapacity(.{ .name = owned_name, .columns = columns });
@@ -148,7 +175,7 @@ fn check(gpa: Allocator, threads: usize, data: []const u8, query: []const u8, ou
     defer arena.deinit();
     var p = try db.parser(arena.allocator(), people);
     _ = try db.execute(arena.allocator(), (try p.next()).?);
-    try db.load(&db.tables.items[0], .{ .text = data }, .{ .header = true, .delimiter = ',', .threads = threads, .block_size = if (data.len < 1000) 7 else 1 << 16 });
+    try db.load(&db.tables.items[0], .{ .text = data }, .{ .header = true, .delimiter = ',', .pool = try db.workers(), .block_size = if (data.len < 1000) 7 else 1 << 16 });
     p = db.parser(arena.allocator(), query) catch |e| return explain(&db, e, out);
     const statement = p.next() catch |e| return explain(&db, e, out);
     const result = db.execute(arena.allocator(), statement.?) catch |e| return explain(&db, e, out);
@@ -193,7 +220,7 @@ test "what is not supported is refused by name" {
 
 /// Runs a query over two small tables with NULLs.
 fn expectJoin(query: []const u8, expected: []const u8) !void {
-    for ([_]usize{ 1, 3 }) |threads| {
+    for ([_]usize{ 1, 3, 1, 3 }, 0..) |threads, round| {
         var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = threads };
         defer db.deinit();
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -203,7 +230,7 @@ fn expectJoin(query: []const u8, expected: []const u8) !void {
         var p = try db.parser(a, "CREATE TABLE t (id BIGINT, a BIGINT, s VARCHAR); CREATE TABLE u (a BIGINT, s VARCHAR, q DECIMAL(9,2))");
         while (try p.next()) |s| _ = try db.execute(a, s);
         for (db.tables.items, [_][]const u8{ "1,1,x\n2,2,\n3,,y\n4,2,\"x,\"\"\n\"\n5,7,z\n", "1,x,1.50\n2,y,\n2,x,2.25\n,z,9.00\n" }) |*t, text|
-            try db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .block_size = 4 });
+            try db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = 4, .plain_from = if (round < 2) 1000 else 0 });
         run_: {
             p = db.parser(a, query) catch |e| break :run_ try explain(&db, e, &out.writer);
             const statement = p.next() catch |e| break :run_ try explain(&db, e, &out.writer);
@@ -220,6 +247,40 @@ test "NULL in conditions, groups and results" {
     try expectJoin("SELECT id FROM t WHERE a NOT IN (1, NULL)", "id\n");
     try expectJoin("SELECT a, count(*) AS n, count(s) AS c FROM t GROUP BY a ORDER BY a", "a,n,c\n1,1,1\n2,2,1\n7,1,1\nNULL,1,1\n");
     try expectJoin("SELECT id, coalesce(a, 0) + 1 AS b, CASE WHEN s LIKE 'x%' THEN s END AS c FROM t WHERE id < 4", "id,b,c\n1,2,x\n2,3,NULL\n3,1,NULL\n");
+}
+
+test "strings that hardly repeat" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = 3 };
+    defer db.deinit();
+    var p = try db.parser(a, people);
+    _ = try db.execute(a, (try p.next()).?);
+    var data: std.Io.Writer.Allocating = .init(a);
+    // 20 000 strings, then each of the first 100 again.
+    for (0..20_100) |i| try data.writer.print("s{d},{d},1,2020-01-01\n", .{ i % 20_000, i });
+    const t = &db.tables.items[0];
+    const options: csv.Options = .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = 5000 };
+    try db.load(t, .{ .text = "s5,1,1,2020-01-01\nx,2,2,2020-01-01\n" }, options);
+    try testing.expect(t.columns[0].texts == null);
+    try db.load(t, .{ .text = data.written() }, options);
+    try testing.expect(t.columns[0].texts != null);
+    try db.load(t, .{ .text = "x,3,3,2020-01-01\n" }, options);
+    for ([_][2][]const u8{
+        .{ "SELECT count(DISTINCT k) AS n FROM t", "n\n20001\n" },
+        .{ "SELECT k, count(*) AS n, sum(price) AS p FROM t GROUP BY k ORDER BY n DESC, k LIMIT 2", "k,n,p\ns5,3,3.00\ns0,2,2.00\n" },
+        .{ "SELECT count(*) AS n FROM t WHERE k = 'x' OR k LIKE 's1234%'", "n\n13\n" },
+        .{ "SELECT count(*) AS n FROM t a JOIN t b ON a.k = b.k", "n\n20309\n" },
+    }) |case| {
+        for (0..2) |_| {
+            var out: std.Io.Writer.Allocating = .init(a);
+            p = try db.parser(a, case[0]);
+            const result = try db.execute(a, (try p.next()).?);
+            try result.?.writeCsv(&out.writer);
+            try testing.expectEqualStrings(case[1], out.written());
+        }
+    }
 }
 
 test "joins" {
@@ -249,7 +310,7 @@ test "damaged rows change nothing" {
     for ([_][]const u8{ "a,1,1.5", "a,1,1.5,2020-01-01,x", "a,x,1.5,2020-01-01", "a,1,1.555,2020-01-01", "\"a\"b,1,1.5,2020-01-01", "a,1,1,2020-02-30" }) |row| {
         const text = try std.fmt.allocPrint(arena.allocator(), "a,1,1.5,2020-01-01\n{s}\n", .{row});
         for ([_]usize{ 1, 5, 19, 20, 1000 }) |block_size| {
-            try testing.expectError(error.Sql, db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .block_size = block_size }));
+            try testing.expectError(error.Sql, db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = block_size }));
             try testing.expect(std.mem.startsWith(u8, db.diag.message, "line 2:"));
             try testing.expectEqual(0, t.rows);
         }
@@ -298,8 +359,8 @@ test "lines are found in blocks of any size" {
             var p = try db.parser(a, people ++ "SELECT k, sum(n) AS n, sum(price) AS p, min(day) AS d FROM t GROUP BY k ORDER BY k");
             _ = try db.execute(a, (try p.next()).?);
             // A second load widens what the first one stored.
-            try db.load(&db.tables.items[0], .{ .text = "a,1,0,2020-01-02\n" }, .{ .header = false, .delimiter = ',' });
-            try db.load(&db.tables.items[0], .{ .text = text }, .{ .header = true, .delimiter = ',', .threads = db.threads, .block_size = block_size });
+            try db.load(&db.tables.items[0], .{ .text = "a,1,0,2020-01-02\n" }, .{ .header = false, .delimiter = ',', .pool = try db.workers() });
+            try db.load(&db.tables.items[0], .{ .text = text }, .{ .header = true, .delimiter = ',', .pool = try db.workers(), .block_size = block_size });
             var out: std.Io.Writer.Allocating = .init(a);
             const result = try db.execute(a, (try p.next()).?);
             try result.?.writeCsv(&out.writer);
@@ -413,5 +474,7 @@ test "damaged queries do not crash" {
 test {
     _ = table;
     _ = plan;
+    _ = Pool;
+    _ = Recycler;
     _ = csv;
 }

@@ -1,6 +1,7 @@
 //! Runs pipelines: threads scan a table in morsels and push batches through filters and joins
 //! into a sink, which collects rows, builds a join table, or groups.
 const std = @import("std");
+const Pool = @import("pool.zig").Pool;
 const sql = @import("sql.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
@@ -12,7 +13,7 @@ const NodeIndex = vector.NodeIndex;
 const absent = vector.absent;
 const vector_size = vector.vector_size;
 
-const morsel_size = 32 * vector_size;
+const morsel_size = 8 * vector_size;
 
 pub const JoinKind = enum { inner, left, semi, anti };
 
@@ -52,32 +53,36 @@ pub const Pipeline = struct {
 
 /// The rows of one side of a join, found by their keys. Every row is a tuple of positions, one for
 /// each relation that was joined before.
+///
+/// If the keys are one integer from a range that is not too wide, the table is a bitmap of the
+/// keys, with the number of keys before every word. That gives each key its rank, and the rows are
+/// stored in the order of the ranks. Most of a lookup stays in the cache, above all if it fails.
+/// All other keys are found by a hash table with chains.
 pub const JoinTable = struct {
     relations: []const u32,
     rows: usize = 0,
     ids: []const []u32 = &.{},
+    unique: bool = true,
+
+    min: i64 = 0,
+    bits: ?[]const u64 = null,
+    ranks: []const u32 = &.{},
+    /// Where the rows of each rank start, if some keys repeat.
+    starts: []const u32 = &.{},
+
     keys: []const []i64 = &.{},
-    /// Position plus one of the first row with a hash, or with a key.
+    /// Position plus one of the first row with a hash.
     heads: []u32 = &.{},
     next: []u32 = &.{},
-    unique: bool = true,
-    /// If set, `heads` is indexed by the key minus this.
-    direct: ?i64 = null,
-    /// Which keys exist, from `direct` on. Smaller than `heads`, so that keys without a match are
-    /// found out in the cache. If there are no `heads`, this is all there is.
-    bits: ?[]const u64 = null,
 
     inline fn has(bits: []const u64, slot: u64) bool {
         return slot / 64 < bits.len and bits[slot / 64] >> @truncate(slot) & 1 != 0;
     }
 
-    /// The first candidate, or 0. With `direct`, every candidate matches.
-    inline fn first(t: *const JoinTable, h: u64, key: i64) u32 {
-        if (t.direct) |min| {
-            const slot: u64 = @bitCast(key -% min);
-            return if (slot < t.heads.len) t.heads[slot] else 0;
-        }
-        return t.heads[h & (t.heads.len - 1)];
+    /// How many keys come before this one.
+    inline fn rank(bits: []const u64, ranks: []const u32, slot: u64) u32 {
+        const below = bits[slot / 64] & ((@as(u64, 1) << @truncate(slot)) - 1);
+        return ranks[slot / 64] + @popCount(below);
     }
 
     inline fn matches(t: *const JoinTable, row: u32, keys: []const [vector_size]i64, i: usize) bool {
@@ -124,6 +129,8 @@ pub const Worker = struct {
     pipeline: *Pipeline,
     machine: vector.Machine = undefined,
     states: []StepState = &.{},
+    /// A worker that comes when all rows are taken does not prepare anything.
+    prepared: bool = false,
     base: usize = 0,
     err: ?Allocator.Error = null,
 
@@ -146,9 +153,10 @@ pub const Worker = struct {
         };
     }
 
-    fn work(w: *Worker) Allocator.Error!void {
+    fn prepare(w: *Worker) Allocator.Error!void {
         const arena = w.arena.allocator();
         const p = w.pipeline;
+        w.prepared = true;
         w.machine = try .init(arena, p.nodes, p.relations);
         w.states = try arena.alloc(StepState, p.steps.len);
         for (w.states, p.steps) |*s, step| {
@@ -176,9 +184,15 @@ pub const Worker = struct {
                 w.grouper = .{ .plan = g, .groups = groups, .key_registers = key_registers };
             },
         }
+    }
+
+    fn work(w: *Worker) Allocator.Error!void {
+        const arena = w.arena.allocator();
+        const p = w.pipeline;
         while (true) {
             const start = p.next_row.fetchAdd(morsel_size, .monotonic);
             if (start >= p.rows) break;
+            if (!w.prepared) try w.prepare();
             const end = @min(start + morsel_size, p.rows);
             w.base = start;
             if (p.source) |source| {
@@ -240,69 +254,69 @@ pub const Worker = struct {
             };
         }
         const pairs = p.kind == .inner or p.kind == .left or p.residual != null;
-        if (t.rows > 0) if (t.bits) |bits| {
-            const min = t.direct.?;
+        @memset(&s.matched, 0);
+        if (t.rows == 0) return w.pass(i, s, p, b);
+        var k: usize = 0;
+        if (t.bits) |bits| {
             if (!pairs) {
                 var word: usize = 0;
                 while (word * 64 < n) : (word += 1) {
                     var found: u64 = 0;
-                    for (s.keys[0][word * 64 .. @min(word * 64 + 64, n)], 0..) |key, i_bit|
-                        found |= @as(u64, @intFromBool(JoinTable.has(bits, @bitCast(key -% min)))) << @intCast(i_bit);
+                    for (s.keys[0][word * 64 .. @min(word * 64 + 64, n)], 0..) |key, at|
+                        found |= @as(u64, @intFromBool(JoinTable.has(bits, @bitCast(key -% t.min)))) << @intCast(at);
                     s.matched[word] = found & valid[word];
                 }
                 return w.pass(i, s, p, b);
             }
-            if (t.unique) {
-                var found: usize = 0;
-                for (s.keys[0][0..n], 0..) |key, row| {
-                    s.source[found] = @intCast(row);
-                    found += @intFromBool(JoinTable.has(bits, @bitCast(key -% min)) and vector.bit(&valid, row));
-                }
-                for (s.source[0..found], s.target[0..found]) |row, *to|
-                    to.* = t.heads[@intCast(s.keys[0][row] -% min)] - 1;
-                @memset(&s.matched, 0);
-                if (found > 0) try w.emit(i, s, p, b, found);
-                return w.pass(i, s, p, b);
+            var found: usize = 0;
+            for (s.keys[0][0..n], 0..) |key, row| {
+                s.source[found] = @intCast(row);
+                found += @intFromBool(JoinTable.has(bits, @bitCast(key -% t.min)) and vector.bit(&valid, row));
             }
-        };
-        if (t.rows == 0) {
-            @memset(s.heads[0..n], 0);
-        } else if (t.direct) |_| {
-            for (s.heads[0..n], s.keys[0][0..n]) |*h, key| h.* = t.first(0, key);
+            if (t.unique) {
+                for (s.source[0..found], s.target[0..found]) |row, *to|
+                    to.* = JoinTable.rank(bits, t.ranks, @bitCast(s.keys[0][row] -% t.min));
+                k = found;
+            } else {
+                @memcpy(s.heads[0..found], s.source[0..found]);
+                for (s.heads[0..found]) |row| {
+                    const r = JoinTable.rank(bits, t.ranks, @bitCast(s.keys[0][row] -% t.min));
+                    var at = t.starts[r];
+                    const end = t.starts[r + 1];
+                    while (at < end) {
+                        const some = @min(end - at, vector_size - k);
+                        @memset(s.source[k..][0..some], row);
+                        for (s.target[k..][0..some], at..) |*to, x| to.* = @intCast(x);
+                        at += @intCast(some);
+                        k += some;
+                        if (k == vector_size) {
+                            try w.emit(i, s, p, b, k);
+                            k = 0;
+                        }
+                    }
+                }
+            }
         } else {
             hashKeys(s.keys, s.hashes[0..n]);
-            if (t.heads.len > 1 << 16) for (s.hashes[0..n]) |h| @prefetch(&t.heads[h & (t.heads.len - 1)], .{});
-            for (s.heads[0..n], s.hashes[0..n]) |*to, h| to.* = t.first(h, 0);
-        }
-        for (s.heads[0..n], 0..) |*h, k| if (!vector.bit(&valid, k)) {
-            h.* = 0;
-        };
-
-        @memset(&s.matched, 0);
-        var k: usize = 0;
-        const exact = t.direct != null;
-        if (exact and t.unique and pairs) {
-            for (s.heads[0..n], 0..) |h, row| {
-                s.source[k] = @intCast(row);
-                s.target[k] = h -% 1;
-                k += @intFromBool(h != 0);
-            }
-        } else for (0..n) |row| {
-            var h = s.heads[row];
-            while (h != 0) : (h = t.next[h - 1]) {
-                if (!exact and !t.matches(h - 1, s.keys, row)) continue;
-                if (!pairs) {
-                    s.matched[row / 64] |= @as(u64, 1) << @intCast(row % 64);
-                    break;
+            const last = t.heads.len - 1;
+            if (last > 1 << 16) for (s.hashes[0..n]) |h| @prefetch(&t.heads[h & last], .{});
+            for (s.heads[0..n], s.hashes[0..n], 0..) |*to, h, row| to.* = if (vector.bit(&valid, row)) t.heads[h & last] else 0;
+            for (0..n) |row| {
+                var h = s.heads[row];
+                while (h != 0) : (h = t.next[h - 1]) {
+                    if (!t.matches(h - 1, s.keys, row)) continue;
+                    if (!pairs) {
+                        s.matched[row / 64] |= @as(u64, 1) << @intCast(row % 64);
+                        break;
+                    }
+                    s.source[k] = @intCast(row);
+                    s.target[k] = h - 1;
+                    k += 1;
+                    if (k == vector_size) {
+                        try w.emit(i, s, p, b, k);
+                        k = 0;
+                    }
                 }
-                s.source[k] = @intCast(row);
-                s.target[k] = h - 1;
-                k += 1;
-                if (k == vector_size) {
-                    try w.emit(i, s, p, b, k);
-                    k = 0;
-                }
-                if (exact and t.unique) break;
             }
         }
         if (k > 0) try w.emit(i, s, p, b, k);
@@ -380,7 +394,7 @@ pub const Worker = struct {
                 for (0..b.n) |row| {
                     if (operand.valid) |v| if (!vector.bit(v, row)) continue;
                     const slot: u64 = @bitCast((operand.constant orelse operand.values[row]) -% mark.min);
-                    setBit(mark.bits, slot);
+                    _ = setBit(mark.bits, slot);
                 }
             },
             .build => |build| {
@@ -415,25 +429,40 @@ pub const Worker = struct {
     }
 };
 
-/// Threads share the bits. Most are set already, and reading is cheaper than writing.
-fn setBit(bits: []u64, slot: u64) void {
+/// Sets a bit that threads share, and tells whether it was set before.
+fn setBit(bits: []u64, slot: u64) bool {
     const mask = @as(u64, 1) << @truncate(slot);
     const word = &bits[slot / 64];
-    if (@atomicLoad(u64, word, .monotonic) & mask == 0) _ = @atomicRmw(u64, word, .Or, mask, .monotonic);
+    // Reading is cheaper than writing.
+    if (@atomicLoad(u64, word, .monotonic) & mask != 0) return true;
+    return @atomicRmw(u64, word, .Or, mask, .monotonic) & mask != 0;
 }
 
 /// Runs a pipeline to its end. The caller frees the workers.
-pub fn execute(gpa: Allocator, arena: Allocator, p: *Pipeline, threads: usize, diag: *sql.Diagnostic) sql.Error![]Worker {
+pub fn execute(gpa: Allocator, arena: Allocator, p: *Pipeline, pool: *Pool, diag: *sql.Diagnostic) sql.Error![]Worker {
     const morsels = std.math.divCeil(usize, p.rows, morsel_size) catch unreachable;
-    const workers = try arena.alloc(Worker, std.math.clamp(morsels, 1, @max(threads, 1)));
+    const workers = try arena.alloc(Worker, std.math.clamp(morsels, 1, pool.size()));
     for (workers) |*w| w.* = .{ .gpa = gpa, .arena = .init(gpa), .pipeline = p };
     errdefer free(workers);
-    table.parallel(Worker, workers, Worker.run);
+    pool.parallel(Worker, workers, Worker.run);
+    var used: usize = 0;
     for (workers) |*w| {
         if (w.err) |e| return e;
-        if (w.machine.overflow) return diag.fail("a value does not fit in 64 bits", .{});
+        if (w.prepared) used += 1;
+        if (w.prepared and w.machine.overflow) return diag.fail("a value does not fit in 64 bits", .{});
     }
-    return workers;
+    // There is always one result, even without rows.
+    if (used == 0) {
+        used = 1;
+        try workers[0].prepare();
+        if (workers[0].grouper) |*g| if (g.plan.layout.direct == null) try g.partition(workers[0].arena.allocator());
+    }
+    var k: usize = 0;
+    for (workers) |*w| if (w.prepared) {
+        std.mem.swap(Worker, &workers[k], w);
+        k += 1;
+    };
+    return workers[0..used];
 }
 
 pub fn free(workers: []Worker) void {
@@ -442,92 +471,140 @@ pub fn free(workers: []Worker) void {
 
 /// Makes a join table of what the workers built. `probes` is about how many rows will look for a
 /// match. Without keys it is just a list of rows.
-pub fn joinTable(arena: Allocator, workers: []Worker, relations: []const u32, keys: usize, probes: usize) Allocator.Error!*JoinTable {
+pub fn joinTable(arena: Allocator, pool: *Pool, workers: []Worker, relations: []const u32, keys: usize, probes: usize) Allocator.Error!*JoinTable {
     const Part = struct {
         worker: *const Worker,
         offset: usize,
         t: *JoinTable,
+        ids: []const []u32 = &.{},
+        bits: []u64 = &.{},
+        /// Where the next row of each rank goes. Before that, how many rows each rank has.
+        cursors: []u32 = &.{},
         min: i64 = std.math.maxInt(i64),
         max: i64 = std.math.minInt(i64),
         unique: bool = true,
-        bits: ?[]u64 = null,
 
-        fn copy(p: *@This()) void {
-            for (p.t.ids, p.worker.built_ids) |to, from| @memcpy(to[p.offset..][0..from.items.len], from.items);
+        const Part = @This();
+
+        fn copy(p: *Part) void {
+            for (p.ids, p.worker.built_ids) |to, from| @memcpy(to[p.offset..][0..from.items.len], from.items);
             for (p.t.keys, p.worker.built_keys) |to, from| @memcpy(to[p.offset..][0..from.items.len], from.items);
-            if (p.t.keys.len == 1) for (p.worker.built_keys[0].items) |k| {
-                p.min = @min(p.min, k);
-                p.max = @max(p.max, k);
-            };
         }
 
-        fn link(p: *@This()) void {
+        fn link(p: *Part) void {
             const t = p.t;
             for (p.offset..p.offset + p.worker.built_rows) |row| {
-                var slot: u64 = undefined;
-                if (t.direct) |min| {
-                    slot = @bitCast(t.keys[0][row] -% min);
-                } else {
-                    var h: u64 = 0;
-                    for (t.keys) |k| h = mix(h, k[row]);
-                    slot = h & (t.heads.len - 1);
-                }
-                const before = @atomicRmw(u32, &t.heads[slot], .Xchg, @intCast(row + 1), .monotonic);
-                t.next[row] = before;
-                if (p.bits) |bits| setBit(bits, slot);
-                if (before != 0) p.unique = false;
+                var h: u64 = 0;
+                for (t.keys) |k| h = mix(h, k[row]);
+                t.next[row] = @atomicRmw(u32, &t.heads[h & (t.heads.len - 1)], .Xchg, @intCast(row + 1), .monotonic);
+            }
+        }
+
+        fn range(p: *Part) void {
+            for (p.worker.built_keys[0].items) |k| {
+                p.min = @min(p.min, k);
+                p.max = @max(p.max, k);
+            }
+        }
+
+        fn mark(p: *Part) void {
+            var before = false;
+            for (p.worker.built_keys[0].items) |k| before = setBit(p.bits, @bitCast(k -% p.t.min)) or before;
+            p.unique = !before;
+        }
+
+        fn count(p: *Part) void {
+            for (p.worker.built_keys[0].items) |k|
+                _ = @atomicRmw(u32, &p.cursors[JoinTable.rank(p.bits, p.t.ranks, @bitCast(k -% p.t.min))], .Add, 1, .monotonic);
+        }
+
+        fn place(p: *Part) void {
+            for (p.worker.built_keys[0].items, 0..) |k, row| {
+                var at = JoinTable.rank(p.bits, p.t.ranks, @bitCast(k -% p.t.min));
+                if (p.cursors.len > 0) at = @atomicRmw(u32, &p.cursors[at], .Add, 1, .monotonic);
+                for (p.ids, p.worker.built_ids) |to, from| to[at] = from.items[row];
             }
         }
     };
     const t = try arena.create(JoinTable);
     t.* = .{ .relations = relations };
-    const parts = try arena.alloc(Part, workers.len);
-    for (parts, workers) |*part, *w| {
-        part.* = .{ .worker = w, .offset = t.rows, .t = t };
-        t.rows += w.built_rows;
-    }
+    for (workers) |*w| t.rows += w.built_rows;
     if (t.rows >= absent) return error.OutOfMemory;
     if (t.rows == 0) return t;
     const ids = try arena.alloc([]u32, relations.len);
     for (ids) |*x| x.* = try arena.alloc(u32, t.rows);
     t.ids = ids;
-    const stored = try arena.alloc([]i64, keys);
-    for (stored) |*x| x.* = try arena.alloc(i64, t.rows);
-    t.keys = stored;
-    table.parallel(Part, parts, Part.copy);
-
-    var size = std.math.ceilPowerOfTwoAssert(usize, t.rows * 2);
+    const parts = try arena.alloc(Part, workers.len);
+    var offset: usize = 0;
+    for (parts, workers) |*part, *w| {
+        part.* = .{ .worker = w, .offset = offset, .t = t, .ids = ids };
+        offset += w.built_rows;
+    }
     if (keys == 1) {
+        pool.parallel(Part, parts, Part.range);
         var min = parts[0].min;
         var max = parts[0].max;
         for (parts[1..]) |p| {
             min = @min(min, p.min);
             max = @max(max, p.max);
         }
-        const range = @as(i128, max) - min + 1;
-        if (range <= @max(t.rows * 16, 1 << 16, probes / 2)) {
-            t.direct = min;
-            size = @intCast(range);
+        const range = @as(u128, @intCast(@as(i128, max) - min)) + 1;
+        if (range <= maxRange(t.rows, probes)) {
+            const bits = try arena.alloc(u64, table.bitWords(@intCast(range)));
+            @memset(bits, 0);
+            t.min = min;
+            t.bits = bits;
+            for (parts) |*p| p.bits = bits;
+            pool.parallel(Part, parts, Part.mark);
+            for (parts) |p| t.unique = t.unique and p.unique;
+            const ranks = try arena.alloc(u32, bits.len);
+            var distinct: u32 = 0;
+            for (ranks, bits) |*r, word| {
+                r.* = distinct;
+                distinct += @popCount(word);
+            }
+            t.ranks = ranks;
+            if (!t.unique) {
+                const starts = try arena.alloc(u32, distinct + 1);
+                const cursors = try arena.alloc(u32, distinct);
+                @memset(cursors, 0);
+                for (parts) |*p| p.cursors = cursors;
+                pool.parallel(Part, parts, Part.count);
+                var start: u32 = 0;
+                for (cursors, starts[0..distinct]) |*c, *to| {
+                    to.* = start;
+                    start += c.*;
+                    c.* = to.*;
+                }
+                starts[distinct] = start;
+                t.starts = starts;
+            }
+            pool.parallel(Part, parts, Part.place);
+            return t;
         }
     }
-    if (t.direct != null and size > 1 << 14 and t.rows < size / 2) {
-        const bits = try arena.alloc(u64, table.bitWords(size));
-        @memset(bits, 0);
-        for (parts) |*p| p.bits = bits;
-        t.bits = bits;
-    }
-    t.heads = try arena.alloc(u32, size);
+    const stored = try arena.alloc([]i64, keys);
+    for (stored) |*x| x.* = try arena.alloc(i64, t.rows);
+    t.keys = stored;
+    pool.parallel(Part, parts, Part.copy);
+    if (probes == 0) return t; // only a list
+    t.unique = false;
+    t.heads = try arena.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, t.rows * 2));
     @memset(t.heads, 0);
     t.next = try arena.alloc(u32, t.rows);
-    table.parallel(Part, parts, Part.link);
-    for (parts) |p| t.unique = t.unique and p.unique;
+    pool.parallel(Part, parts, Part.link);
     return t;
+}
+
+/// How wide the range of the keys may be for a bitmap. It takes a bit for each possible key.
+pub fn maxRange(rows: usize, probes: usize) usize {
+    return @max(1 << 20, rows *| 64, probes *| 4);
 }
 
 pub const ColumnInfo = struct { name: []const u8, type: table.Type, strings: ?*const table.Strings = null };
 
 /// Puts the chunks together as a table. They must be in order.
-pub fn tableOf(arena: Allocator, chunks: []const Chunk, infos: []const ColumnInfo, threads: usize) Allocator.Error!*table.Table {
+pub fn tableOf(arena: Allocator, chunks: []const Chunk, infos: []const ColumnInfo, pool: *Pool) Allocator.Error!*table.Table {
     const Job = struct {
         chunks: []const Chunk,
         offsets: []const usize,
@@ -583,13 +660,13 @@ pub fn tableOf(arena: Allocator, chunks: []const Chunk, infos: []const ColumnInf
     result.* = .{ .name = "", .columns = columns, .rows = rows };
     if (rows == 0) return result;
 
-    const jobs = try arena.alloc(Job, std.math.clamp(rows / 32768, 1, @max(threads, 1)));
+    const jobs = try arena.alloc(Job, std.math.clamp(rows / 32768, 1, pool.size()));
     var next: std.atomic.Value(usize) = .init(0);
     for (jobs) |*j| {
         j.* = .{ .chunks = chunks, .offsets = offsets, .columns = columns, .next = &next, .ranges = try arena.alloc([2]i64, infos.len) };
         @memset(j.ranges, .{ std.math.maxInt(i64), std.math.minInt(i64) });
     }
-    table.parallel(Job, jobs, Job.measure);
+    pool.parallel(Job, jobs, Job.measure);
     for (columns, 0..) |*c, k| {
         c.min = std.math.maxInt(i64);
         c.max = std.math.minInt(i64);
@@ -600,7 +677,7 @@ pub fn tableOf(arena: Allocator, chunks: []const Chunk, infos: []const ColumnInf
         c.values = try .alloc(arena, rows, c.min, c.max);
     }
     next.store(0, .monotonic);
-    table.parallel(Job, jobs, Job.copy);
+    pool.parallel(Job, jobs, Job.copy);
     return result;
 }
 
@@ -1358,14 +1435,14 @@ pub fn groupTable(
     columns: []const GroupColumn,
     order: []const OrderKey,
     limit: ?usize,
-    threads: usize,
+    pool: *Pool,
     diag: *sql.Diagnostic,
 ) sql.Error!*table.Table {
     const output: Output = .{ .plan = plan, .columns = columns, .order = order };
     var shared: Merger.Shared = .{ .gpa = gpa, .plan = plan, .workers = workers, .output = &output };
     var groups: usize = 0;
     for (workers) |*w| groups += if (w.grouper.?.spilling) 1 << 20 else w.grouper.?.groups.count;
-    const mergers = try arena.alloc(Merger, if (groups < 10_000) 1 else @max(threads, 1));
+    const mergers = try arena.alloc(Merger, if (groups < 10_000) 1 else pool.size());
     for (mergers) |*m| m.* = .{
         .shared = &shared,
         .arena = .init(gpa),
@@ -1376,7 +1453,7 @@ pub fn groupTable(
         gpa.free(m.slots);
         m.arena.deinit();
     };
-    table.parallel(Merger, mergers, Merger.run);
+    pool.parallel(Merger, mergers, Merger.run);
     for (mergers) |*m| if (m.err) |e| return e;
     if (limit != null) {
         const best = &mergers[0].best;
@@ -1386,7 +1463,7 @@ pub fn groupTable(
         }
         best.cut();
     }
-    table.parallel(Merger, mergers, Merger.write);
+    pool.parallel(Merger, mergers, Merger.write);
     var chunks: std.ArrayList(Chunk) = .empty;
     for (mergers) |*m| {
         if (m.err) |e| return e;
@@ -1395,7 +1472,7 @@ pub fn groupTable(
     }
     const infos = try arena.alloc(ColumnInfo, columns.len);
     for (infos, columns) |*info, c| info.* = c.info;
-    return tableOf(arena, chunks.items, infos, threads);
+    return tableOf(arena, chunks.items, infos, pool);
 }
 
 // ---------------------------------------------------------------------------------------------
