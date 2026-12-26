@@ -348,7 +348,7 @@ const Grouping = struct {
 /// Calls `f` for the parts of an expression, but not for subqueries.
 fn walk(e: *const Expr, context: anytype, comptime f: fn (@TypeOf(context), *const Expr) Error!void) Error!void {
     switch (e.*) {
-        .column, .null, .boolean, .number, .double, .date, .string, .interval, .exists, .scalar => {},
+        .column, .place, .null, .boolean, .number, .double, .date, .string, .interval, .exists, .scalar => {},
         .binary => |x| {
             try f(context, x.left);
             try f(context, x.right);
@@ -411,6 +411,8 @@ const Block = struct {
     /// The rows that are left of the relations so far, if they were joined already.
     settled: ?*const run.JoinTable = null,
     settled_set: Set = 0,
+    /// The relations that something still reads after the conditions without subqueries.
+    referenced: Set = std.math.maxInt(Set),
     busy: bool = false,
 
     fn fail(b: *Block, comptime fmt: []const u8, args: anytype) error{Sql} {
@@ -582,6 +584,7 @@ const Block = struct {
                 const place = try b.resolve(c) orelse return b.fail("there is no column {s}", .{c.name});
                 return b.columnNode(place.relation, place.column);
             },
+            .place => |p| return b.columnNode(p.relation, p.column),
             .null => return b.nullNode(.{ .kind = .bigint }),
             .boolean => |v| return b.boolean(v),
             .number => |n| return b.constantNode(.{ .kind = if (n.scale == 0) .bigint else .decimal, .scale = n.scale }, n.value),
@@ -647,6 +650,7 @@ const Block = struct {
             return null;
         };
         for (g.keys.items, 0..) |k, i| if (k == node) return try b.columnNode(0, i);
+        if (e.* == .place) return b.fail("* cannot be used with GROUP BY", .{});
         if (e.* == .column) return b.fail("{s} must be in GROUP BY, or inside of an aggregate", .{e.column.name});
         return null;
     }
@@ -1676,7 +1680,7 @@ const Block = struct {
         if (b.relations.items.len == 1 and b.conjuncts.items.len == 0) return;
         try b.distribute();
         const root = try b.arrange();
-        const set = b.subtree(root) | b.settled_set;
+        const set = (b.subtree(root) | b.settled_set) & b.referenced;
         const relations = try b.members(set);
         const workers = try b.runTree(root, .{ .build = .{ .keys = &.{}, .relations = relations } }, set, &.{});
         defer run.free(workers);
@@ -2081,6 +2085,55 @@ const Block = struct {
     }
 };
 
+/// Finds the relations that expressions may read, also from inside of subqueries. Names there can
+/// mean something else, which only makes the answer too large.
+const References = struct {
+    block: *const Block,
+    set: Set = 0,
+
+    fn visit(f: *References, e: *const Expr) Error!void {
+        switch (e.*) {
+            .column => |c| for (f.block.relations.items, 0..) |r, i| {
+                if (c.table) |t| if (!std.ascii.eqlIgnoreCase(t, r.name)) continue;
+                if (r.table.find(c.name) != null) f.set |= single(i);
+            },
+            .exists, .scalar => |q| try f.query(q),
+            .in_query => |x| {
+                try f.visit(x.value);
+                try f.query(x.query);
+            },
+            else => try walk(e, f, visit),
+        }
+    }
+
+    fn query(f: *References, q: *const sql.Select) Error!void {
+        for (q.with) |w| try f.query(w.select);
+        for (q.items) |item| if (item == .expr) try f.visit(item.expr.expr);
+        for (q.from) |item| try f.source(item);
+        if (q.where) |e| try f.visit(e);
+        for (q.group_by) |e| try f.visit(e);
+        if (q.having) |e| try f.visit(e);
+        for (q.order_by) |o| try f.visit(o.expr);
+    }
+
+    fn source(f: *References, from: *const sql.From) Error!void {
+        switch (from.*) {
+            .table => {},
+            .query => |x| try f.query(x.select),
+            .values => |x| for (x.rows) |row| for (row) |e| try f.visit(e),
+            .set => |x| {
+                try f.query(x.left);
+                try f.query(x.right);
+            },
+            .join => |x| {
+                try f.source(x.left);
+                try f.source(x.right);
+                if (x.on) |on| try f.visit(on);
+            },
+        }
+    }
+};
+
 const TextChange = union(enum) {
     substring: struct { start: usize, length: usize },
     upper,
@@ -2122,7 +2175,7 @@ fn characterLength(first: u8) usize {
     return std.unicode.utf8ByteSequenceLength(first) catch 1;
 }
 
-/// Looks for the first and the last byte of a word in many places at once.
+/// Looks for three bytes of a word in many places at once.
 fn indexOf(text: []const u8, start: usize, word: []const u8) ?usize {
     if (word.len == 0) return start;
     if (text.len < start + word.len) return null;
@@ -2135,8 +2188,10 @@ fn indexOf(text: []const u8, start: usize, word: []const u8) ?usize {
             const Bytes = @Vector(lanes, u8);
             const Bits = std.meta.Int(.unsigned, lanes);
             const first_bytes: Bytes = text[block..][0..lanes].*;
+            const middle_bytes: Bytes = text[block + word.len / 2 ..][0..lanes].*;
             const last_bytes: Bytes = text[block + word.len - 1 ..][0..lanes].*;
             var found = @as(Bits, @bitCast(first_bytes == @as(Bytes, @splat(word[0])))) &
+                @as(Bits, @bitCast(middle_bytes == @as(Bytes, @splat(word[word.len / 2])))) &
                 @as(Bits, @bitCast(last_bytes == @as(Bytes, @splat(word[word.len - 1])))) &
                 @as(Bits, std.math.maxInt(Bits)) << @intCast(i - block);
             while (found != 0) : (found &= found - 1) {
@@ -2304,6 +2359,26 @@ fn namedItem(items: []const sql.SelectItem, name: []const u8) ?*const Expr {
 fn finish(e: *Engine, b: *const Block, q: *const sql.Select) Error!*const Table {
     const arena = e.arena;
     const block = @constCast(b);
+    const everything = for (q.items) |item| {
+        if (item == .star) break true;
+    } else for (block.on.items) |on| {
+        if (hasQuery(on)) break true;
+    } else false;
+    if (!everything) {
+        var later: References = .{ .block = block };
+        const rest: sql.Select = .{ .items = q.items, .group_by = q.group_by, .having = q.having, .order_by = q.order_by };
+        try later.query(&rest);
+        if (q.where) |w| {
+            var conditions: std.ArrayList(*const Expr) = .empty;
+            try conjunctsOf(arena, w, &conditions);
+            for (conditions.items) |c| if (hasQuery(c)) try later.visit(c);
+        }
+        // What was joined before for another subquery is there already.
+        block.referenced = later.set | block.settled_set;
+        for (block.relations.items, 0..) |r, i| if (!r.visible) {
+            block.referenced |= single(i);
+        };
+    }
     for (block.on.items) |on| try block.addWhere(on);
     if (q.where) |w| {
         if (hasAggregate(w)) return e.diag.fail("an aggregate is not allowed in WHERE", .{});
@@ -2316,11 +2391,12 @@ fn finish(e: *Engine, b: *const Block, q: *const sql.Select) Error!*const Table 
         .expr => try items.append(arena, item),
         .star => |only| {
             const before = items.items.len;
-            for (block.relations.items) |r| {
+            for (block.relations.items, 0..) |r, relation| {
                 if (!r.visible or (only != null and !std.ascii.eqlIgnoreCase(only.?, r.name))) continue;
-                for (r.table.columns) |c| {
+                for (r.table.columns, 0..) |c, at| {
+                    // Not by name, since two columns can have the same.
                     const column = try arena.create(Expr);
-                    column.* = .{ .column = .{ .table = r.name, .name = c.name } };
+                    column.* = .{ .place = .{ .relation = relation, .column = at } };
                     try items.append(arena, .{ .expr = .{ .expr = column, .name = c.name, .named = false } });
                 }
             }
@@ -2457,7 +2533,87 @@ fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, 
         for (list) |*a| a.* = .{ .func = a.func, .arg = try next.columnNode(0, outer.len), .distinct = false };
         return grouped_(e, next, outer, list, order, limit, having);
     }
+    if (try groupEarly(e, block, g)) |early| return grouped_(e, early.block, g.keys.items, early.aggregates, order, limit, having);
     return grouped_(e, block, g.keys.items, g.aggregates.items, order, limit, having);
+}
+
+/// Groups the right side of a LEFT JOIN by its keys before the join, if the aggregates read nothing
+/// else and the keys repeat a lot. Returns a block with the result in place of the right side, and
+/// the aggregates over that.
+fn groupEarly(e: *Engine, original: *Block, g: *Grouping) Error!?struct { block: *Block, aggregates: []const Grouping.Item } {
+    const arena = e.arena;
+    if (g.keys.items.len == 0 or original.settled != null) return null;
+    const right = for (original.relations.items, 0..) |r, i| {
+        if (r.kind == .left and r.visible) break i;
+    } else return null;
+    // Names are still looked up in the original, so that one stays as it is.
+    const block = try arena.create(Block);
+    block.* = original.*;
+    block.nodes = try original.nodes.clone(arena);
+    block.relations = try original.relations.clone(arena);
+    block.conjuncts = try original.conjuncts.clone(arena);
+    block.edges = try original.edges.clone(arena);
+    block.bound = try original.bound.clone(arena);
+    for (block.relations.items) |*r| inline for (.{ "filters", "outer_keys", "inner_keys", "residual", "children" }) |name| {
+        @field(r, name) = try @field(r, name).clone(arena);
+    };
+    try block.distribute();
+    const r = &block.relations.items[right];
+    if (r.residual.items.len > 0 or r.inner_keys.items.len == 0) return null;
+    var range: u128 = 1;
+    for (r.inner_keys.items) |k| {
+        const n = block.at(k);
+        if (n.can_fail or n.type.kind == .varchar or n.type.kind == .double) return null;
+        range *|= @intCast(@as(i128, n.max) - n.min + 2);
+    }
+    if (range *| 4 > r.table.rows) return null;
+    var others: Set = 0;
+    for (g.keys.items) |k| others |= block.uses(k);
+    for (block.conjuncts.items) |c| others |= block.uses(c);
+    for (block.relations.items, 0..) |_, i| if (i != right) {
+        others |= block.joinUses(i);
+    };
+    if (others & single(right) != 0) return null;
+    for (g.aggregates.items) |a| {
+        if (a.distinct or a.func == .avg) return null;
+        const arg = a.arg orelse continue;
+        const n = block.at(arg);
+        if (block.uses(arg) != single(right) or n.can_fail) return null;
+        if (a.func == .count) continue;
+        if (n.type.kind == .varchar or n.type.kind == .double) return null;
+        // A part of a sum must not fail where the whole sum would not.
+        if (a.func == .sum and @as(u128, @max(@abs(n.min), @abs(n.max))) *| r.table.rows > std.math.maxInt(i64)) return null;
+    }
+
+    const inner = try e.blockOf(r.table);
+    for (block.nodes.items) |n| {
+        var node = n;
+        if (node.op == .column and node.op.column.relation == right) {
+            node.op.column.relation = 0;
+            node.nullable = r.table.columns[node.op.column.index].valid != null;
+        }
+        // The positions of the nodes must stay the same, so equal ones are not looked for.
+        try inner.nodes.append(arena, node);
+    }
+    inner.relations.items[0].filters = r.filters;
+    const keys = r.inner_keys.items;
+    const t = try grouped_(e, inner, keys, g.aggregates.items, &.{}, null, &.{});
+    r.table = t;
+    r.filters = .empty;
+    r.inner_keys = .empty;
+    for (keys, 0..) |_, i| try block.relations.items[right].inner_keys.append(arena, try block.columnNode(right, i));
+    const result = try arena.dupe(Grouping.Item, g.aggregates.items);
+    for (result, keys.len..) |*a, i| {
+        const column = try block.columnNode(right, i);
+        a.arg = column;
+        if (a.func != .count) continue;
+        // A row without a partner counts as one row, but has no values.
+        const partner = try block.negate(try block.add(.{ .type = .{ .kind = .boolean }, .op = .{ .is_null = column }, .min = 0, .max = 1 }));
+        const rows = try block.constantNode(.{ .kind = .bigint }, @intFromBool(g.aggregates.items[i - keys.len].arg == null));
+        var values = [2]NodeIndex{ column, rows };
+        a.* = .{ .func = .sum, .arg = try block.case(&.{partner}, &values), .distinct = false };
+    }
+    return .{ .block = block, .aggregates = result };
 }
 
 /// Computes the aggregates for each DISTINCT on their own. All results have the same groups, so in

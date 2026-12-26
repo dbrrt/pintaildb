@@ -55,6 +55,10 @@ SELECT t.id, u.id FROM t LEFT JOIN u ON t.a = u.a AND t.b > 2
 SELECT t.id, u.id FROM t LEFT JOIN u ON t.s = u.s WHERE u.id IS NULL
 SELECT t.id, u.id, v.n FROM t LEFT JOIN u ON t.a = u.a LEFT JOIN v ON u.s = v.s
 SELECT t.a, count(u.id) FROM t LEFT JOIN u ON t.id = u.id GROUP BY t.a
+SELECT v.a, v.n, count(t.id), count(*), sum(t.b), min(t.d), max(t.p), count(t.b) FROM v LEFT JOIN t ON v.a = t.a GROUP BY v.a, v.n
+SELECT v.n, count(t.id), count(*), sum(t.b + 1) FROM v LEFT JOIN t ON v.a = t.a AND t.b > 3 AND t.s LIKE 'a%' GROUP BY v.n ORDER BY 2 DESC, 1 LIMIT 3
+SELECT v.a, count(t.id) FROM v LEFT JOIN t ON v.a = t.a WHERE t.b IS NULL GROUP BY v.a
+SELECT v.a, u.q, count(t.id) FROM v JOIN u ON v.a = u.a LEFT JOIN t ON v.a = t.a GROUP BY v.a, u.q HAVING count(t.id) > 40
 SELECT u.id, v.n FROM u, v
 SELECT u.id, v.n FROM u, v WHERE u.a < v.a
 SELECT x.id, y.id FROM u x JOIN u y ON x.a = y.a WHERE x.id < y.id
@@ -74,6 +78,12 @@ SELECT id, (SELECT max(q) FROM u WHERE u.a = t.a) FROM t
 SELECT (SELECT count(*) FROM u), (SELECT max(a) FROM v)
 SELECT a, sum(p) AS total FROM t GROUP BY a HAVING sum(p) > 10 ORDER BY total DESC
 SELECT sum(p) FROM t HAVING count(*) > 1000
+SELECT b, a FROM t GROUP BY b, a HAVING sum(p) >= 1.505 AND max(b) <> 3 AND count(*) < 9
+SELECT b, min(p) FROM t GROUP BY b HAVING min(p) <= -1
+SELECT count(*) FROM t, u, v WHERE t.id = u.id AND u.a = v.a AND EXISTS (SELECT 1 FROM t w WHERE w.a = t.a AND w.id <> t.id)
+SELECT sum(t.p) FROM t, u WHERE t.id = u.id AND NOT EXISTS (SELECT 1 FROM v WHERE v.a = u.a AND v.n > t.b)
+SELECT s, id FROM t ORDER BY s NULLS FIRST, x DESC, d, id
+SELECT x, s, d, id FROM t ORDER BY 1, 2 DESC, 3 DESC NULLS FIRST, 4
 SELECT a + 1 AS k, count(*) FROM t GROUP BY k ORDER BY k
 SELECT a, count(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 3
 WITH g AS (SELECT a, sum(b) AS n FROM t GROUP BY a) SELECT g.a, n, u.id FROM g JOIN u ON g.a = u.a

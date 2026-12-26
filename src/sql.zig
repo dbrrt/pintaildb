@@ -8,6 +8,8 @@ pub const AggregateFn = enum { count, sum, avg, min, max };
 
 pub const Expr = union(enum) {
     column: struct { table: ?[]const u8 = null, name: []const u8 },
+    /// What `*` stands for. The parser does not make these.
+    place: struct { relation: usize, column: usize },
     null,
     boolean: bool,
     /// An integer literal has scale 0.
