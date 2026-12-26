@@ -470,7 +470,36 @@ const Operand = union(enum) {
     }
 };
 
-const partition_count = 64;
+const partition_count = 128;
+
+fn partitionOf(hash: u64) usize {
+    return @intCast(hash >> 57);
+}
+
+/// Rows of one partition that a scanner passes on without looking for their group.
+const Spill = struct {
+    blocks: std.ArrayList([*]u64) = .empty,
+    /// Rows in the last block.
+    used: usize = block_rows,
+
+    const block_rows = 256;
+
+    fn add(s: *Spill, arena: Allocator, stride: usize) Allocator.Error![*]u64 {
+        if (s.used == block_rows) {
+            try s.blocks.append(arena, (try arena.alloc(u64, block_rows * stride)).ptr);
+            s.used = 0;
+        }
+        s.used += 1;
+        return s.blocks.items[s.blocks.items.len - 1] + (s.used - 1) * stride;
+    }
+
+    fn count(s: *const Spill) usize {
+        return s.blocks.items.len * block_rows + s.used - block_rows;
+    }
+};
+
+/// From this many groups on, a scanner checks whether its hash table is worth the effort.
+const spill_check = 1 << 15;
 
 /// The first part of a query: every thread scans, filters and groups on its own.
 const Scanner = struct {
@@ -480,6 +509,10 @@ const Scanner = struct {
     /// The groups by partition, and where each partition starts.
     order: []u32 = &.{},
     starts: [partition_count + 1]usize = @splat(0),
+    spills: [partition_count]Spill = @splat(.{}),
+    /// Set when keys hardly repeat: rows then go to `spills`, and only the merger groups them.
+    spilling: bool = false,
+    rows_seen: usize = 0,
     /// One register per node, so that no expression allocates while it runs.
     registers: [][vector_size]i64 = &.{},
     /// Which nodes hold the values of the current rows.
@@ -548,11 +581,11 @@ const Scanner = struct {
     fn partition(w: *Scanner, arena: Allocator) Allocator.Error!void {
         const g = &w.groups.?;
         w.order = try arena.alloc(u32, g.count);
-        for (0..g.count) |i| w.starts[(g.row(i)[0] >> 58) + 1] += 1;
+        for (0..g.count) |i| w.starts[partitionOf(g.row(i)[0]) + 1] += 1;
         for (w.starts[1..], w.starts[0..partition_count]) |*start, before| start.* += before;
         var next = w.starts;
         for (0..g.count) |i| {
-            const p = g.row(i)[0] >> 58;
+            const p = partitionOf(g.row(i)[0]);
             w.order[next[p]] = @intCast(i);
             next[p] += 1;
         }
@@ -603,7 +636,9 @@ const Scanner = struct {
             return;
         }
 
+        const stride = layout.stride;
         var ids: [vector_size]u32 = undefined;
+        var rows: [vector_size][*]u64 = undefined;
         for (plan.keys, w.key_registers) |c, *register| gather(plan.columns[c].values, base, n, selected, register);
         if (layout.direct) |factors| {
             @memset(ids[0..count], 0);
@@ -619,6 +654,19 @@ const Scanner = struct {
                 const x = @as(u128, h.* ^ @as(u64, @bitCast(key)) ^ 0x9e3779b97f4a7c15) * 0xd6e8feb86659fd93;
                 h.* = @as(u64, @truncate(x)) ^ @as(u64, @truncate(x >> 64));
             };
+            if (!w.spilling and g.count >= spill_check and w.rows_seen < g.count * 4) w.spilling = true;
+            w.rows_seen += count;
+            if (w.spilling) {
+                const arena = w.arena.allocator();
+                for (rows[0..count], hashes[0..count], 0..) |*row, h, i| {
+                    row.* = try w.spills[partitionOf(h)].add(arena, stride);
+                    row.*[0] = h;
+                    for (w.key_registers, 0..) |*register, k| row.*[layout.keys + k] = @bitCast(register[i]);
+                    row.*[layout.count] = 0;
+                    g.initStates(row.*);
+                }
+                return w.update(rows[0..count], base, n, selected);
+            }
             // Asks for the memory first, so that the misses of a vector overlap.
             const mask = g.slots.len - 1;
             const large = g.slots.len > 1 << 14;
@@ -645,8 +693,6 @@ const Scanner = struct {
             }
         }
 
-        const stride = layout.stride;
-        var rows: [vector_size][*]u64 = undefined;
         if (layout.paged) {
             const arena = w.arena.allocator();
             for (ids[0..count], rows[0..count]) |id, *row| {
@@ -657,12 +703,17 @@ const Scanner = struct {
             const first = g.rows.items.ptr;
             for (ids[0..count], rows[0..count]) |id, *row| row.* = first + id * stride;
         }
-        for (rows[0..count]) |row| row[layout.count] += 1;
-        for (plan.states) |state| {
+        w.update(rows[0..count], base, n, selected);
+    }
+
+    /// Adds each selected row to its group.
+    fn update(w: *Scanner, rows: []const [*]u64, base: usize, n: usize, selected: ?[]const u32) void {
+        for (rows) |row| row[w.plan.layout.count] += 1;
+        for (w.plan.states) |state| {
             const operand = w.eval(state.arg, base, n, selected);
             switch (operand) {
                 inline else => |_, tag| switch (state.kind) {
-                    inline else => |kind| for (rows[0..count], 0..) |row, i| {
+                    inline else => |kind| for (rows, 0..) |row, i| {
                         const v = operand.at(tag, i);
                         const word = signed(&row[state.at]);
                         switch (kind) {
@@ -820,14 +871,15 @@ const Scanner = struct {
 const Merger = struct {
     shared: *Shared,
     best: Best,
+    /// A hash table for one partition at a time: 16 bits of the hash, and the address of the row
+    /// that collects its group. 0 is free. Rows stay where the scanners put them.
+    slots: []u64 = &.{},
     err: ?Allocator.Error = null,
 
     const Shared = struct {
         gpa: Allocator,
         plan: *const Plan,
         scanners: []Scanner,
-        /// One per partition, so that rows stay where they are until the result is written.
-        merged: []?Groups,
         next: std.atomic.Value(usize) = .init(0),
     };
 
@@ -879,27 +931,60 @@ const Merger = struct {
                 }
                 continue;
             }
-            if (s.scanners.len == 1) {
+            if (s.scanners.len == 1 and !s.scanners[0].spilling) {
                 const w = &s.scanners[0];
                 for (w.order[w.starts[p]..w.starts[p + 1]]) |i| try m.best.add(first.row(i));
                 continue;
             }
             var expected: usize = 0;
-            for (s.scanners) |*w| expected += w.starts[p + 1] - w.starts[p];
-            s.merged[p] = try .init(s.gpa, s.plan, expected);
-            const g = &s.merged[p].?;
+            for (s.scanners) |*w| expected += w.starts[p + 1] - w.starts[p] + w.spills[p].count();
+            if (expected == 0) continue;
+            const size = std.math.ceilPowerOfTwoAssert(usize, expected * 2);
+            if (m.slots.len < size) {
+                s.gpa.free(m.slots);
+                m.slots = &.{};
+                m.slots = try s.gpa.alloc(u64, size);
+            }
+            const slots = m.slots[0..size];
+            @memset(slots, 0);
             for (s.scanners) |*w| {
                 const from = &w.groups.?;
                 const order = w.order[w.starts[p]..w.starts[p + 1]];
                 for (order, 0..) |i, at| {
                     if (at + 8 < order.len) @prefetch(from.row(order[at + 8]), .{});
-                    const row = from.row(i);
-                    const keys: []const i64 = @ptrCast(row[1..][0..s.plan.keys.len]);
-                    g.combine(g.row(try g.find(row[0], keys)), row);
+                    m.merge(slots, from.row(i));
+                }
+                const spill = &w.spills[p];
+                for (spill.blocks.items, 1..) |block, number| {
+                    const used = if (number == spill.blocks.items.len) spill.used else Spill.block_rows;
+                    for (0..used) |i| m.merge(slots, block + i * stride);
                 }
             }
-            for (0..g.count) |i| try m.best.add(g.row(i));
+            for (slots) |slot| if (slot != 0) try m.best.add(rowOf(slot));
         }
+    }
+
+    fn rowOf(slot: u64) [*]u64 {
+        return @ptrFromInt(@as(usize, @intCast(slot & (1 << 48) - 1)));
+    }
+
+    /// Adds a row to the one that came first with the same keys, or makes it that one.
+    fn merge(m: *Merger, slots: []u64, row: [*]u64) void {
+        const layout = m.shared.plan.layout;
+        const mask = slots.len - 1;
+        const tag = row[0] >> 32 << 48;
+        var slot = row[0] & mask;
+        while (slots[slot] != 0) : (slot = (slot + 1) & mask) {
+            if (slots[slot] >> 48 << 48 != tag) continue;
+            const other = rowOf(slots[slot]);
+            // The hash comes right before the keys.
+            for (other[0..layout.count], row[0..layout.count]) |a, b| {
+                if (a != b) break;
+            } else return m.shared.scanners[0].groups.?.combine(other, row);
+        }
+        const address: u64 = @intFromPtr(row);
+        std.debug.assert(address >> 48 == 0); // true for programs on all 64-bit systems we build for
+        slots[slot] = tag | address;
     }
 
     fn writeKeys(m: *Merger, row: [*]u64, position: usize) void {
@@ -1091,14 +1176,14 @@ pub fn select(gpa: Allocator, arena: Allocator, t: *const table.Table, q: sql.Se
     }
 
     const output: Output = .{ .plan = &plan, .aggregates = aggregates.items, .columns = columns, .order = order };
-    const merged = try arena.alloc(?Groups, partition_count);
-    @memset(merged, null);
-    defer for (merged) |*m| if (m.*) |*g| g.deinit();
-    var shared: Merger.Shared = .{ .gpa = gpa, .plan = &plan, .scanners = scanners, .merged = merged };
+    var shared: Merger.Shared = .{ .gpa = gpa, .plan = &plan, .scanners = scanners };
     const mergers = try arena.alloc(Merger, if (groups < 10_000) 1 else scanners.len);
     const limit = q.limit orelse std.math.maxInt(usize);
     for (mergers) |*m| m.* = .{ .shared = &shared, .best = .{ .gpa = gpa, .output = &output, .limit = limit } };
-    defer for (mergers) |*m| m.best.rows.deinit(gpa);
+    defer for (mergers) |*m| {
+        m.best.rows.deinit(gpa);
+        gpa.free(m.slots);
+    };
     table.parallel(Merger, mergers, Merger.run);
     for (mergers) |*m| if (m.err) |e| return e;
     const best = &mergers[0].best;

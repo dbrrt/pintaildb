@@ -232,6 +232,25 @@ test "sparse keys, negative keys and several keys" {
     }
 }
 
+test "many keys that hardly repeat" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var data: std.Io.Writer.Allocating = .init(a);
+    try data.writer.writeAll("k,n,price,day\n");
+    // Every key comes twice, far apart, in an order that is not sorted.
+    const half = 150_000;
+    for (0..2 * half) |i| try data.writer.print("x,{d},{d},2020-01-01\n", .{ (i % half) * 7919 % half * 1_000_003, i / half + i % half });
+    for ([_]usize{ 1, 4 }) |threads| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        try run(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c, sum(price) AS s, min(price) AS l, max(price) AS m FROM t GROUP BY n ORDER BY s, n LIMIT 2", &out.writer);
+        try testing.expectEqualStrings("n,c,s,l,m\n0,2,1.00,0.00,1.00\n7919023757,2,3.00,1.00,2.00\n", out.written());
+        out.clearRetainingCapacity();
+        try run(testing.allocator, threads, data.written(), "SELECT n, count(*) AS c FROM t GROUP BY n", &out.writer);
+        try testing.expectEqual(half, std.mem.count(u8, out.written(), ",2\n"));
+    }
+}
+
 test "sorted keys with gaps" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
