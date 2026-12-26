@@ -26,6 +26,11 @@ pub fn rewrite(arena: Allocator, tables: []const table.Table, q: *const Select) 
     var copier: Copier = .{ .arena = arena };
     const copy = try copier.select(q);
     var r: Rewriter = .{ .arena = arena, .tables = tables };
+    // The copies, in the order they were made. Few queries have more than some dozens.
+    for (copier.derived.items, 0..) |a, i| for (copier.derived.items[i + 1 ..]) |b| if (a != b and sql.alike(a, b)) {
+        try r.twins.put(arena, a, {});
+        try r.twins.put(arena, b, {});
+    };
     try r.query(copy, null, false);
     return copy;
 }
@@ -34,6 +39,8 @@ pub fn rewrite(arena: Allocator, tables: []const table.Table, q: *const Select) 
 const Copier = struct {
     arena: Allocator,
     done: std.AutoHashMapUnmanaged(*const Select, *Select) = .empty,
+    /// Subqueries in FROM that group.
+    derived: std.ArrayList(*const Select) = .empty,
 
     fn select(c: *Copier, q: *const Select) Allocator.Error!*Select {
         if (c.done.get(q)) |copy| return copy;
@@ -64,7 +71,11 @@ const Copier = struct {
                 return copy;
             },
             .@"union" => switch (v) {
-                inline else => |x, tag| return @unionInit(T, @tagName(tag), try c.value(@TypeOf(x), x)),
+                inline else => |x, tag| {
+                    const copy = @unionInit(T, @tagName(tag), try c.value(@TypeOf(x), x));
+                    if (T == From and tag == .query and Rewriter.aggregates(copy.query.select)) try c.derived.append(c.arena, copy.query.select);
+                    return copy;
+                },
             },
             else => return v,
         }
@@ -112,6 +123,8 @@ fn classOf(kind: table.Kind) Class {
 const Rewriter = struct {
     arena: Allocator,
     tables: []const table.Table,
+    /// Subqueries that say the same as another. They run once, so they must stay the same.
+    twins: std.AutoHashMapUnmanaged(*const Select, void) = .empty,
 
     fn query(r: *Rewriter, q: *Select, outer: ?*Cte, once: bool) Error!void {
         const arena = r.arena;
@@ -386,6 +399,10 @@ const Rewriter = struct {
                     .query => |item| {
                         const x = &item.query;
                         const inner: *Select = @constCast(x.select);
+                        if (r.twins.contains(inner)) {
+                            try r.query(inner, scope, false);
+                            continue;
+                        }
                         for (list.items) |c| if (try r.takes(inner, c, scope)) try r.push(inner, c, scope);
                         if (leaf.names) |n| if (try r.prune(inner, used)) |kept| {
                             x.columns = try pick(arena, n, kept);

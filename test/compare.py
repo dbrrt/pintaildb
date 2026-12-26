@@ -8,7 +8,7 @@
 
 A query that pintaildb refuses is counted, but is not an error. A crash or another result is.
 """
-import argparse, collections, concurrent.futures, csv, datetime, io, math, pathlib, random, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures, csv, datetime, io, math, pathlib, random, subprocess, sys, tempfile, threading
 import duckdb
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -17,6 +17,7 @@ SCHEMA = {
     "u": [("id", "BIGINT"), ("a", "INTEGER"), ("q", "DECIMAL(9,3)"), ("d", "DATE"), ("s", "VARCHAR")],
     "v": [("a", "INTEGER"), ("s", "VARCHAR"), ("n", "BIGINT")],
 }
+MOST_ROWS = 50_000
 ROWS = {"t": 300, "u": 60, "v": 9}
 WORDS = ["", "a", "ab", "abc", "b", "ba", "Zürich", "é", "a,b", 'say "hi"', "x\ny", "%", "a_c"]
 FIXED = """
@@ -591,15 +592,25 @@ def main():
         con = duckdb.connect()
         con.execute(load)
         maker = Maker(a.seed)
-        jobs = []
+        jobs, too_large = [], 0
         for query in FIXED + [maker.select() for _ in range(a.random)] + [maker.nested() for _ in range(a.random)]:
+            # Random joins can multiply rows without end.
+            timer = threading.Timer(3, con.interrupt)
             try:
                 con.execute("BEGIN")
-                rows = con.execute(query).fetchall()
+                timer.start()
+                rows = con.execute(query).fetchmany(MOST_ROWS + 1)
+            except duckdb.InterruptException:
+                too_large += 1
+                continue
             except duckdb.Error:
                 continue
             finally:
+                timer.cancel()
                 con.execute("ROLLBACK")
+            if len(rows) > MOST_ROWS:
+                too_large += 1
+                continue
             jobs.append((query, rows))
 
         def check(job):
@@ -634,7 +645,7 @@ def main():
                 if verdict in ("wrong", "crashed") and shown < 8:
                     shown += 1
                     print(f"{verdict.upper()}: {query}\n    {detail}")
-        print(dict(counts))
+        print(dict(counts), f"{too_large} skipped, because their results are too large" if too_large else "")
         if a.refused:
             for reason, n in reasons.most_common(15):
                 print(f"  {n} x {reason}: {examples[reason]}")

@@ -3368,6 +3368,7 @@ const Block = struct {
             try order.append(b.e.arena, other);
             allow_repeats = false;
         }
+        try b.addKeys(top);
         for (b.edges.items) |e| if (!e.used) try b.conjuncts.append(b.e.arena, try b.compare(.eq, e.a_key, e.b_key));
         for (relations, 0..) |*r, i| if (r.kind != .inner) {
             // Next to the one table that it needs, or else at the end.
@@ -3378,6 +3379,28 @@ const Block = struct {
             try b.attach(i, if (near) @ctz(needs) else top);
         };
         return top;
+    }
+
+    /// If a join finds several rows for a key, an equality with a table that joins elsewhere becomes
+    /// a part of the key, instead of a condition on all the pairs.
+    fn addKeys(b: *Block, top: usize) Error!void {
+        const relations = b.relations.items;
+        // The one that waits for the others. Two of them could wait for each other.
+        var waiting: ?usize = null;
+        for (b.edges.items) |*e| {
+            if (e.used) continue;
+            for (relations[top].children.items) |c| {
+                if (relations[c].kind != .inner or relations[c].inner_keys.items.len == 0 or (waiting orelse c) != c) continue;
+                const inside = b.subtree(c);
+                const a_in = inside & single(e.a) != 0;
+                if (a_in == (inside & single(e.b) != 0) or !(b.repeats(c, top) orelse false)) continue;
+                try relations[c].inner_keys.append(b.e.arena, if (a_in) e.a_key else e.b_key);
+                try relations[c].outer_keys.append(b.e.arena, if (a_in) e.b_key else e.a_key);
+                e.used = true;
+                waiting = c;
+                break;
+            }
+        }
     }
 
     /// The relations that are in the rows of a pipeline that starts with `r`.
@@ -3731,7 +3754,17 @@ const Block = struct {
             const rows: f64 = @floatFromInt(j.table.rows);
             const all: f64 = @floatFromInt(@max(child.table.rows, 1));
             j.share = switch (child.kind) {
-                .inner => if (j.table.unique) rows / all else 1 + rows / all,
+                .inner => if (j.table.unique) rows / all else share: {
+                    // About how many partners a row finds, if the keys are spread evenly.
+                    var range: f64 = 1;
+                    for (child.outer_keys.items) |k| {
+                        const outer = b.at(k);
+                        if (outer.type.kind == .double) break :share 1 + rows / all;
+                        range *= @as(f64, @floatFromInt(outer.max)) - @as(f64, @floatFromInt(outer.min)) + 1;
+                    }
+                    const partners = rows / @max(range, 1);
+                    break :share if (child.outer_keys.items.len > 1 and partners < 0.5) @max(partners, rows / all) else 1 + rows / all;
+                },
                 .semi => share: {
                     if (child.inner_keys.items.len != 1) break :share 0.9;
                     const outer = b.at(child.outer_keys.items[0]);
@@ -3780,13 +3813,25 @@ const Block = struct {
         const done = try arena.alloc(bool, joins.len);
         @memset(done, false);
         for (0..joins.len) |_| {
+            var waits: Set = 0;
             const next = for (joins, done, 0..) |j, d, i| {
                 if (d) continue;
                 const child = b.relations.items[j.child];
                 var wanted: Set = 0;
                 for (child.outer_keys.items) |k| wanted |= b.uses(k);
                 for (child.residual.items) |c| wanted |= b.uses(c) & ~single(j.child);
-                if (wanted & ~have == 0) break i;
+                if (wanted & ~have != 0) {
+                    // A join that keeps few rows should not wait for those that it does not need.
+                    if (waits == 0 and j.share < 0.5) waits = wanted & ~have;
+                    continue;
+                }
+                if (waits != 0 and b.subtree(j.child) & waits == 0) {
+                    const other = for (joins[i + 1 ..], done[i + 1 ..], i + 1..) |x, d2, k| {
+                        if (!d2 and b.subtree(x.child) & waits != 0 and b.joinUses(x.child) & ~have & ~single(x.child) == 0) break k;
+                    } else i;
+                    break other;
+                }
+                break i;
             } else return b.fail("these joins depend on each other in a way that is not supported yet", .{});
             done[next] = true;
             const j = joins[next];
@@ -4629,8 +4674,11 @@ fn groupSets(e: *Engine, block: *Block, g: *Grouping) Error!*const Table {
             k.* = g.keys.items[@ctz(rest)];
             rest &= rest - 1;
         }
-        // The same rows are read more than once.
-        if (g.sets.len > 1) try block.settle(true);
+        // The same rows are read more than once, unless all other sets come from this one.
+        const once = whole and at == 0 and for (g.sets) |other| {
+            if (other & ~set != 0) break false;
+        } else true;
+        if (g.sets.len > 1 and !once) try block.settle(true);
         block.busy = false;
         var part: Grouping = .{ .block = block, .items = g.items };
         try part.keys.appendSlice(arena, own);
