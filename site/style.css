@@ -203,7 +203,7 @@ table { width: 100%; border-collapse: collapse; margin-top: .5rem; font-variant-
 caption { padding-block: .5rem; text-align: left; font-size: 13px; }
 th, td { padding: .55rem 0; border-bottom: 1px solid var(--line); font-weight: 400; text-align: right; }
 thead th { font-weight: 650; }
-th:first-child { text-align: left; }
+th:first-child, td:first-child { text-align: left; }
 
 .install h2, .today h2, .close h2 { margin-bottom: .35rem; }
 .install-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 1rem; margin-top: 1.5rem; }

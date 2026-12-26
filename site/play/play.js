@@ -394,6 +394,7 @@ async function loadProbe() {
     const seeded = runScaup(`CREATE TABLE sales (city VARCHAR, sold BIGINT, price DECIMAL(10,2));
       INSERT INTO sales VALUES ('Bern', 3, 1.50), ('Basel', 1, 2.25), ('Bern', 2, 0.80);`);
     if (seeded.error) throw new Error(seeded.error);
+    probeEl.dataset.ready = "1";
     probeEl.textContent = "scaupdb is ready.";
   } catch (err) {
     probeEl.textContent = err && err.message ? err.message : String(err);
