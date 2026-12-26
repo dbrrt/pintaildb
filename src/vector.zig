@@ -14,7 +14,6 @@ pub const absent = std.math.maxInt(u32);
 pub const ArithOp = enum { add, sub, mul };
 pub const FloatOp = enum { add, sub, mul, div };
 pub const CompareOp = enum { eq, ne, lt, le, gt, ge };
-pub const DatePart = enum { year, month, day };
 pub const Branch = struct { condition: NodeIndex, value: NodeIndex };
 const Pair = struct { left: NodeIndex, right: NodeIndex };
 
@@ -42,7 +41,8 @@ pub const Node = struct {
         to_double: struct { arg: NodeIndex, scale: u8 },
         /// Drops digits, and rounds half away from zero.
         round: struct { arg: NodeIndex, divisor: i64 },
-        date_part: struct { part: DatePart, arg: NodeIndex },
+        /// Something from a date or a timestamp.
+        time: struct { what: table.TimeChange, is_date: bool, arg: NodeIndex },
         /// Replaces the codes of strings. -1 equals no string.
         map: struct { arg: NodeIndex, codes: []const i32 },
         /// A number, date or boolean for each string. What is not one is NULL, or an error.
@@ -301,11 +301,19 @@ pub const Machine = struct {
                 }
                 return .{ .values = out, .valid = if (node.nullable) valid else null };
             },
-            .date_part => |x| {
+            .time => |x| {
                 const a = m.eval(x.arg, b);
-                switch (x.part) {
-                    inline else => |part| for (out, 0..) |*o, i| {
-                        o.* = @field(table.dateFromDays(a.constant orelse a.values[i]), @tagName(part));
+                switch (x.what) {
+                    inline .part, .count, .truncate => |unit, what| switch (unit) {
+                        inline else => |u| for (out, 0..) |*o, i| {
+                            o.* = table.changeTime(what, u, 0, x.is_date, a.constant orelse a.values[i]);
+                        },
+                    },
+                    .add_months => |months| for (out, 0..) |*o, i| {
+                        o.* = table.changeTime(.add_months, .day, months, x.is_date, a.constant orelse a.values[i]);
+                    },
+                    inline else => |_, what| for (out, 0..) |*o, i| {
+                        o.* = table.changeTime(what, .day, 0, x.is_date, a.constant orelse a.values[i]);
                     },
                 }
                 return .{ .values = out, .valid = a.valid };

@@ -8,7 +8,7 @@
 
 A query that pintaildb refuses is counted, but is not an error. A crash or another result is.
 """
-import argparse, collections, concurrent.futures, csv, io, math, pathlib, random, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures, csv, datetime, io, math, pathlib, random, subprocess, sys, tempfile
 import duckdb
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -198,6 +198,23 @@ SELECT id, (SELECT max(u.q) FROM u WHERE u.a || u.s = t.a || t.s) FROM t
 SELECT id FROM t WHERE a || s NOT IN (SELECT a || s FROM u WHERE a IS NOT NULL AND s IS NOT NULL) AND b > 0
 SELECT id FROM t WHERE id < 9 AND EXISTS (SELECT 1 FROM w WHERE 'k' || w.id || w.id = 'k' || t.id || t.id)
 SELECT id, k FROM w x WHERE id < 9 AND id <= (SELECT max(y.id) FROM w y WHERE y.k || y.id = x.k || x.id)
+SELECT * FROM m
+SELECT id, year(ts), month(ts), day(ts), hour(ts), minute(ts), extract(second FROM ts), extract(milliseconds FROM ts), extract(microseconds FROM ts), quarter(ts), week(ts), dow(ts), isodow(ts), doy(ts), extract(decade FROM ts) FROM m
+SELECT id, year(d), hour(d), quarter(d), week(d), dow(d), doy(d), last_day(d), dayname(d), monthname(ts), epoch(ts), epoch(d), date_part('week', d) FROM m
+SELECT id, date_trunc('year', ts), date_trunc('quarter', ts), date_trunc('month', d), date_trunc('week', ts), date_trunc('day', ts), date_trunc('hour', ts), date_trunc('minute', ts), date_trunc('second', ts), date_trunc('decade', d) FROM m
+SELECT id, ts + INTERVAL 1 DAY, ts - INTERVAL 90 MINUTE, d + INTERVAL 1 MONTH, d - INTERVAL '1 year 2 days', ts + INTERVAL 13 MONTH, d + 3 FROM m
+SELECT id, date_diff('day', d, ts), date_diff('month', d, DATE '2024-02-29'), date_diff('year', ts, TIMESTAMP '2020-01-01 00:00:00'), date_diff('hour', d, ts), date_diff('second', ts, TIMESTAMP '1970-01-01 00:00:01') FROM m
+SELECT count(*) FROM m WHERE ts = d
+SELECT id FROM m WHERE d < TIMESTAMP '2000-05-05 12:00:00' AND ts >= DATE '1970-01-01'
+SELECT id FROM m WHERE ts BETWEEN '2023-01-01' AND '2024-06-01 10:00' OR d = DATE '2024-01-01' + INTERVAL 5 DAY
+SELECT date_trunc('month', ts) AS k, count(*), min(ts), max(ts), count(DISTINCT ts) FROM m GROUP BY k
+SELECT x.id, y.id FROM m x JOIN m y ON x.ts = y.d
+SELECT id, ts::DATE, d::TIMESTAMP, ts::VARCHAR, ts::VARCHAR::TIMESTAMP, TRY_CAST(d::VARCHAR AS TIMESTAMP), coalesce(ts, d) FROM m
+SELECT ts FROM m UNION SELECT d FROM m
+SELECT id, CASE WHEN id % 2 = 0 THEN '2024-01-01' ELSE ts END, CASE WHEN id % 2 = 0 THEN '2024-01-01' ELSE d END FROM m
+SELECT id, strftime(d, '%d.%m.%Y %a %j'), strftime(ts, '%B %y %b %A %%'), strftime(d, '%H:%M') FROM m
+SELECT id, count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 10 DAYS PRECEDING AND INTERVAL 5 HOURS FOLLOWING) FROM m
+SELECT id, ts FROM m ORDER BY ts DESC NULLS LAST, id LIMIT 20
 SELECT count(*), sum(x.id) FROM w x JOIN w y ON x.k = y.k
 SELECT count(*), sum(w.id) FROM w JOIN (SELECT DISTINCT k FROM w WHERE k LIKE '%7') x ON x.k = w.k
 SELECT count(*) FROM w WHERE replace(k, 'k1', 'k') IN (SELECT k FROM w WHERE id < 9000)
@@ -350,6 +367,12 @@ def make_data(folder, seed):
     with open(f"{folder}/w.csv", "w") as f:
         f.writelines(f"{i},k{r.randrange(40_000)}\n" for i in range(60_000))
     script += f"CREATE TABLE w (id INTEGER, k VARCHAR);\nCOPY w FROM '{folder}/w.csv' (HEADER false);\n"
+    with open(f"{folder}/m.csv", "w") as f:
+        for i in range(2_000):
+            day = f"{r.choice([1899, 1969, 1970, 2000, 2023, 2024, 2025])}-{r.randint(1, 12):02}-{r.randint(1, 28):02}"
+            time = r.choice(["", " 00:00:00", f" {r.randint(0, 23):02}:{r.randint(0, 59):02}:{r.randint(0, 59):02}{r.choice(['', '.5', '.123456', '.000001'])}"])
+            f.write(f"{i},{maybe(day + time) or ''},{maybe(day) or ''}\n")
+    script += f"CREATE TABLE m (id INTEGER, ts TIMESTAMP, d DATE);\nCOPY m FROM '{folder}/m.csv' (HEADER false);\n"
     return script
 
 
@@ -360,6 +383,8 @@ def cell(v):
         return "true" if v else "false"
     if isinstance(v, (int, float)) or type(v).__name__ == "Decimal":
         return number(float(v))
+    if isinstance(v, datetime.datetime) and v.microsecond:
+        return str(v).rstrip("0")  # Python writes all 6 digits, both databases only those needed
     return str(v)
 
 

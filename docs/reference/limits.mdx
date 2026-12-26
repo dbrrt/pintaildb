@@ -17,7 +17,7 @@ Each of these gives an error.
 | Expressions | <code>\|\|</code> of several columns in the condition of an outer join, `LIKE ... ESCAPE`, `ILIKE`, `upper` and `lower` with letters outside of ASCII, casts between `BOOLEAN` and numbers, months added to a column, `%` of `DOUBLE`, `//` of decimals |
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
 | Changing data | `UPDATE ... FROM`, `DELETE ... USING`, `RETURNING`, `ALTER TABLE`, transactions |
-| Types | `TIMESTAMP`, `TIME`, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
+| Types | `TIMESTAMPTZ`, `TIME`, `INTERVAL` as a column, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
 | Files | Parquet, JSON, reading a file without `COPY`, and storing a database on disk |
 | Plans | `EXPLAIN` without `ANALYZE`, because the plan is made while the query runs |
 
@@ -34,7 +34,9 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | `1e3` in CSV for an integer column | An error | Reads 1000 |
 | A string compared with a number, `sold = '2'` | An error | Converts the string |
 | Text such as `'2024-1-5'` cast to a date, or `'1_000'` to a number | An error, and `NULL` for `TRY_CAST` | Reads it |
-| A date plus an interval | A `DATE` | A `TIMESTAMP` |
+| Timestamps in text with an offset such as `+02`, or more than 6 digits after the seconds | An error, and `NULL` for `TRY_CAST` | Reads them, and ignores the offset and the other digits |
+| Constant text and a date or timestamp in one `coalesce` or `VALUES` | The text is read as a date or timestamp | An error |
+| Intervals above 100,000 years, and adding intervals to dates further away than that | An error | Works up to year 294246 |
 | A sum or product that needs more than 64 bits | An error | Uses up to 128 bits for `DECIMAL` and for sums |
 | Arithmetic on small integers, such as `INTEGER * INTEGER` | Computes with 64 bits | An error if the result does not fit the type |
 | Names of columns without `AS` | The text you wrote | A normalized form, such as `count_star()` |

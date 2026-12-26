@@ -78,10 +78,19 @@ pub fn writeInteger(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
     switch (t.kind) {
         .varchar, .double => unreachable, // their integers do not say enough
         .boolean => try w.writeAll(if (v != 0) "true" else "false"),
-        .date => {
-            const d = table.dateFromDays(v);
-            if (d.year < 0) try w.writeByte('-');
-            try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @abs(d.year), d.month, d.day });
+        .date => try writeDate(w, v),
+        .timestamp => {
+            const day = @divFloor(v, table.day_micros);
+            const micros: u64 = @intCast(v - day * table.day_micros);
+            try writeDate(w, day);
+            const second = micros / 1_000_000;
+            try w.print(" {d:0>2}:{d:0>2}:{d:0>2}", .{ second / 3600, second / 60 % 60, second % 60 });
+            var fraction = micros % 1_000_000;
+            if (fraction == 0) return;
+            var width: usize = 6;
+            while (fraction % 10 == 0) : (width -= 1) fraction /= 10;
+            try w.writeByte('.');
+            try w.printInt(fraction, 10, .lower, .{ .width = width, .fill = '0' });
         },
         .bigint, .decimal => {
             if (t.scale == 0) {
@@ -96,6 +105,52 @@ pub fn writeInteger(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
         },
     }
 }
+
+fn writeDate(w: *Writer, days: i64) Writer.Error!void {
+    const d = table.dateFromDays(days);
+    if (d.year < 0) try w.writeByte('-');
+    try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @abs(d.year), d.month, d.day });
+}
+
+/// Text for a date or timestamp by a pattern: %Y %y %m %d %H %M %S %f %j %a %A %b %B %%.
+/// Null if the pattern has something else.
+pub fn formatTime(w: *Writer, pattern: []const u8, micros: i64) Writer.Error!?void {
+    const day = @divFloor(micros, table.day_micros);
+    const second: u64 = @intCast(@divFloor(micros - day * table.day_micros, 1_000_000));
+    const d = table.dateFromDays(day);
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] != '%') {
+            try w.writeByte(pattern[i]);
+            continue;
+        }
+        i += 1;
+        if (i == pattern.len) return null;
+        const weekday = weekdays[@intCast(@mod(day + 4, 7))];
+        const month = months[d.month - 1];
+        switch (pattern[i]) {
+            'Y' => try w.print("{d:0>4}", .{@abs(d.year)}),
+            'y' => try w.print("{d:0>2}", .{@as(u64, @intCast(@mod(d.year, 100)))}),
+            'm' => try w.print("{d:0>2}", .{d.month}),
+            'd' => try w.print("{d:0>2}", .{d.day}),
+            'H' => try w.print("{d:0>2}", .{second / 3600}),
+            'M' => try w.print("{d:0>2}", .{second / 60 % 60}),
+            'S' => try w.print("{d:0>2}", .{second % 60}),
+            'f' => try w.print("{d:0>6}", .{@as(u64, @intCast(@mod(micros, 1_000_000)))}),
+            'j' => try w.print("{d:0>3}", .{@as(u64, @intCast(table.changeTime(.doy, .day, 0, true, day)))}),
+            'a' => try w.writeAll(weekday[0..3]),
+            'A' => try w.writeAll(weekday),
+            'b' => try w.writeAll(month[0..3]),
+            'B' => try w.writeAll(month),
+            '%' => try w.writeByte('%'),
+            else => return null,
+        }
+    }
+    return {};
+}
+
+pub const weekdays = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+pub const months = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
 
 /// The shortest text that gives the same number, written like in DuckDB: 2.0, 0.001, 1e+16.
 pub fn writeDouble(w: *Writer, v: f64) Writer.Error!void {

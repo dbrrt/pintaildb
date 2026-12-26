@@ -18,7 +18,8 @@ pub const Expr = union(enum) {
     double: f64,
     date: i64,
     string: []const u8,
-    interval: struct { months: i64, days: i64 },
+    timestamp: i64,
+    interval: struct { months: i64, days: i64, micros: i64 = 0 },
     binary: struct { op: BinaryOp, left: *const Expr, right: *const Expr },
     not: *const Expr,
     is_null: *const Expr,
@@ -301,12 +302,13 @@ pub const Parser = struct {
 
     fn typeName(p: *Parser) Error!table.Type {
         const simple = .{
-            .{ "bigint", .bigint, 64 },   .{ "int", .bigint, 32 },     .{ "integer", .bigint, 32 },
-            .{ "smallint", .bigint, 16 }, .{ "tinyint", .bigint, 8 },  .{ "date", .date, 64 },
-            .{ "varchar", .varchar, 64 }, .{ "text", .varchar, 64 },   .{ "boolean", .boolean, 64 },
-            .{ "double", .double, 64 },   .{ "string", .varchar, 64 }, .{ "bool", .boolean, 64 },
-            .{ "int8", .bigint, 64 },     .{ "int4", .bigint, 32 },    .{ "int2", .bigint, 16 },
-            .{ "long", .bigint, 64 },     .{ "float8", .double, 64 },
+            .{ "bigint", .bigint, 64 },       .{ "int", .bigint, 32 },         .{ "integer", .bigint, 32 },
+            .{ "smallint", .bigint, 16 },     .{ "tinyint", .bigint, 8 },      .{ "date", .date, 64 },
+            .{ "timestamp", .timestamp, 64 }, .{ "datetime", .timestamp, 64 }, .{ "varchar", .varchar, 64 },
+            .{ "text", .varchar, 64 },        .{ "boolean", .boolean, 64 },    .{ "double", .double, 64 },
+            .{ "string", .varchar, 64 },      .{ "bool", .boolean, 64 },       .{ "int8", .bigint, 64 },
+            .{ "int4", .bigint, 32 },         .{ "int2", .bigint, 16 },        .{ "long", .bigint, 64 },
+            .{ "float8", .double, 64 },
         };
         inline for (simple) |t| if (try p.accept(t[0])) {
             if (t[1] == .varchar and try p.accept("(")) { // the length means nothing, as in DuckDB
@@ -803,6 +805,10 @@ pub const Parser = struct {
                 if (try p.accept("false")) return p.new(.{ .boolean = false });
                 const name = try p.identifier();
                 if (p.token.tag == .string and std.ascii.eqlIgnoreCase(name, "date")) return p.date(try p.string());
+                if (p.token.tag == .string and std.ascii.eqlIgnoreCase(name, "timestamp")) {
+                    const text = try p.string();
+                    return p.new(.{ .timestamp = table.parseTimestamp(text) orelse return p.diag.fail("'{s}' is not a timestamp", .{text}) });
+                }
                 if (std.ascii.eqlIgnoreCase(name, "interval") and (p.token.tag == .string or p.token.tag == .number)) return p.interval();
                 if (!try p.accept("(")) return p.columnOf(name);
                 const e = try p.call(name);
@@ -921,19 +927,39 @@ pub const Parser = struct {
             break :text t;
         };
         var parts = std.mem.tokenizeScalar(u8, text, ' ');
-        const n = std.fmt.parseInt(i32, parts.next() orelse "", 10) catch
-            return p.diag.fail("the interval '{s}' is not supported", .{text});
-        var unit = parts.next() orelse unit: {
-            if (p.token.tag != .word) return p.unexpected("DAY, MONTH or YEAR");
-            const word = p.token.text;
-            try p.advance();
-            break :unit word;
-        };
-        if (std.ascii.endsWithIgnoreCase(unit, "s")) unit.len -= 1;
-        const units = .{ .{ "day", 0, 1 }, .{ "week", 0, 7 }, .{ "month", 1, 0 }, .{ "year", 12, 0 } };
-        inline for (units) |u| if (std.ascii.eqlIgnoreCase(unit, u[0]))
-            return p.new(.{ .interval = .{ .months = @as(i64, n) * u[1], .days = @as(i64, n) * u[2] } });
-        return p.diag.fail("intervals of {s} are not supported yet", .{unit});
+        var result: @FieldType(Expr, "interval") = .{ .months = 0, .days = 0 };
+        var number = parts.next();
+        if (number == null) return p.diag.fail("the interval '{s}' is not supported", .{text});
+        while (number) |word| : (number = parts.next()) {
+            const n: i64 = std.fmt.parseInt(i32, word, 10) catch
+                return p.diag.fail("the interval '{s}' is not supported", .{text});
+            var unit = parts.next() orelse unit: {
+                if (p.token.tag != .word) return p.unexpected("a unit such as DAY or MONTH");
+                const name = p.token.text;
+                try p.advance();
+                break :unit name;
+            };
+            if (std.ascii.endsWithIgnoreCase(unit, "s")) unit.len -= 1;
+            const u = unitOf(unit) orelse return p.diag.fail("intervals of {s} are not supported yet", .{unit});
+            switch (u) {
+                .day => result.days += n,
+                .week => result.days += n * 7,
+                .month => result.months += n,
+                .quarter => result.months += n * 3,
+                .year => result.months += n * 12,
+                .decade => result.months += n * 120,
+                else => result.micros += n * u.micros().?,
+            }
+        }
+        const micros = @as(i128, result.days) * table.day_micros + result.micros;
+        if (@abs(micros) > table.max_days * table.day_micros or @abs(result.months) > 1_200_000)
+            return p.diag.fail("an interval goes up to 100000 years", .{});
+        return p.new(.{ .interval = result });
+    }
+
+    fn unitOf(name: []const u8) ?table.TimeUnit {
+        for (std.enums.values(table.TimeUnit)) |u| if (std.ascii.eqlIgnoreCase(name, @tagName(u))) return u;
+        return null;
     }
 
     fn case(p: *Parser) Error!*const Expr {

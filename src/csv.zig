@@ -318,9 +318,11 @@ const Worker = struct {
                 }
                 value = last.code;
             },
-            .boolean, .double => {
+            .boolean, .double, .timestamp => {
                 while (text[i] != '\n' and text[i] != delimiter and text[i] != '\r') i += 1;
-                value = if (t.kind == .boolean)
+                value = if (t.kind == .timestamp)
+                    table.parseTimestamp(text[start..i]) orelse return error.BadValue
+                else if (t.kind == .boolean)
                     parseBoolean(text[start..i]) orelse return error.BadValue
                 else
                     @bitCast((std.fmt.parseFloat(f64, text[start..i]) catch return error.BadValue) + 0.0);

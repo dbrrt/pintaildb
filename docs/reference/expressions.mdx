@@ -12,6 +12,7 @@ icon: sigma
 | `1.5e3` | A `DOUBLE` |
 | `'Bern'`, `'it''s'` | A string. A quote inside is doubled |
 | `DATE '2026-01-31'` | A date |
+| `TIMESTAMP '2026-01-31 12:30:00'` | A date with a time |
 | `TRUE`, `FALSE`, `NULL` | As they say |
 
 A name that contains spaces or is a keyword goes in double quotes: `"order"`. A comment starts with `--`, or stands between `/*` and `*/`.
@@ -25,8 +26,8 @@ A name that contains spaces or is a keyword goes in double quotes: `"order"`. A 
 | `a // b`, `a % b` | Whole numbers, for the whole part of a division and what is left. `%` takes decimals too. Division by 0 gives `NULL` |
 | `day + 7`, `day - 7` | A date and a whole number of days. The date comes first |
 | `day - other_day` | Two dates, for the days between them |
-| `day + INTERVAL 1 DAY` | A date and an interval in days or weeks |
-| `DATE '2026-01-31' + INTERVAL 1 MONTH` | The same in months or years, only for a constant date. This one gives 2026-02-28 |
+| `day + INTERVAL 1 DAY` | A date or timestamp and an interval, from microseconds to decades. The result is a timestamp |
+| `DATE '2026-01-31' + INTERVAL 1 MONTH` | A shorter month gives its last day. This one gives 2026-02-28 00:00:00 |
 
 Integers and decimals are computed exactly with 64 bits. A value that does not fit stops the query with `a value does not fit in 64 bits`.
 
@@ -46,7 +47,7 @@ Integers and decimals are computed exactly with 64 bits. A value that does not f
 
 `BETWEEN`, `IN` and `LIKE` can have `NOT` in front. A comparison with `NULL` is neither true nor false, so `WHERE` drops the row.
 
-A string next to a date is read as a date: `day = '2026-01-31'`.
+A string next to a date or timestamp is read as one: `day = '2026-01-31'`.
 
 ## Functions
 
@@ -56,7 +57,11 @@ A string next to a date is read as a date: `day = '2026-01-31'`.
 | `coalesce(a, b, ...)` | The first value that is not `NULL` |
 | `CAST(x AS type)`, `x::type` | The value as another type, such as text as a number or a date as text |
 | `TRY_CAST(x AS type)` | The same, but `NULL` where `CAST` is an error |
-| `extract(year FROM day)`, `year(day)` | The year of a date. `month` and `day` work the same way |
+| `extract(year FROM t)`, `year(t)`, `date_part('year', t)` | A part of a date or timestamp: `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `dow`, `isodow`, `doy` or `epoch` |
+| `date_trunc('month', t)` | The start of the month, or of another unit, as a timestamp |
+| `date_diff('day', a, b)` | How many times a new day, or another unit, starts between `a` and `b`. Not for weeks yet |
+| `last_day(t)`, `dayname(t)`, `monthname(t)` | The last day of the month, and names in English |
+| `strftime(t, '%d.%m.%Y')` | Text by a pattern of `%Y %y %m %d %H %M %S %f %j %a %A %b %B %%`. For columns of timestamps only without the time |
 | <code>a \|\| b</code> | Both as one text. Numbers and dates are written as text. `NULL` if one of them is |
 | `concat(a, b, ...)` | The same, but `NULL` counts as nothing |
 | `substring(x, 1, 2)`, `substring(x FROM 1 FOR 2)` | Part of a string, counted in characters from 1, or from the end if the start is negative. `substr` is the same |
@@ -74,7 +79,7 @@ The numbers and the strings to look for must be constants.
 | `abs(x)`, `round(x)`, `round(x, 2)` | For integers and decimals, not for `DOUBLE` |
 | `nullif(a, b)`, `if(a, b, c)` | `NULL` if `a` equals `b`, otherwise `a`; and `b` or `c`, depending on the condition `a` |
 
-A cast to fewer decimals rounds half away from zero, and a `DOUBLE` halfway between two integers becomes the even one. A value that does not fit in the new type, or text that is not a value of it, stops the query with an error. Dates in text are written `YYYY-MM-DD`.
+A cast to fewer decimals rounds half away from zero, and a `DOUBLE` halfway between two integers becomes the even one. A value that does not fit in the new type, or text that is not a value of it, stops the query with an error. Dates in text are written `YYYY-MM-DD`, and timestamps `YYYY-MM-DD HH:MM:SS`, where the seconds or the whole time can be left out.
 
 ## Aggregates
 
@@ -84,7 +89,7 @@ A cast to fewer decimals rounds half away from zero, and a `DOUBLE` halfway betw
 | `count(x)` | Anything | The number of rows where `x` is not `NULL` |
 | `sum(x)` | Numbers | An exact sum with the decimals of `x`. A `DOUBLE` for a `DOUBLE` |
 | `avg(x)` | Numbers | A `DOUBLE` |
-| `min(x)`, `max(x)` | Numbers, dates, strings | The type of `x` |
+| `min(x)`, `max(x)` | Numbers, dates, timestamps, strings | The type of `x` |
 
 All of them skip `NULL`. When there is nothing left, `count` is 0 and the others are `NULL`.
 

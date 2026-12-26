@@ -492,6 +492,15 @@ test "text" {
     try expectScript("SELECT substring('hällo', -4, 2) AS a, substring('hello', 0, 2) AS b, left('hällo', -1) AS c, right('hällo', 4) AS d, replace('abcab', 'ab', 'x') AS e, strpos('hällo', 'l') AS f, contains('abc', 'bc') AS g", "a,b,c,d,e,f,g\näl,h,häll,ällo,xcx,3,true\n");
 }
 
+test "timestamps" {
+    try expectScript("CREATE TABLE t (a TIMESTAMP); INSERT INTO t VALUES ('2024-02-29 23:59:59.25'), (TIMESTAMP '1969-12-31 12:00:00'), (DATE '2024-01-01'), (NULL); SELECT a, a + INTERVAL 12 MONTH AS b, date_trunc('week', a) AS c, a::DATE AS d, hour(a) AS h FROM t", "a,b,c,d,h\n2024-02-29 23:59:59.25,2025-02-28 23:59:59.25,2024-02-26 00:00:00,2024-02-29,23\n1969-12-31 12:00:00,1970-12-31 12:00:00,1969-12-29 00:00:00,1969-12-31,12\n2024-01-01 00:00:00,2025-01-01 00:00:00,2024-01-01 00:00:00,2024-01-01,0\nNULL,NULL,NULL,NULL,NULL\n");
+    try expectScript("SELECT TIMESTAMP '2024-01-01 25:00:00' AS a", "'2024-01-01 25:00:00' is not a timestamp");
+    try expectScript("SELECT DATE '9999-12-31' + INTERVAL 300000 YEAR AS a", "an interval goes up to 100000 years");
+    try expectScript("SELECT TIMESTAMP '2024-01-01 00:00:00' + INTERVAL 2000000000 DAY AS a", "an interval goes up to 100000 years");
+    try expectScript("SELECT DATE '2024-01-01' + 40000000 + INTERVAL 1 DAY AS a", "a date or timestamp is out of range");
+    try expectScript("SELECT strftime(TIMESTAMP '2024-05-07 03:04:05', '%Y/%m/%d %H:%M:%S') AS a, date_diff('month', DATE '2024-05-31', DATE '2024-06-01') AS b", "a,b\n2024/05/07 03:04:05,1\n");
+}
+
 test "joins" {
     try expectJoin("SELECT id, q FROM t JOIN u ON t.a = u.a ORDER BY id, q", "id,q\n1,1.50\n2,2.25\n2,NULL\n4,2.25\n4,NULL\n");
     try expectJoin("SELECT id, u.s FROM t LEFT JOIN u ON t.a = u.a AND q > 1 ORDER BY id", "id,s\n1,x\n2,x\n3,NULL\n4,x\n5,NULL\n");

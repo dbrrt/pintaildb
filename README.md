@@ -40,7 +40,7 @@ Basel,1,2.25
 
 ## What works
 
-- `CREATE TABLE` with integer types, `DECIMAL` up to 18 digits, `DOUBLE`, `BOOLEAN`, `DATE` and `VARCHAR`, with `NULL` and `NOT NULL`
+- `CREATE TABLE` with integer types, `DECIMAL` up to 18 digits, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `VARCHAR`, with `NULL` and `NOT NULL`
 - `COPY ... FROM` a CSV file, with `HEADER` and `DELIMITER`, and quoted fields
 - `SELECT` with inner, left, right and full joins, subqueries (`IN`, `EXISTS`, scalar and correlated ones), `WITH`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `UNION`, `INTERSECT` and `EXCEPT`
 - Window functions with frames, named windows, and `QUALIFY`
@@ -49,7 +49,7 @@ Basel,1,2.25
 - `EXPLAIN ANALYZE`, `SHOW TABLES` and `DESCRIBE`
 - `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `TRY_CAST`, `||`, `replace`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `extract`, and the aggregates `count`, `sum`, `avg`, `min` and `max`
 
-Not yet: transactions, timestamps, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
+Not yet: transactions, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
 
 ## Use it from Zig
 

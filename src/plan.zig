@@ -221,6 +221,7 @@ pub const Engine = struct {
         if (Block.isNumber(x) and Block.isNumber(y)) return .{ .kind = if (x.scale + y.scale > 0) .decimal else .bigint, .scale = @max(x.scale, y.scale) };
         if ((x.kind == .double and Block.isNumber(y)) or (y.kind == .double and Block.isNumber(x))) return .{ .kind = .double };
         if (x.kind == y.kind) return x;
+        if ((x.kind == .date and y.kind == .timestamp) or (x.kind == .timestamp and y.kind == .date)) return .{ .kind = .timestamp };
         return e.diag.fail("{s} and {s} have no common type", .{ @tagName(x.kind), @tagName(y.kind) });
     }
 
@@ -429,7 +430,7 @@ const Grouping = struct {
 /// Calls `f` for the parts of an expression, but not for subqueries.
 fn walk(e: *const Expr, context: anytype, comptime f: fn (@TypeOf(context), *const Expr) Error!void) Error!void {
     switch (e.*) {
-        .column, .place, .null, .boolean, .number, .double, .date, .string, .interval, .exists, .scalar => {},
+        .column, .place, .null, .boolean, .number, .double, .date, .timestamp, .string, .interval, .exists, .scalar => {},
         .binary => |x| {
             try f(context, x.left);
             try f(context, x.right);
@@ -790,7 +791,7 @@ const Block = struct {
             .constant, .null => 0,
             inline .arith, .float, .divide, .compare => |x| b.uses(x.left) | b.uses(x.right),
             .both, .either => |x| b.uses(x.left) | b.uses(x.right),
-            inline .to_double, .round, .date_part, .map, .parse, .limit, .from_double, .lookup => |x| b.uses(x.arg),
+            inline .to_double, .round, .time, .map, .parse, .limit, .from_double, .lookup => |x| b.uses(x.arg),
             .case => |x| {
                 var set = b.uses(x.otherwise);
                 for (x.branches) |branch| set |= b.uses(branch.condition) | b.uses(branch.value);
@@ -863,8 +864,9 @@ const Block = struct {
             .number => |n| return b.constantNode(.{ .kind = if (n.scale == 0) .bigint else .decimal, .scale = n.scale }, n.value),
             .double => |v| return b.constantNode(.{ .kind = .double }, @bitCast(v + 0.0)),
             .date => |days| return b.constantNode(.{ .kind = .date }, days),
+            .timestamp => |micros| return b.constantNode(.{ .kind = .timestamp }, micros),
             .string => |text| return b.textNode(text),
-            .interval => return b.fail("an interval can only be added to a date", .{}),
+            .interval => return b.fail("an interval can only be added to a date or timestamp", .{}),
             .aggregate => return b.fail("an aggregate is not allowed here", .{}),
             .window => |x| return b.windowFunction(x.func, x.args, x.over),
             .binary => |x| return b.bindBinary(x.op, x.left, x.right),
@@ -910,7 +912,7 @@ const Block = struct {
     fn bindGrouped(b: *Block, g: *Grouping, e: *const Expr) Error!?NodeIndex {
         switch (e.*) {
             .aggregate => return try b.columnNode(0, g.keys.items.len + try g.aggregate(e)),
-            .null, .boolean, .number, .double, .date, .string, .interval, .scalar, .exists, .in_query, .window => return null,
+            .null, .boolean, .number, .double, .date, .timestamp, .string, .interval, .scalar, .exists, .in_query, .window => return null,
             .column => |c| if (try g.block.resolve(c) == null) {
                 if (c.table == null) if (namedItem(g.items, c.name)) |item| if (!sql.equal(item, e)) return try b.bind(item);
                 return b.fail("there is no column {s}", .{c.name});
@@ -974,6 +976,21 @@ const Block = struct {
                 pair[1].* = try b.constantNode(.{ .kind = .date }, table.parseDate(text) orelse return b.fail("'{s}' is not a date", .{text}));
                 return;
             };
+            if (b.at(pair[0].*).type.kind == .timestamp) {
+                if (b.textOf(pair[1].*)) |text| {
+                    pair[1].* = try b.constantNode(.{ .kind = .timestamp }, table.parseTimestamp(text) orelse return b.fail("'{s}' is not a timestamp", .{text}));
+                    return;
+                }
+                if (b.at(pair[1].*).type.kind == .date) {
+                    // Dates stay as they are if they are compared with a midnight.
+                    if (b.constantOf(pair[0].*)) |v| if (@mod(v, table.day_micros) == 0) {
+                        pair[0].* = try b.constantNode(.{ .kind = .date }, @divExact(v, table.day_micros));
+                        return;
+                    };
+                    pair[1].* = try b.time(pair[1].*, .to_timestamp);
+                    return;
+                }
+            }
         }
         if (l.type.kind == .double or r.type.kind == .double) {
             left.* = try b.toDouble(left.*);
@@ -1269,6 +1286,8 @@ const Block = struct {
             .mul => .mul,
         }, try b.toDouble(left), try b.toDouble(right));
         var result: Type = .{ .kind = .bigint };
+        if (l.kind == .timestamp and r.kind == .timestamp and op == .sub)
+            return b.fail("the difference of timestamps is an INTERVAL, which is not supported yet. date_diff('second', a, b) works", .{});
         if (l.kind == .date and op != .mul and (r.kind == .bigint or (r.kind == .date and op == .sub))) {
             result.kind = if (r.kind == .date) .bigint else .date;
         } else if (!isNumber(l) or !isNumber(r)) {
@@ -1310,22 +1329,168 @@ const Block = struct {
         });
     }
 
-    /// Adds an interval to a date. The result stays a date.
-    fn shift(b: *Block, date: NodeIndex, by: @FieldType(Expr, "interval"), minus: bool) Error!NodeIndex {
+    /// Adds an interval to a date or timestamp. The result is a timestamp.
+    fn shift(b: *Block, arg: NodeIndex, by: @FieldType(Expr, "interval"), minus: bool) Error!NodeIndex {
         const sign: i64 = if (minus) -1 else 1;
-        if (b.at(date).type.kind != .date) return b.fail("an interval can only be added to a date", .{});
-        if (by.months == 0) return b.arith(.add, date, try b.constantNode(.{ .kind = .bigint }, sign * by.days));
-        const days = b.constantOf(date) orelse return b.fail("adding months to a column is not supported yet", .{});
-        const d = table.dateFromDays(days);
-        const months = d.year * 12 + d.month - 1 + sign * by.months;
-        const year = @divFloor(months, 12);
-        if (year < 1 or year > 9999) return b.fail("the date is out of range", .{});
-        var buffer: [16]u8 = undefined;
-        var day: u8 = d.day;
-        while (true) : (day -= 1) { // the 31st becomes the last day of a shorter month
-            const text = std.fmt.bufPrint(&buffer, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u64, @intCast(year)), @as(u64, @intCast(@mod(months, 12) + 1)), day }) catch unreachable;
-            if (table.parseDate(text)) |shifted| return b.constantNode(.{ .kind = .date }, shifted);
+        const kind = b.at(arg).type.kind;
+        if (b.at(arg).op == .null) return b.nullNode(.{ .kind = .timestamp });
+        if (kind != .date and kind != .timestamp) return b.fail("an interval can only be added to a date or timestamp", .{});
+        const from = if (by.months != 0) try b.time(arg, .{ .add_months = sign * by.months }) else try b.time(arg, .to_timestamp);
+        const micros = sign * (by.days * table.day_micros + by.micros);
+        if (micros == 0) return from;
+        const n = b.at(from);
+        const min = std.math.add(i64, n.min, micros) catch return b.fail("the timestamp is out of range", .{});
+        const max = std.math.add(i64, n.max, micros) catch return b.fail("the timestamp is out of range", .{});
+        if (b.constantOf(from) != null) return b.constantNode(.{ .kind = .timestamp }, min);
+        return b.add(.{
+            .type = .{ .kind = .timestamp },
+            .op = .{ .arith = .{ .op = .add, .left = from, .right = try b.constantNode(.{ .kind = .bigint }, micros), .checked = false } },
+            .min = min,
+            .max = max,
+            .nullable = n.nullable,
+            .can_fail = n.can_fail,
+        });
+    }
+
+    /// Something from a date or timestamp.
+    fn time(b: *Block, arg: NodeIndex, what: table.TimeChange) Error!NodeIndex {
+        const n = b.at(arg);
+        const kind: table.Kind = switch (what) {
+            .part, .dow, .isodow, .doy, .count => .bigint,
+            .truncate, .add_months, .to_timestamp => .timestamp,
+            .to_date, .last_day => .date,
+        };
+        if (n.op == .null) return b.nullNode(.{ .kind = kind });
+        if (n.type.kind == .varchar) if (b.textOf(arg)) |text|
+            return b.time(try b.constantNode(.{ .kind = .timestamp }, table.parseTimestamp(text) orelse return b.fail("'{s}' is not a timestamp", .{text})), what);
+        if (n.type.kind != .date and n.type.kind != .timestamp) return b.fail("{s} is not a date or timestamp", .{@tagName(n.type.kind)});
+        if (n.type.kind == kind and (what == .to_date or what == .to_timestamp)) return arg;
+        const is_date = n.type.kind == .date;
+        const limit: i64 = if (is_date) table.max_days else table.max_days * table.day_micros;
+        // An empty input has a smallest value above its largest.
+        if (n.min <= n.max and (n.min < -limit or n.max > limit)) return b.fail("a date or timestamp is out of range", .{});
+        if (n.min > n.max) return b.nullNode(.{ .kind = kind });
+        const Range = struct { i64, i64 };
+        const min, const max = switch (what) {
+            .dow => Range{ 0, 6 },
+            .isodow => Range{ 1, 7 },
+            .doy => Range{ 1, 366 },
+            .part => |unit| switch (unit) {
+                .microsecond => Range{ 0, 59_999_999 },
+                .millisecond => Range{ 0, 59_999 },
+                .second, .minute => Range{ 0, 59 },
+                .hour => Range{ 0, 23 },
+                .day => Range{ 1, 31 },
+                .week => Range{ 1, 53 },
+                .month => Range{ 1, 12 },
+                .quarter => Range{ 1, 4 },
+                .year, .decade => Range{ changeOne(what, is_date, n.min), changeOne(what, is_date, n.max) },
+            },
+            // The others keep the order.
+            else => Range{ changeOne(what, is_date, n.min), changeOne(what, is_date, n.max) },
+        };
+        if (b.constantOf(arg)) |v| return b.constantNode(.{ .kind = kind }, changeOne(what, is_date, v));
+        return b.add(.{
+            .type = .{ .kind = kind },
+            .op = .{ .time = .{ .what = what, .is_date = is_date, .arg = arg } },
+            .min = min,
+            .max = max,
+            .nullable = n.nullable,
+            .can_fail = n.can_fail,
+        });
+    }
+
+    fn changeOne(what: table.TimeChange, is_date: bool, v: i64) i64 {
+        return switch (what) {
+            inline .part, .count, .truncate => |unit, tag| table.changeTime(tag, unit, 0, is_date, v),
+            .add_months => |n| table.changeTime(.add_months, .day, n, is_date, v),
+            inline else => |_, tag| table.changeTime(tag, .day, 0, is_date, v),
+        };
+    }
+
+    /// Functions such as year(x) and dow(x), also as extract(year FROM x). Null if it is none.
+    fn timePart(b: *Block, name: []const u8, arg_expr: *const Expr) Error!?NodeIndex {
+        const is = std.ascii.eqlIgnoreCase;
+        const what: table.TimeChange = what: {
+            for (std.enums.values(table.TimeUnit)) |unit| {
+                const word = @tagName(unit);
+                if (is(name, word) or (name.len == word.len + 1 and is(name[0..word.len], word) and (name[word.len] | 0x20) == 's')) break :what .{ .part = unit };
+            }
+            if (is(name, "dow") or is(name, "dayofweek") or is(name, "weekday")) break :what .dow;
+            if (is(name, "isodow")) break :what .isodow;
+            if (is(name, "doy") or is(name, "dayofyear")) break :what .doy;
+            if (is(name, "weekofyear")) break :what .{ .part = .week };
+            if (is(name, "dayofmonth")) break :what .{ .part = .day };
+            if (is(name, "last_day")) break :what .last_day;
+            if (is(name, "epoch")) break :what .to_timestamp;
+            if (is(name, "dayname") or is(name, "monthname")) {
+                const names: []const []const u8 = if (is(name, "dayname")) &write.weekdays else &write.months;
+                const arg = try b.time(try b.value(arg_expr), if (is(name, "dayname")) .dow else .{ .part = .month });
+                return try b.nameOf(arg, names, if (is(name, "dayname")) 0 else 1);
+            }
+            return null;
+        };
+        const result = try b.time(try b.value(arg_expr), what);
+        if (!is(name, "epoch")) return result;
+        // Microseconds are seconds with 6 decimals.
+        if (b.at(result).op == .null) return try b.nullNode(.{ .kind = .double });
+        if (b.constantOf(result)) |v| return try b.toDouble(try b.constantNode(.{ .kind = .decimal, .scale = 6 }, v));
+        const n = b.at(result);
+        return try b.add(.{ .type = .{ .kind = .double }, .op = .{ .to_double = .{ .arg = result, .scale = 6 } }, .nullable = n.nullable, .can_fail = n.can_fail });
+    }
+
+    /// One of some names for each integer from `first` on.
+    fn nameOf(b: *Block, arg: NodeIndex, names: []const []const u8, first: i64) Error!NodeIndex {
+        const n = b.at(arg);
+        if (n.op == .null) return b.nullNode(.{ .kind = .varchar });
+        if (b.constantOf(arg)) |v| return b.textNode(names[@intCast(v - first)]);
+        const codes = try b.e.arena.alloc(i32, names.len + @as(usize, @intCast(first)));
+        for (codes, 0..) |*c, i| c.* = @intCast(i -| @as(usize, @intCast(first)));
+        const strings = try b.e.arena.create(Strings);
+        strings.* = .{ .items = names };
+        return b.add(.{ .type = .{ .kind = .varchar }, .op = .{ .map = .{ .arg = arg, .codes = codes } }, .min = 0, .max = @intCast(names.len - 1), .nullable = n.nullable, .can_fail = n.can_fail, .strings = strings });
+    }
+
+    /// Text for a date by a pattern. Each day in the range of the values gets its text once.
+    fn formatTime(b: *Block, arg_in: NodeIndex, pattern: []const u8) Error!NodeIndex {
+        const arena = b.e.arena;
+        if (b.at(arg_in).op == .null) return b.nullNode(.{ .kind = .varchar });
+        const with_time = for ([_][]const u8{ "%H", "%M", "%S", "%f" }) |p| {
+            if (std.mem.find(u8, pattern, p) != null) break true;
+        } else false;
+        if (b.constantOf(arg_in) == null and with_time and b.at(arg_in).type.kind == .timestamp) return b.fail("strftime with a time is not supported for columns yet", .{});
+        const arg = try b.time(arg_in, if (with_time) .to_timestamp else .to_date);
+        const n = b.at(arg);
+        const unit: i64 = if (n.type.kind == .date) table.day_micros else 1;
+        const first = b.constantOf(arg) orelse n.min;
+        const count = if (b.constantOf(arg) != null) 1 else @divFloor(n.max - n.min, @divExact(table.day_micros, unit)) + 1;
+        if (count > 1 << 20) return b.fail("strftime supports only dates within 2800 years yet", .{});
+        const items = try arena.alloc([]const u8, @intCast(count));
+        for (items, 0..) |*item, i| {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            const step = @as(i64, @intCast(i)) * table.day_micros;
+            const ok = write.formatTime(&out.writer, pattern, first * unit + step) catch return error.OutOfMemory;
+            if (ok == null) return b.fail("the pattern '{s}' of strftime is not supported yet", .{pattern});
+            item.* = out.written();
         }
+        if (b.constantOf(arg) != null) return b.textNode(items[0]);
+        const day = try b.time(arg, .to_date);
+        const offset = try b.arith(.sub, day, try b.constantNode(.{ .kind = .date }, b.at(day).min));
+        const strings = try arena.create(Strings);
+        var all: table.Dictionary = .empty;
+        const codes = try arena.alloc(i32, items.len);
+        for (codes, items) |*code, item| code.* = @intCast((try all.getOrPut(arena, item)).index);
+        strings.* = .{ .items = all.keys() };
+        return b.add(.{ .type = .{ .kind = .varchar }, .op = .{ .map = .{ .arg = offset, .codes = codes } }, .min = 0, .max = @intCast(all.count() - 1), .nullable = n.nullable, .can_fail = n.can_fail, .strings = strings });
+    }
+
+    fn unitNamed(b: *Block, e: *const Expr) Error!table.TimeUnit {
+        const text = b.textOf(try b.value(e)) orelse return b.fail("the unit of time must be a constant string", .{});
+        for (std.enums.values(table.TimeUnit)) |u| {
+            const word = @tagName(u);
+            if (std.ascii.eqlIgnoreCase(text, word) or (text.len == word.len + 1 and std.ascii.startsWithIgnoreCase(text, word) and (text[word.len] | 0x20) == 's')) return u;
+        }
+        return b.fail("the unit of time '{s}' is not supported", .{text});
     }
 
     fn cast(b: *Block, arg: NodeIndex, to: Type) Error!NodeIndex {
@@ -1359,6 +1524,8 @@ const Block = struct {
         if (to.kind == .double and isNumber(n.type)) return b.toDouble(arg);
         if (to.kind == .date) if (b.textOf(arg)) |text|
             return b.constantNode(.{ .kind = .date }, table.parseDate(text) orelse return b.fail("'{s}' is not a date", .{text}));
+        if (to.kind == .timestamp and n.type.kind == .date) return b.time(arg, .to_timestamp);
+        if (to.kind == .date and n.type.kind == .timestamp) return b.time(arg, .to_date);
         if (isNumber(to) and isNumber(n.type)) {
             var result = arg;
             if (to.scale >= n.type.scale) {
@@ -1398,6 +1565,17 @@ const Block = struct {
     fn case(b: *Block, conditions: []const NodeIndex, values: []NodeIndex) Error!NodeIndex {
         const arena = b.e.arena;
 
+        // Constant strings next to dates or timestamps are such values too.
+        const moment: ?table.Kind = for ([_]table.Kind{ .timestamp, .date }) |kind| {
+            const found = for (values) |v| {
+                if (b.at(v).type.kind == kind and b.at(v).op != .null) break true;
+            } else false;
+            if (found) break kind;
+        } else null;
+        if (moment) |kind| for (values) |*v| if (b.at(v.*).op != .null) if (b.textOf(v.*)) |text| {
+            v.* = try b.castTo(try b.textNode(text), .{ .kind = kind }, true);
+        };
+
         // All values get the same type.
         var common: ?Type = null;
         for (values) |v| {
@@ -1411,6 +1589,8 @@ const Block = struct {
                 if (n.type.scale > t.scale) common = n.type;
             } else if ((t.kind == .double and isNumber(n.type)) or (n.type.kind == .double and isNumber(t))) {
                 common = .{ .kind = .double };
+            } else if ((t.kind == .date and n.type.kind == .timestamp) or (t.kind == .timestamp and n.type.kind == .date)) {
+                common = .{ .kind = .timestamp };
             } else if (t.kind != n.type.kind)
                 return b.fail("a CASE cannot give {s} and {s}", .{ @tagName(t.kind), @tagName(n.type.kind) });
         }
@@ -1438,6 +1618,8 @@ const Block = struct {
                 v.* = try b.nullNode(t);
             } else if (t.kind == .double) {
                 v.* = try b.toDouble(v.*);
+            } else if (t.kind == .timestamp) {
+                if (b.at(v.*).type.kind == .date) v.* = try b.time(v.*, .to_timestamp);
             } else if (isNumber(t)) v.* = try b.rescale(v.*, t.scale);
             const n = b.at(v.*);
             node.nullable = node.nullable or n.nullable;
@@ -1468,26 +1650,22 @@ const Block = struct {
 
     fn call(b: *Block, name: []const u8, args: []const *const Expr) Error!NodeIndex {
         const is = std.ascii.eqlIgnoreCase;
-        inline for (.{ .year, .month, .day }) |part| if (is(name, @tagName(part))) {
-            if (args.len != 1) return b.fail("{s} needs one argument", .{name});
-            const arg = try b.value(args[0]);
-            const n = b.at(arg);
-            if (n.op == .null) return b.nullNode(.{ .kind = .bigint });
-            if (n.type.kind != .date) return b.fail("{s} needs a date", .{name});
-            return b.add(.{
-                .type = .{ .kind = .bigint },
-                .op = .{ .date_part = .{ .part = part, .arg = arg } },
-                .min = if (part == .year) table.dateFromDays(n.min).year else 1,
-                .max = switch (part) {
-                    .year => table.dateFromDays(n.max).year,
-                    .month => 12,
-                    .day => 31,
-                    else => unreachable,
-                },
-                .nullable = n.nullable,
-                .can_fail = n.can_fail,
-            });
-        };
+        if (args.len == 1) if (try b.timePart(name, args[0])) |node| return node;
+        if (args.len == 2 and (is(name, "date_part") or is(name, "datepart"))) {
+            const part = b.textOf(try b.value(args[0])) orelse return b.fail("the part of a date must be a constant string", .{});
+            return try b.timePart(part, args[1]) orelse b.fail("the part '{s}' of a date is not supported", .{part});
+        }
+        if (args.len == 2 and (is(name, "date_trunc") or is(name, "datetrunc")))
+            return b.time(try b.value(args[1]), .{ .truncate = try b.unitNamed(args[0]) });
+        if (args.len == 3 and (is(name, "date_diff") or is(name, "datediff"))) {
+            const unit = try b.unitNamed(args[0]);
+            if (unit == .week) return b.fail("date_diff of weeks is not supported yet", .{});
+            return b.arith(.sub, try b.time(try b.value(args[2]), .{ .count = unit }), try b.time(try b.value(args[1]), .{ .count = unit }));
+        }
+        if (args.len == 2 and is(name, "strftime")) {
+            const pattern = b.textOf(try b.value(args[1])) orelse return b.fail("strftime needs a constant pattern", .{});
+            return b.formatTime(try b.value(args[0]), pattern);
+        }
         if (is(name, "coalesce")) {
             if (args.len == 0) return b.fail("coalesce needs an argument", .{});
             const conditions = try b.e.arena.alloc(NodeIndex, args.len - 1);
@@ -1941,6 +2119,7 @@ const Block = struct {
                 .varchar => 0,
                 .double => 32,
                 .date, .boolean => 16,
+                .timestamp => 32,
                 // A sign, the digits, and for decimals a point and a zero in front.
                 .bigint, .decimal => @max(std.math.log10_int(@max(@abs(t.columns[c].min), @abs(t.columns[c].max), 1)) + 1, t.columns[c].type.scale) + 3,
             },
@@ -2178,9 +2357,12 @@ const Block = struct {
             return n.?;
         }
         const t = key orelse return b.fail("RANGE with a distance needs one ORDER BY expression", .{});
-        if (e.* == .interval and t.kind == .date) {
-            if (e.interval.months != 0 or e.interval.days < 0) return b.fail("RANGE supports only intervals of days yet", .{});
-            return e.interval.days;
+        if (e.* == .interval and (t.kind == .date or t.kind == .timestamp)) {
+            const x = e.interval;
+            const micros = x.days * table.day_micros + x.micros;
+            if (x.months != 0 or micros < 0) return b.fail("RANGE supports only positive intervals without months yet", .{});
+            // Between two dates there are only whole days.
+            return if (t.kind == .date) @divFloor(micros, table.day_micros) else micros;
         }
         if (!isNumber(t)) return b.fail("RANGE with a distance is not supported for {s} yet", .{@tagName(t.kind)});
         const node = try b.value(e);

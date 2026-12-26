@@ -3,7 +3,8 @@ const std = @import("std");
 const Pool = @import("pool.zig").Pool;
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { bigint, decimal, date, varchar, boolean, double };
+/// A timestamp counts microseconds since 1970, and a date days.
+pub const Kind = enum { bigint, decimal, date, timestamp, varchar, boolean, double };
 pub const Type = struct {
     kind: Kind,
     /// Digits after the point. Only decimals have any.
@@ -31,6 +32,7 @@ pub const Type = struct {
             },
             .decimal => std.fmt.allocPrint(arena, "DECIMAL({d},{d})", .{ t.precision, t.scale }),
             .date => "DATE",
+            .timestamp => "TIMESTAMP",
             .varchar => "VARCHAR",
             .boolean => "BOOLEAN",
             .double => "DOUBLE",
@@ -554,6 +556,7 @@ pub fn parseValue(given: []const u8, to: Type) ?i64 {
     switch (to.kind) {
         .varchar => unreachable,
         .date => return parseDate(text),
+        .timestamp => return parseTimestamp(text),
         .boolean => {
             for ([_][]const u8{ "true", "t", "yes", "y", "1" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 1;
             for ([_][]const u8{ "false", "f", "no", "n", "0" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 0;
@@ -595,9 +598,175 @@ pub fn parseDate(text: []const u8) ?i64 {
     const m = std.fmt.parseInt(i64, text[5..7], 10) catch return null;
     const d = std.fmt.parseInt(i64, text[8..10], 10) catch return null;
     if (y < 1 or m < 1 or m > 12 or d < 1) return null;
-    const leap = @mod(y, 4) == 0 and (@mod(y, 100) != 0 or @mod(y, 400) == 0);
+    if (d > monthLength(y, m)) return null;
+    return daysOf(y, m, d);
+}
+
+/// A timestamp written as YYYY-MM-DD, with or without HH:MM, seconds and up to 6 digits after them.
+pub fn parseTimestamp(text: []const u8) ?i64 {
+    if (text.len < 10) return null;
+    const day = (parseDate(text[0..10]) orelse return null) * day_micros;
+    var rest = text[10..];
+    if (rest.len == 0) return day;
+    if (rest[0] != ' ' and rest[0] != 'T') return null;
+    rest = rest[1..];
+    if (std.mem.endsWith(u8, rest, "Z")) rest.len -= 1;
+    if (rest.len < 5 or rest[2] != ':') return null;
+    const hour = twoDigits(rest[0..2]) orelse return null;
+    const minute = twoDigits(rest[3..5]) orelse return null;
+    var second: i64 = 0;
+    var micros: i64 = 0;
+    if (rest.len > 5) {
+        if (rest.len < 8 or rest[5] != ':') return null;
+        second = twoDigits(rest[6..8]) orelse return null;
+        if (rest.len > 8) {
+            const digits = rest[9..];
+            if (rest[8] != '.' or digits.len < 1 or digits.len > 6) return null;
+            for (0..6) |i| {
+                const c = if (i < digits.len) digits[i] else '0';
+                if (!std.ascii.isDigit(c)) return null;
+                micros = micros * 10 + (c - '0');
+            }
+        }
+    }
+    if (hour > 23 or minute > 59 or second > 59) return null;
+    return day + ((hour * 60 + minute) * 60 + second) * 1_000_000 + micros;
+}
+
+fn twoDigits(text: *const [2]u8) ?i64 {
+    if (!std.ascii.isDigit(text[0]) or !std.ascii.isDigit(text[1])) return null;
+    return @as(i64, text[0] - '0') * 10 + text[1] - '0';
+}
+
+pub const day_micros = 86_400_000_000;
+/// About 100,000 years. Dates and intervals within it can be added without an overflow.
+pub const max_days = 36_500_000;
+
+pub const TimeUnit = enum {
+    microsecond,
+    millisecond,
+    second,
+    minute,
+    hour,
+    day,
+    week,
+    month,
+    quarter,
+    year,
+    decade,
+
+    /// How long it is, if that is always the same.
+    pub fn micros(u: TimeUnit) ?i64 {
+        return switch (u) {
+            .microsecond => 1,
+            .millisecond => 1000,
+            .second => 1_000_000,
+            .minute => 60_000_000,
+            .hour => 3_600_000_000,
+            .day => day_micros,
+            .week => 7 * day_micros,
+            else => null,
+        };
+    }
+
+    /// In months, for those that are longer than a week.
+    fn months(u: TimeUnit) ?i64 {
+        return switch (u) {
+            .month => 1,
+            .quarter => 3,
+            .year => 12,
+            .decade => 120,
+            else => null,
+        };
+    }
+};
+
+/// What can be computed from a point in time.
+pub const TimeChange = union(enum) {
+    /// The year, the month in the year, the second in the minute, and so on.
+    part: TimeUnit,
+    /// The day in the week from 0 for Sunday, or from 1 for Monday to 7, and in the year.
+    dow,
+    isodow,
+    doy,
+    /// The number of units since some start, for differences.
+    count: TimeUnit,
+    /// The start of the unit, as a timestamp.
+    truncate: TimeUnit,
+    add_months: i64,
+    to_date,
+    to_timestamp,
+    last_day,
+};
+
+/// `v` is a date or a timestamp. Years up to 9999 fit.
+pub fn changeTime(comptime what: std.meta.Tag(TimeChange), unit: TimeUnit, given: i64, is_date: bool, v: i64) i64 {
+    const day = if (is_date) v else @divFloor(v, day_micros);
+    const micros = if (is_date) 0 else v - day * day_micros;
+    switch (what) {
+        .to_date => return day,
+        .to_timestamp => return if (is_date) v *| day_micros else v,
+        .dow => return @mod(day + 4, 7),
+        .isodow => return @mod(day + 3, 7) + 1,
+        .doy => return day - daysOf(dateFromDays(day).year, 1, 1) + 1,
+        .last_day => {
+            const d = dateFromDays(day);
+            return daysOf(d.year, d.month, monthLength(d.year, d.month));
+        },
+        .part => switch (unit) {
+            .microsecond => return @mod(micros, 60_000_000),
+            .millisecond => return @divFloor(@mod(micros, 60_000_000), 1000),
+            .second => return @divFloor(@mod(micros, 60_000_000), 1_000_000),
+            .minute => return @divFloor(@mod(micros, 3_600_000_000), 60_000_000),
+            .hour => return @divFloor(micros, 3_600_000_000),
+            .week => {
+                // A week belongs to the year of its Thursday.
+                const thursday = day - @mod(day + 3, 7) + 3;
+                return @divFloor(thursday - daysOf(dateFromDays(thursday).year, 1, 1), 7) + 1;
+            },
+            .day => return dateFromDays(day).day,
+            .month => return dateFromDays(day).month,
+            .quarter => return @divFloor(@as(i64, dateFromDays(day).month) + 2, 3),
+            .year => return dateFromDays(day).year,
+            .decade => return @divFloor(dateFromDays(day).year, 10),
+        },
+        .count => {
+            if (unit.months()) |n| {
+                const d = dateFromDays(day);
+                return @divFloor(d.year * 12 + d.month - 1, n);
+            }
+            if (unit == .day) return day;
+            return @divFloor(if (is_date) v *| day_micros else v, unit.micros().?);
+        },
+        .truncate => {
+            if (unit.months()) |n| {
+                const d = dateFromDays(day);
+                const m = @divFloor(d.year * 12 + d.month - 1, n) * n;
+                return daysOf(@divFloor(m, 12), @mod(m, 12) + 1, 1) *| day_micros;
+            }
+            if (unit == .week) return (day - @mod(day + 3, 7)) *| day_micros;
+            const size = unit.micros().?;
+            return (day *| day_micros) +| @divFloor(micros, size) * size;
+        },
+        .add_months => {
+            const d = dateFromDays(day);
+            const m = d.year * 12 + d.month - 1 + given;
+            const year = @divFloor(m, 12);
+            const month = @mod(m, 12) + 1;
+            // The 31st becomes the last day of a shorter month.
+            return (daysOf(year, month, @min(d.day, monthLength(year, month))) *| day_micros) +| micros;
+        },
+    }
+}
+
+fn monthLength(year: i64, month: i64) i64 {
+    const leap = @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
     const lengths = [_]i64{ 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (d > lengths[@intCast(m - 1)]) return null;
+    return lengths[@intCast(month - 1)];
+}
+
+/// The opposite of `dateFromDays`.
+fn daysOf(y: i64, m: i64, d: i64) i64 {
     // Counts years from March, so that the leap day is the last day of a year.
     const year = if (m <= 2) y - 1 else y;
     const era = @divFloor(year, 400);
