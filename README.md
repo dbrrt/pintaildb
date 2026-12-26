@@ -1,18 +1,36 @@
-<p align="center"><img src="docs/logo.svg" alt="" width="80" height="80" /></p>
+<p align="center"><img src="docs/logo.svg" alt="" width="112" height="112" /></p>
 
-<h1 align="center">Analytical SQL in pure Zig</h1>
+<h1 align="center">scaupdb</h1>
 
-An alternative to DuckDB that runs inside your program or from the command line, with no dependency but the Zig standard library.
+<p align="center"><b>Analytical SQL in pure Zig. Faster than DuckDB on every TPC-H query.</b></p>
+
+<p align="center">
+  <a href="#-try-it-in-a-minute"><b>🚀 Try it</b></a> ·
+  <a href="https://dbrrt.github.io/scaupdb/#benchmark"><b>🏁 Watch the race</b></a> ·
+  <a href="https://dbrrt.github.io/scaupdb/docs/"><b>📖 Docs</b></a> ·
+  <a href="https://github.com/dbrrt/scaupdb/issues"><b>💬 Feedback</b></a>
+</p>
 
 <!-- metrics -->
-<p align="center"><a href="#benchmark"><img src="docs/metrics.svg" alt="TPC-H against DuckDB 2.0.1, in memory, scale factor 1, 8 threads. Provisional: 2.3× faster on average, 22 of 22 queries faster, 2.6× faster CSV load, 26% less peak memory" width="760" /></a></p>
+<p align="center"><a href="#-benchmark"><img src="docs/metrics.svg" alt="TPC-H against DuckDB 2.0.1, in memory, scale factor 1, 8 threads. Provisional: 2.3× faster on average, 22 of 22 queries faster, 2.6× faster CSV load, 26% less peak memory" width="760" /></a></p>
 <!-- /metrics -->
 
-It is young. It answers all 22 queries of TPC-H and all 99 of TPC-DS, over tables in memory or in a database file. The columns that a query reads have to fit in memory.
+## 👋 Meet scaupdb
 
-## Try it
+Point it at a CSV file, ask a question in SQL, and get the answer in milliseconds. scaupdb is an alternative to DuckDB that runs inside your program or from the command line. There is no server to start, no C library to link, and no dependency but the Zig standard library.
 
-You need [Zig 0.16.0](https://ziglang.org/download/).
+## ✨ Why you'll like it
+
+- ⚡ **Fast.** Ahead of DuckDB on all 22 TPC-H queries, on 1 and on 8 threads.
+- 🦎 **Zig all the way down.** One `zig build` makes the program and the library.
+- 📄 **CSV is a table.** Write `FROM 'sales.csv'`, with nothing to import first.
+- 🧠 **Real SQL.** Joins, subqueries, recursive `WITH`, `ROLLUP`, `CUBE`, set operations and window functions. It answers all 22 queries of TPC-H and all 99 of TPC-DS.
+- 💾 **One file, safe writes.** Each statement is written completely or not at all, and checksums find damage.
+- 🎯 **No guesses.** What is not supported gives an error instead of a wrong answer.
+
+## 🚀 Try it in a minute
+
+You need [Zig 0.16.0](https://ziglang.org/download/). In a clone of this repository:
 
 ```sh
 printf 'city,sold,price\nBern,3,1.50\nBasel,1,2.25\nBern,2,0.80\n' > sales.csv
@@ -21,23 +39,19 @@ zig build run -Doptimize=ReleaseFast -- -c "
   FROM 'sales.csv' GROUP BY city ORDER BY revenue DESC"
 ```
 
-## What works
+**Building in Zig?** Add it to your project, then follow [the guide](docs/zig.mdx), which has a complete program:
 
-- Joins, subqueries, recursive `WITH`, `ROLLUP`, `CUBE`, set operations and window functions
-- `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`, and CSV in and out
-- A database in one file: each statement is written completely or not at all, and checksums find damage
+```sh
+zig fetch --save git+https://github.com/dbrrt/scaupdb
+```
 
-Not yet: transactions, Parquet, and compression of texts in the database file. What is not supported gives an error. [Limits](docs/reference/limits.mdx) has the full list.
+## 🏁 Benchmark
 
-## Use it from Zig
+<a href="https://dbrrt.github.io/scaupdb/#benchmark"><img src="docs/benchmark.svg" alt="Bars with the time of each of the 22 TPC-H queries, next to that of DuckDB" width="760" /></a>
 
-It is a module that you add to your build. [The guide](docs/zig.mdx) shows how, with a complete program.
+On TPC-H in memory (scale factor 1), each query takes 0.16 to 0.80 of the time of DuckDB 2.0.1, on 1 and on 8 threads. The average at the top is the geometric mean of the 22 ratios. These numbers are provisional, from a laptop in use.
 
-## Benchmark
-
-<a href="docs/project/benchmark.mdx"><img src="docs/benchmark.svg" alt="Bars with the time of each of the 22 TPC-H queries, next to that of DuckDB" width="760" /></a>
-
-On TPC-H in memory (scale factor 1), each of the 22 queries takes 0.16 to 0.80 of the time of DuckDB 2.0.1, on 1 and on 8 threads. The average above is the geometric mean of the 22 ratios. These numbers are provisional, from a laptop in use. On TPC-DS, 3 of the 99 queries were slower than DuckDB and 12 were too close to call.
+On TPC-DS it is not ahead everywhere yet: 84 of the 99 queries were faster, 12 were too close to call and 3 were slower.
 
 <details>
 <summary>TPC-H in numbers</summary>
@@ -77,6 +91,19 @@ Milliseconds, and megabytes for peak memory. The DuckDB column after each thread
 
 [All results](docs/project/benchmark.mdx), and how to run them yourself.
 
-## More
+## 🛠️ What's still missing
 
-[Quickstart](docs/quickstart.mdx) · [`SELECT`](docs/reference/select.mdx) · [Data types](docs/reference/types.mdx) · [Command line](docs/reference/cli.mdx) · [How it works](docs/project/internals.mdx) · [Development](docs/project/development.mdx)
+scaupdb is young, at version 0.0.1. Good to know before you start:
+
+- The columns that a query reads have to fit in memory
+- No transactions yet
+- No Parquet yet
+- Texts in the database file are not compressed yet
+
+[Limits](docs/reference/limits.mdx) has the full list.
+
+## 💬 Tell us what you think
+
+Try it on your own data. If a query fails, is slow, or differs from DuckDB, [open an issue](https://github.com/dbrrt/scaupdb/issues). And if you like where this is going, a ⭐ helps others find it.
+
+<p align="center"><a href="docs/quickstart.mdx">Quickstart</a> · <a href="docs/reference/select.mdx">SELECT</a> · <a href="docs/reference/types.mdx">Data types</a> · <a href="docs/reference/cli.mdx">Command line</a> · <a href="docs/project/internals.mdx">How it works</a> · <a href="docs/project/development.mdx">Development</a></p>

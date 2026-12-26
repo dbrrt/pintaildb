@@ -118,7 +118,7 @@ def metrics_svg(items, note):
 
 def readme_metrics(items, note):
     alt = f"{note}: " + ", ".join(f"{number} {label}" for number, label in items)
-    return f'<p align="center"><a href="#benchmark"><img src="docs/metrics.svg" alt="{alt}" width="760" /></a></p>\n'
+    return f'<p align="center"><a href="#-benchmark"><img src="docs/metrics.svg" alt="{alt}" width="760" /></a></p>\n'
 
 
 if __name__ == "__main__":
