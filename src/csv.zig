@@ -15,14 +15,14 @@ pub const Source = union(enum) {
     text: []const u8,
     file: struct { io: std.Io, file: std.Io.File, size: usize },
 
-    fn size(s: Source) usize {
+    pub fn size(s: Source) usize {
         return switch (s) {
             .text => |t| t.len,
             .file => |f| f.size,
         };
     }
 
-    fn read(s: Source, offset: usize, buffer: []u8) error{ReadFailed}!void {
+    pub fn read(s: Source, offset: usize, buffer: []u8) error{ReadFailed}!void {
         switch (s) {
             .text => |t| @memcpy(buffer, t[offset..][0..buffer.len]),
             .file => |f| {
@@ -336,6 +336,176 @@ const Worker = struct {
         return i + 1;
     }
 };
+
+/// What to know about a file before it can be read. Null is what `detect` finds out.
+pub const Wanted = struct { header: ?bool = null, delimiter: ?u8 = null, all_varchar: bool = false };
+pub const Format = struct { header: bool, delimiter: u8, names: []const []const u8, types: []const table.Type };
+
+/// Guesses the format of a file from its start. `whole` tells whether `sample` is all of it.
+/// Null if no delimiter gives all lines the same number of fields.
+pub fn detect(arena: Allocator, sample: []const u8, whole: bool, wanted: Wanted) Allocator.Error!?Format {
+    var text = sample;
+    // The last line of a part may not be complete.
+    if (!whole) text = text[0 .. (std.mem.lastIndexOfScalar(u8, text, '\n') orelse return null) + 1];
+    var rows: []const []const []const u8 = &.{};
+    var delimiter: u8 = wanted.delimiter orelse ',';
+    if (wanted.delimiter) |d| {
+        rows = try split(arena, text, d) orelse return null;
+    } else {
+        var several = false;
+        for ([_]u8{ ',', '|', ';', '\t' }) |d| {
+            const found = try split(arena, text, d) orelse {
+                several = true;
+                continue;
+            };
+            if (found.len == 0 or (rows.len > 0 and found[0].len <= rows[0].len)) continue;
+            rows = found;
+            delimiter = d;
+        }
+        if (several and (rows.len == 0 or rows[0].len == 1)) return null;
+    }
+    if (rows.len == 0) return .{ .header = false, .delimiter = delimiter, .names = try arena.dupe([]const u8, &.{"column0"}), .types = try arena.dupe(table.Type, &.{.{ .kind = .varchar }}) };
+
+    const n = rows[0].len;
+    const first = try arena.alloc(Kinds, n);
+    const rest = try arena.alloc(Kinds, n);
+    for (first, rest, 0..) |*a, *b, k| {
+        a.* = .{};
+        a.add(rows[0][k]);
+        b.* = .{};
+        for (rows[1..]) |row| b.add(row[k]);
+    }
+    const header = wanted.header orelse header: {
+        // Names look different from what is below them. Text over text is taken for names.
+        var all_text = true;
+        for (first, if (rows.len == 1) first else rest) |a, b| {
+            if (b.kind() == .varchar) continue;
+            all_text = false;
+            var both = a;
+            both.fits = both.fits.intersectWith(b.fits);
+            if (both.kind() == .varchar and !a.empty) break :header true;
+        }
+        break :header all_text;
+    };
+    const names = try arena.alloc([]const u8, n);
+    const types = try arena.alloc(table.Type, n);
+    const width = std.fmt.count("{d}", .{n - 1});
+    for (names, types, first, rest, 0..) |*name, *t, a, b, k| {
+        var all = b;
+        if (!header and !a.empty) {
+            all.fits = all.fits.intersectWith(a.fits);
+            all.empty = false;
+        }
+        t.* = .{ .kind = if (wanted.all_varchar) .varchar else all.kind() };
+        const given = if (header) std.mem.trim(u8, rows[0][k], " ") else "";
+        name.* = if (given.len > 0) try arena.dupe(u8, given) else try std.fmt.allocPrint(arena, "column{d:0>[1]}", .{ k, @as(usize, @intCast(width)) });
+        var again: usize = 0;
+        const base = name.*;
+        while (for (names[0..k]) |other| {
+            if (std.ascii.eqlIgnoreCase(other, name.*)) break true;
+        } else false) {
+            again += 1;
+            name.* = try std.fmt.allocPrint(arena, "{s}_{d}", .{ base, again });
+        }
+    }
+    return .{ .header = header, .delimiter = delimiter, .names = names, .types = types };
+}
+
+/// The kinds that all values of a column can have.
+const Kinds = struct {
+    fits: std.EnumSet(table.Kind) = .initFull(),
+    empty: bool = true,
+
+    fn add(k: *Kinds, text: []const u8) void {
+        if (text.len == 0) return;
+        k.empty = false;
+        var fits: std.EnumSet(table.Kind) = .empty;
+        const digits = if (text[0] == '-') text[1..] else text;
+        const plain = for (digits) |c| {
+            if (!std.ascii.isDigit(c)) break false;
+        } else digits.len > 0;
+        // Codes such as 007 stay text.
+        const code = digits.len > 1 and digits[0] == '0' and std.ascii.isDigit(digits[1]);
+        if (plain and !code and (std.fmt.parseInt(i64, text, 10) catch null) != null) fits.insert(.bigint);
+        const number = !code and digits.len > 0 and (std.ascii.isDigit(digits[0]) or digits[0] == '.') and
+            std.mem.indexOfNone(u8, digits, "0123456789.eE+-") == null and (std.fmt.parseFloat(f64, text) catch null) != null;
+        // What needs more than 64 bits would lose digits.
+        if ((number and (!plain or fits.contains(.bigint))) or std.ascii.eqlIgnoreCase(text, "nan")) fits.insert(.double);
+        if (table.parseDate(text) != null) fits.insert(.date);
+        if (text.len > 10 and !std.mem.endsWith(u8, text, "Z") and table.parseTimestamp(text) != null) fits.insert(.timestamp);
+        for ([_][]const u8{ "true", "false", "t", "f" }) |word| if (std.ascii.eqlIgnoreCase(word, text)) fits.insert(.boolean);
+        k.fits = k.fits.intersectWith(fits);
+    }
+
+    fn kind(k: Kinds) table.Kind {
+        if (k.empty) return .varchar;
+        for ([_]table.Kind{ .bigint, .double, .date, .timestamp, .boolean }) |one| if (k.fits.contains(one)) return one;
+        return .varchar;
+    }
+};
+
+/// The fields of the first lines. Null if they do not all have the same number.
+fn split(arena: Allocator, text: []const u8, delimiter: u8) Allocator.Error!?[]const []const []const u8 {
+    var rows: std.ArrayList([]const []const u8) = .empty;
+    var fields: std.ArrayList([]const u8) = .empty;
+    var at: usize = 0;
+    while (at < text.len and rows.items.len < 20_480) {
+        // One field after the other, until the end of the line.
+        var field: []const u8 = undefined;
+        if (text[at] == '"') {
+            var out: std.ArrayList(u8) = .empty;
+            at += 1;
+            while (true) {
+                const end = std.mem.indexOfScalarPos(u8, text, at, '"') orelse return null;
+                try out.appendSlice(arena, text[at..end]);
+                at = end + 1;
+                if (at == text.len or text[at] != '"') break;
+                try out.append(arena, '"');
+                at += 1;
+            }
+            field = out.items;
+            if (at < text.len and text[at] == '\r') at += 1;
+            if (at < text.len and text[at] != delimiter and text[at] != '\n') return null;
+        } else {
+            const start = at;
+            while (at < text.len and text[at] != delimiter and text[at] != '\n') at += 1;
+            field = text[start..at];
+            if ((at == text.len or text[at] == '\n') and std.mem.endsWith(u8, field, "\r")) field.len -= 1;
+        }
+        try fields.append(arena, field);
+        const more = at < text.len and text[at] == delimiter;
+        at += 1;
+        if (more and at < text.len) continue;
+        if (more) try fields.append(arena, "");
+        if (rows.items.len > 0 and rows.items[0].len != fields.items.len) return null;
+        try rows.append(arena, try arena.dupe([]const u8, fields.items));
+        fields.clearRetainingCapacity();
+    }
+    return rows.items;
+}
+
+test "guessing the format" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const V = table.Kind.varchar;
+    for ([_]struct { []const u8, bool, u8, []const []const u8, []const table.Kind }{
+        .{ "a,b\n1,2\n3,4\n", true, ',', &.{ "a", "b" }, &.{ .bigint, .bigint } },
+        .{ "1;2\r\n3;4.5", false, ';', &.{ "column0", "column1" }, &.{ .bigint, .double } },
+        .{ "x,5\ny,6\n", false, ',', &.{ "column0", "column1" }, &.{ V, .bigint } },
+        .{ "a\tA\t\n007\ttrue\t2024-01-05\n", true, '\t', &.{ "a", "A_1", "column2" }, &.{ V, .boolean, .date } },
+        .{ "a,b\n\"x,\"\"y\",2024-01-05 10:11\n", true, ',', &.{ "a", "b" }, &.{ V, .timestamp } },
+        .{ "a\n9223372036854775808\n", true, ',', &.{"a"}, &.{V} },
+        .{ "", false, ',', &.{"column0"}, &.{V} },
+    }) |case| {
+        const f = (try detect(arena.allocator(), case[0], true, .{})).?;
+        try std.testing.expectEqual(case[1], f.header);
+        try std.testing.expectEqual(case[2], f.delimiter);
+        for (case[3], f.names) |name, found| try std.testing.expectEqualStrings(name, found);
+        for (case[4], f.types) |kind, found| try std.testing.expectEqual(kind, found.kind);
+        try std.testing.expectEqual(case[3].len, f.names.len);
+    }
+    try std.testing.expectEqual(null, try detect(arena.allocator(), "a,b\n1,2\n3\n", true, .{}));
+}
 
 fn parseBoolean(text: []const u8) ?i64 {
     for ([_][]const u8{ "true", "t", "1" }) |word| if (std.ascii.eqlIgnoreCase(word, text)) return 1;

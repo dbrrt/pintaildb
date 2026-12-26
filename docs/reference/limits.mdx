@@ -10,15 +10,15 @@ Each of these gives an error.
 
 | Area | Missing |
 | --- | --- |
-| Queries | `WITH RECURSIVE`, `TABLESAMPLE`, views |
+| Queries | `TABLESAMPLE`, views |
 | Joins | A join in parentheses on the right side of an outer join |
 | Subqueries | `IN (SELECT ...)` and `EXISTS` inside of `OR` or outside of `WHERE`; a correlated subquery with groups or `LIMIT`, or one that gives a value without an aggregate |
 | Window functions | `DISTINCT`, `EXCLUDE`, and `RANGE` with a distance over `DOUBLE` values |
-| Expressions | <code>\|\|</code> of several columns in the condition of an outer join, `LIKE ... ESCAPE`, `ILIKE`, `upper` and `lower` with letters outside of ASCII, casts between `BOOLEAN` and numbers, months added to a column, `%` of `DOUBLE`, `//` of decimals |
+| Expressions | <code>\|\|</code> of several columns in the condition of an outer join, `LIKE ... ESCAPE`, `ILIKE`, `upper` and `lower` with letters outside of ASCII, casts between `BOOLEAN` and numbers, `%` of `DOUBLE`, `//` of decimals |
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
 | Changing data | `UPDATE ... FROM`, `DELETE ... USING`, `RETURNING`, `ALTER TABLE`, transactions |
 | Types | `TIMESTAMPTZ`, `TIME`, `INTERVAL` as a column, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
-| Files | Parquet, JSON, reading a file without `COPY`, and storing a database on disk |
+| Files | Parquet, JSON, options of `read_csv` other than `header`, `delim`, `sep` and `all_varchar`, several files at once, and storing a database on disk |
 | Plans | `EXPLAIN` without `ANALYZE`, because the plan is made while the query runs |
 
 Tables have to fit in memory, and so do the groups and join tables of a query.
@@ -32,6 +32,9 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | CSV number with more decimals than its column | An error | Rounds it |
 | Spaces around a number in CSV | An error | Ignores them |
 | `1e3` in CSV for an integer column | An error | Reads 1000 |
+| `read_csv` of times, of dates such as `25/01/2024`, of timestamps with a time zone, of integers above 64 bits, and of numbers after a space | The column is text | Finds a type for them |
+| `read_csv` of lines with different numbers of fields, or with comments | An error | One text column, or skips the comments |
+| `WITH RECURSIVE` that never ends, with a `LIMIT` that is not directly on its rows | Runs until memory is full | Can stop at the limit |
 | A string compared with a number, `sold = '2'` | An error | Converts the string |
 | Text such as `'2024-1-5'` cast to a date, or `'1_000'` to a number | An error, and `NULL` for `TRY_CAST` | Reads it |
 | Timestamps in text with an offset such as `+02`, or more than 6 digits after the seconds | An error, and `NULL` for `TRY_CAST` | Reads them, and ignores the offset and the other digits |

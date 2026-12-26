@@ -6,23 +6,31 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 
 const huge = 2 << 20;
-const block_alignment: Alignment = .fromByteUnits(huge);
+/// Smaller blocks come from the allocator behind it, which does not map memory for each of them.
+const medium = 64 << 10;
+
+fn blockAlignment(size: usize) Alignment {
+    return .fromByteUnits(if (size < huge) std.heap.page_size_min else huge);
+}
 
 /// Safe to use from several threads if `backing` is.
 pub const Recycler = struct {
     backing: Allocator,
     lock: std.atomic.Mutex = .unlocked,
-    /// Free blocks, with their real sizes.
-    free: [32][]u8 = undefined,
-    count: usize = 0,
+    /// Free blocks below `huge`, and the others.
+    lists: [2]List = .{ .{}, .{} },
     /// Bytes in free blocks, which are kept up to a limit.
     kept: usize = 0,
 
     const max_kept = 256 << 20;
+    /// With the real sizes of the blocks.
+    const List = struct { free: [32][]u8 = undefined, count: usize = 0 };
 
     pub fn deinit(r: *Recycler) void {
-        for (r.free[0..r.count]) |block| r.backing.rawFree(block, block_alignment, @returnAddress());
-        r.count = 0;
+        for (&r.lists) |*list| {
+            for (list.free[0..list.count]) |block| r.backing.rawFree(block, blockAlignment(block.len), @returnAddress());
+            list.count = 0;
+        }
         r.kept = 0;
     }
 
@@ -32,7 +40,8 @@ pub const Recycler = struct {
 
     /// Few different sizes, so that blocks fit again: 2^n, and the three steps in between.
     fn blockSize(len: usize) usize {
-        const step = @max(std.math.floorPowerOfTwo(usize, len) / 4, huge);
+        const quarter = std.math.floorPowerOfTwo(usize, len) / 4;
+        const step = if (len < huge) quarter else @max(quarter, huge);
         return std.mem.alignForward(usize, len, step);
     }
 
@@ -42,52 +51,68 @@ pub const Recycler = struct {
 
     fn alloc(context: *anyopaque, len: usize, alignment: Alignment, ret: usize) ?[*]u8 {
         const r: *Recycler = @ptrCast(@alignCast(context));
-        if (len < huge) return r.backing.rawAlloc(len, alignment, ret);
+        if (len < medium) return r.backing.rawAlloc(len, alignment, ret);
         const size = blockSize(len);
         {
             r.take();
             defer r.lock.unlock();
-            for (r.free[0..r.count], 0..) |block, i| if (block.len == size) {
-                r.count -= 1;
-                r.free[i] = r.free[r.count];
+            const list = &r.lists[@intFromBool(size >= huge)];
+            for (list.free[0..list.count], 0..) |block, i| if (block.len == size) {
+                list.count -= 1;
+                list.free[i] = list.free[list.count];
                 r.kept -= size;
                 return block.ptr;
             };
         }
-        const p = r.backing.rawAlloc(size, block_alignment, ret) orelse return null;
-        if (builtin.os.tag == .linux) _ = std.os.linux.madvise(p, size, std.os.linux.MADV.HUGEPAGE);
+        const p = r.backing.rawAlloc(size, blockAlignment(size), ret) orelse return null;
+        if (builtin.os.tag == .linux and size >= huge) _ = std.os.linux.madvise(p, size, std.os.linux.MADV.HUGEPAGE);
         return p;
     }
 
     fn resize(context: *anyopaque, memory: []u8, alignment: Alignment, len: usize, ret: usize) bool {
         const r: *Recycler = @ptrCast(@alignCast(context));
-        if (memory.len < huge) return len < huge and r.backing.rawResize(memory, alignment, len, ret);
-        return len >= huge and blockSize(len) == blockSize(memory.len);
+        if (memory.len < medium) return len < medium and r.backing.rawResize(memory, alignment, len, ret);
+        return len >= medium and blockSize(len) == blockSize(memory.len);
     }
 
     fn remap(context: *anyopaque, memory: []u8, alignment: Alignment, len: usize, ret: usize) ?[*]u8 {
         const r: *Recycler = @ptrCast(@alignCast(context));
-        if (memory.len < huge) return if (len < huge) r.backing.rawRemap(memory, alignment, len, ret) else null;
-        return if (len >= huge and blockSize(len) == blockSize(memory.len)) memory.ptr else null;
+        if (memory.len < medium) return if (len < medium) r.backing.rawRemap(memory, alignment, len, ret) else null;
+        return if (len >= medium and blockSize(len) == blockSize(memory.len)) memory.ptr else null;
     }
 
     fn release(context: *anyopaque, memory: []u8, alignment: Alignment, ret: usize) void {
         const r: *Recycler = @ptrCast(@alignCast(context));
-        if (memory.len < huge) return r.backing.rawFree(memory, alignment, ret);
+        if (memory.len < medium) return r.backing.rawFree(memory, alignment, ret);
         const block = memory.ptr[0..blockSize(memory.len)];
         {
             r.take();
             defer r.lock.unlock();
-            if (r.count < r.free.len and r.kept + block.len <= max_kept) {
-                r.free[r.count] = block;
-                r.count += 1;
+            const list = &r.lists[@intFromBool(block.len >= huge)];
+            if (list.count < list.free.len and r.kept + block.len <= max_kept) {
+                list.free[list.count] = block;
+                list.count += 1;
                 r.kept += block.len;
                 return;
             }
         }
-        r.backing.rawFree(block, block_alignment, ret);
+        r.backing.rawFree(block, blockAlignment(block.len), ret);
     }
 };
+
+test "medium blocks are used again" {
+    var r: Recycler = .{ .backing = std.testing.allocator };
+    defer r.deinit();
+    const a = r.allocator();
+    for ([_]usize{ medium, 100_000, huge - 1 }) |size| {
+        const first = try a.alloc(u8, size);
+        a.free(first);
+        const second = try a.alloc(u8, size);
+        try std.testing.expectEqual(first.ptr, second.ptr);
+        @memset(second, 1);
+        a.free(second);
+    }
+}
 
 test "large blocks are used again" {
     var r: Recycler = .{ .backing = std.testing.allocator };

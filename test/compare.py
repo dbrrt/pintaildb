@@ -198,6 +198,17 @@ SELECT id, (SELECT max(u.q) FROM u WHERE u.a || u.s = t.a || t.s) FROM t
 SELECT id FROM t WHERE a || s NOT IN (SELECT a || s FROM u WHERE a IS NOT NULL AND s IS NOT NULL) AND b > 0
 SELECT id FROM t WHERE id < 9 AND EXISTS (SELECT 1 FROM w WHERE 'k' || w.id || w.id = 'k' || t.id || t.id)
 SELECT id, k FROM w x WHERE id < 9 AND id <= (SELECT max(y.id) FROM w y WHERE y.k || y.id = x.k || x.id)
+WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 300) SELECT * FROM t
+WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t) SELECT n * 2 FROM t LIMIT 5
+WITH RECURSIVE t(n) AS (SELECT 1.0 UNION ALL SELECT n * 1.55 FROM t WHERE n < 9) SELECT * FROM t
+WITH RECURSIVE t(a, b) AS (SELECT 1, 'x' UNION ALL SELECT a + 1, b || 'y' FROM t WHERE a < 9) SELECT * FROM t
+WITH RECURSIVE t AS (SELECT 1 AS n UNION SELECT (n * 2) % 7 FROM t) SELECT * FROM t
+WITH RECURSIVE t(k, w) AS (SELECT 1, CAST(NULL AS INTEGER) UNION SELECT (k * 3 + x.id) % 97, nullif(k % 5, 0) FROM t, m x WHERE x.id < 7) SELECT * FROM t
+WITH RECURSIVE t(s, n) AS (SELECT DISTINCT left(k, 1), 0 FROM w WHERE k IS NOT NULL UNION SELECT DISTINCT t.s || right(w.k, 1), n + 1 FROM t JOIN w ON left(w.k, 1) = left(t.s, 1) WHERE n < 2 AND w.id < 500) SELECT * FROM t
+WITH RECURSIVE t AS (SELECT DATE '2024-01-30' AS d UNION ALL SELECT d + INTERVAL 1 DAY FROM t WHERE d < DATE '2024-03-02') SELECT d, dayname(d) FROM t
+WITH RECURSIVE a AS (SELECT 5 AS n), t AS (SELECT n FROM a UNION ALL SELECT n - 1 FROM t WHERE n > 0), u AS (SELECT n FROM t UNION SELECT n + 2 FROM u WHERE n < 20) SELECT count(*), sum(n) FROM u
+WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT max(n) + 1 FROM t HAVING max(n) < 4) SELECT * FROM t
+WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT 5) SELECT * FROM t
 SELECT * FROM m
 SELECT id, year(ts), month(ts), day(ts), hour(ts), minute(ts), extract(second FROM ts), extract(milliseconds FROM ts), extract(microseconds FROM ts), quarter(ts), week(ts), dow(ts), isodow(ts), doy(ts), extract(decade FROM ts) FROM m
 SELECT id, year(d), hour(d), quarter(d), week(d), dow(d), doy(d), last_day(d), dayname(d), monthname(ts), epoch(ts), epoch(d), date_part('week', d) FROM m

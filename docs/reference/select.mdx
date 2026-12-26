@@ -36,6 +36,8 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 | `a NATURAL JOIN b` | The same, for all columns that both have |
 | `a, b` or `a CROSS JOIN b` | All pairs. Conditions in `WHERE` can join them |
 | `(SELECT ...) AS x` | The result of a subquery |
+| `'sales.csv'` | The rows of a CSV file. pintaildb finds out the delimiter, the names and the types from its first 20,480 lines |
+| `read_csv('sales.txt', header = false, delim = ';')` | The same for any file, where you can say what you know. `all_varchar = true` reads everything as text |
 | `range(10)`, `range(2, 10, 3)` | Whole numbers up to the end, without it. `generate_series` includes the end |
 
 A table can get another name with `AS`, also with new names for its columns: `sales AS s (place, day)`. The order in which you write inner joins does not matter for speed: pintaildb scans the largest table and looks up the others.
@@ -75,7 +77,18 @@ FROM busy
 JOIN shops ON shops.city = busy.city;
 ```
 
-`WITH RECURSIVE` is not supported.
+`WITH RECURSIVE` can read its own rows. It starts with the part before `UNION`, and then runs the part after it again and again, each time on the rows that the last step has found, until there are no new ones:
+
+```sql
+WITH RECURSIVE counter AS (
+  SELECT 1 AS n
+  UNION ALL
+  SELECT n + 1 FROM counter WHERE n < 5
+)
+SELECT * FROM counter;
+```
+
+`UNION` drops rows that were found before, so it also ends in graphs with cycles. `UNION ALL` keeps them. The columns have the types of the first part.
 
 ## GROUP BY and HAVING
 

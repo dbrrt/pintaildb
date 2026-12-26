@@ -11,6 +11,7 @@ const vector = @import("vector.zig");
 const run = @import("run.zig");
 const window = @import("window.zig");
 const write = @import("write.zig");
+const csv = @import("csv.zig");
 const Allocator = std.mem.Allocator;
 const Error = sql.Error;
 const Expr = sql.Expr;
@@ -26,14 +27,49 @@ fn single(relation: usize) Set {
     return @as(Set, 1) << @intCast(relation);
 }
 
+/// A file that a statement reads. The table is on `gpa`.
+pub const File = struct { item: *const sql.From, table: Table };
+
+pub const OpenFile = struct {
+    file: std.Io.File,
+    source: csv.Source,
+
+    pub fn open(io: std.Io, diag: *sql.Diagnostic, path: []const u8) error{Sql}!OpenFile {
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e|
+            return diag.fail("cannot open {s}: {s}", .{ path, @errorName(e) });
+        errdefer file.close(io);
+        const size = file.length(io) catch |e|
+            return diag.fail("cannot read {s}: {s}", .{ path, @errorName(e) });
+        return .{ .file = file, .source = .{ .file = .{ .io = io, .file = file, .size = size } } };
+    }
+};
+
+/// Adds a CSV file to a table.
+pub fn load(gpa: Allocator, diag: *sql.Diagnostic, t: *Table, source: csv.Source, options: csv.Options) Error!void {
+    if (std.ascii.isAlphanumeric(options.delimiter) or std.mem.indexOfScalar(u8, "-.\"\r\n", options.delimiter) != null)
+        return diag.fail("this delimiter is not supported", .{});
+    var bad: csv.BadRow = .{};
+    csv.append(gpa, t, source, options, &bad) catch |e| switch (e) {
+        error.BadValue => return diag.fail("line {d}: no valid value for {s}, or too many fields", .{ bad.line, bad.column }),
+        error.ReadFailed => return diag.fail("the file could not be read to its end", .{}),
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Quoted => unreachable, // the loader handles it
+    };
+}
+
 pub const Engine = struct {
     gpa: Allocator,
+    io: std.Io,
+    /// What the statement has read. The caller frees them.
+    files: *std.ArrayList(File),
     arena: Allocator,
     pool: *Pool,
     diag: *sql.Diagnostic,
     tables: []Table,
     /// Strings that repeat, and the same strings with codes that do not.
     twins: std.AutoHashMapUnmanaged(*const Strings, *const Strings) = .empty,
+    /// While a step of WITH RECURSIVE runs, `arena` ends with the step, and this one does not.
+    keep: ?Allocator = null,
     /// Set if every step should print its time.
     profile: ?std.Io = null,
     /// Where the times go instead of stderr.
@@ -48,8 +84,9 @@ pub const Engine = struct {
         const time: f64 = @floatFromInt(s.untilNow(e.profile.?, .awake).toNanoseconds());
         const all = .{time / 1e6} ++ args;
         const list = e.notes orelse return std.debug.print("{d:9.2} ms  " ++ fmt ++ "\n", all);
-        const text = std.fmt.allocPrint(e.arena, "{d:9.2} ms  " ++ fmt, all) catch return;
-        list.append(e.arena, text) catch {};
+        const arena = e.keep orelse e.arena;
+        const text = std.fmt.allocPrint(arena, "{d:9.2} ms  " ++ fmt, all) catch return;
+        list.append(arena, text) catch {};
     }
 
     pub fn select(e: *Engine, q: *const sql.Select) Error!*const Table {
@@ -104,6 +141,41 @@ pub const Engine = struct {
         return .{ .ids = ids, .new = try e.convert(try b.collect(nodes, names), types, names, 0) };
     }
 
+    fn readFile(e: *Engine, item: *const sql.From) Error!*const Table {
+        // A subquery can run more than once.
+        for (e.files.items) |*f| if (f.item == item) return e.viewOf(&f.table);
+        const x = item.file;
+        const since = e.start();
+        const open_file = try OpenFile.open(e.io, e.diag, x.path);
+        defer open_file.file.close(e.io);
+        const source = open_file.source;
+        const sample = try e.arena.alloc(u8, @min(source.size(), 1 << 20));
+        source.read(0, sample) catch return e.diag.fail("the file could not be read to its end", .{});
+        const format = try csv.detect(e.arena, sample, sample.len == source.size(), .{ .header = x.header, .delimiter = x.delimiter, .all_varchar = x.all_varchar }) orelse
+            return e.diag.fail("the lines of {s} have different numbers of fields. If the delimiter is not one of , | ; or a tab, give it with delim", .{x.path});
+        try e.files.ensureUnusedCapacity(e.gpa, 1);
+        var t = try e.emptyTable(format);
+        {
+            errdefer t.deinit(e.gpa);
+            try load(e.gpa, e.diag, &t, source, .{ .header = format.header, .delimiter = format.delimiter, .pool = e.pool });
+        }
+        e.files.appendAssumeCapacity(.{ .item = item, .table = t });
+        e.note(since, "read {d} rows of {s}", .{ t.rows, x.path });
+        return e.viewOf(&e.files.items[e.files.items.len - 1].table);
+    }
+
+    fn emptyTable(e: *Engine, format: csv.Format) Error!Table {
+        const columns = try e.gpa.alloc(table.Column, format.names.len);
+        errdefer e.gpa.free(columns);
+        var done: usize = 0;
+        errdefer for (columns[0..done]) |c| e.gpa.free(c.name);
+        for (columns, format.names, format.types) |*c, name, t| {
+            c.* = .{ .name = try e.gpa.dupe(u8, name), .type = t };
+            done += 1;
+        }
+        return .{ .name = "", .columns = columns };
+    }
+
     fn series(e: *Engine, x: @FieldType(sql.From, "series")) Error!*const Table {
         if (x.step == 0) return e.diag.fail("the step must not be 0", .{});
         const length = (@as(i128, x.end) - x.start) * std.math.sign(x.step);
@@ -144,6 +216,10 @@ pub const Engine = struct {
 
     /// `first` is added to the codes of strings.
     fn convert(e: *Engine, t: *const Table, types: []const Type, names: []const []const u8, first: usize) Error!*const Table {
+        const same = for (t.columns, types) |c, to| {
+            if (!std.meta.eql(c.type, to) or (first > 0 and to.kind == .varchar)) break false;
+        } else true;
+        if (same) return e.rename(t, names);
         const b = try e.blockOf(t);
         const nodes = try e.arena.alloc(NodeIndex, types.len);
         for (nodes, types, t.columns, 0..) |*node, to, c, i| {
@@ -313,12 +389,75 @@ pub const Engine = struct {
     fn with(e: *Engine, q: *const sql.Select, names: ?*const Names) Error!?*const Names {
         var scope = names;
         for (q.with) |w| {
-            const t = try e.query(w.select, scope, null);
             const next = try e.arena.create(Names);
-            next.* = .{ .name = w.name, .table = try e.rename(t, w.columns), .outer = scope };
+            next.* = .{ .name = w.name, .table = undefined, .outer = scope };
+            next.table = if (w.recursive) try e.recursive(w, scope, enoughRows(q, w.name)) else try e.rename(try e.query(w.select, scope, null), w.columns);
             scope = next;
         }
         return scope;
+    }
+
+    /// How many rows of `name` are enough for a query, if it only reads the first few.
+    fn enoughRows(q: *const sql.Select, name: []const u8) usize {
+        const all = std.math.maxInt(usize);
+        const limit = q.limit orelse return all;
+        if (q.from.len != 1 or q.from[0].* != .table or !std.ascii.eqlIgnoreCase(q.from[0].table.name, name)) return all;
+        if (q.distinct or q.where != null or q.group_by.len > 0 or q.group_all or q.having != null or q.qualify != null or q.order_by.len > 0) return all;
+        for (q.items) |item| if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr) or hasQuery(item.expr.expr))) return all;
+        return q.offset +| limit;
+    }
+
+    /// Runs `a UNION b`, where `b` reads the rows that the last step has found, until there are no more.
+    fn recursive(e: *Engine, w: sql.With, scope: ?*const Names, enough: usize) Error!*const Table {
+        const arena = e.arena;
+        var used = false;
+        var self: Names = .{ .name = w.name, .table = null, .outer = scope, .used = &used };
+        const q = w.select;
+        const both = if (q.with.len == 0 and q.order_by.len == 0 and q.limit == null and q.offset == 0 and q.from.len == 1 and q.from[0].* == .set) q.from[0].set else null;
+        // It does not have to be recursive.
+        if (both == null or both.?.op != .@"union") return e.rename(try e.query(q, &self, null), w.columns);
+
+        const left = try e.rename(try e.query(both.?.left, &self, null), w.columns);
+        const types = try arena.alloc(Type, left.columns.len);
+        const names = try arena.alloc([]const u8, left.columns.len);
+        const lists = try arena.alloc(Found.List, left.columns.len);
+        for (types, names, lists, left.columns) |*t, *name, *list, c| {
+            t.* = c.type;
+            name.* = c.name;
+            list.* = .{};
+        }
+        var found: Found = .{ .gpa = e.gpa, .arena = arena, .types = types, .names = names, .columns = lists };
+        defer found.deinit();
+        _ = try found.add(left, both.?.all);
+        self.table = try found.tableOf(arena, 0);
+
+        // Two arenas take turns: a step reads what the one before has left.
+        var arenas: [2]std.heap.ArenaAllocator = .{ .init(e.gpa), .init(e.gpa) };
+        defer for (&arenas) |*a| a.deinit();
+        var first: u32 = 0;
+        var step: usize = 0;
+        while (true) : (step += 1) {
+            if (found.rows == first or found.rows >= enough) break;
+            const now = &arenas[step % 2];
+            _ = now.reset(.{ .retain_with_limit = 1 << 20 });
+            first = found.rows;
+            const rows = try e.recursiveStep(now.allocator(), both.?.right, &self, types, names);
+            if (@as(usize, found.rows) + rows.rows >= vector.absent) return e.diag.fail("{s} gives too many rows", .{w.name});
+            self.table = if (try found.add(rows, both.?.all)) rows else try found.tableOf(now.allocator(), first);
+            if (!used) break; // more steps would only repeat it
+        }
+        return found.tableOf(arena, 0);
+    }
+
+    fn recursiveStep(e: *Engine, arena: Allocator, q: *const sql.Select, scope: *const Names, types: []const Type, names: []const []const u8) Error!*const Table {
+        const before = .{ e.arena, e.keep, e.twins };
+        defer e.arena, e.keep, e.twins = before;
+        if (e.keep == null) e.keep = e.arena;
+        e.arena = arena;
+        e.twins = .empty;
+        const t = try e.query(q, scope, null);
+        if (t.columns.len != types.len) return e.diag.fail("both sides need the same number of columns", .{});
+        return e.convert(t, types, names, 0);
     }
 
     fn rename(e: *Engine, t: *const Table, names: []const []const u8) Error!*const Table {
@@ -345,24 +484,208 @@ pub const Engine = struct {
 
     fn lookup(e: *Engine, name: []const u8, names: ?*const Names) Error!*const Table {
         var scope = names;
-        while (scope) |s| : (scope = s.outer) if (std.ascii.eqlIgnoreCase(s.name, name)) return s.table;
-        for (e.tables) |*t| if (std.ascii.eqlIgnoreCase(t.name, name)) {
-            const view = try e.arena.create(Table);
-            view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
-            for (view.columns, t.columns) |*c, *base| if (c.type.kind == .varchar) {
-                const strings = try e.arena.create(Strings);
-                strings.* = if (base.texts) |all| .{ .items = all, .repeats = &base.equal } else .{ .items = base.dictionary.keys(), .lookup = &base.dictionary };
-                c.strings = strings;
-            };
-            for (view.columns) |*c| c.type.bits = 64;
-            return view;
+        while (scope) |s| : (scope = s.outer) if (std.ascii.eqlIgnoreCase(s.name, name)) {
+            if (s.used) |used| used.* = true;
+            return s.table orelse e.diag.fail("{s} can only read itself on the right side of UNION, without ORDER BY or LIMIT", .{name});
         };
+        for (e.tables) |*t| if (std.ascii.eqlIgnoreCase(t.name, name)) return e.viewOf(t);
         return e.diag.fail("there is no table {s}", .{name});
+    }
+
+    /// A stored table as queries see it.
+    fn viewOf(e: *Engine, t: *Table) Error!*const Table {
+        const view = try e.arena.create(Table);
+        view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
+        for (view.columns, t.columns) |*c, *base| if (c.type.kind == .varchar) {
+            const strings = try e.arena.create(Strings);
+            strings.* = if (base.texts) |all| .{ .items = all, .repeats = &base.equal } else .{ .items = base.dictionary.keys(), .lookup = &base.dictionary };
+            c.strings = strings;
+        };
+        for (view.columns) |*c| c.type.bits = 64;
+        return view;
     }
 };
 
 /// Tables that WITH gives a name.
-const Names = struct { name: []const u8, table: *const Table, outer: ?*const Names };
+const Names = struct {
+    name: []const u8,
+    /// Null while the first part of a recursive query runs, which cannot read it yet.
+    table: ?*const Table,
+    outer: ?*const Names,
+    /// Set once somebody reads it.
+    used: ?*bool = null,
+};
+
+/// Rows that a recursive query has found so far. `gpa` has the lists, `arena` the strings.
+const Found = struct {
+    gpa: Allocator,
+    arena: Allocator,
+    types: []const Type,
+    names: []const []const u8,
+    columns: []List,
+    rows: u32 = 0,
+    /// If no row may be there twice: for each row its number, counted from 1, below the 32 bits of
+    /// its hash. 0 is a free place. The size is a power of two.
+    seen: []u64 = &.{},
+
+    const List = struct {
+        /// For strings the position in `texts`.
+        values: std.ArrayList(i64) = .empty,
+        valid: std.ArrayList(bool) = .empty,
+        texts: std.ArrayList([]const u8) = .empty,
+    };
+
+    fn deinit(f: *Found) void {
+        for (f.columns) |*c| {
+            c.values.deinit(f.gpa);
+            c.valid.deinit(f.gpa);
+            c.texts.deinit(f.gpa);
+        }
+        f.gpa.free(f.seen);
+    }
+
+    /// Adds the rows of `t`, or only those that are new. Returns whether these were all.
+    fn add(f: *Found, t: *const Table, all: bool) Allocator.Error!bool {
+        if (t.rows == 0) return true;
+        const ids: ?[]const u32 = if (all) null else try f.news(t);
+        defer if (ids) |x| f.gpa.free(x);
+        const n = if (ids) |x| x.len else t.rows;
+        for (f.columns, t.columns, f.types) |*to, from, kind| {
+            const valid = try to.valid.addManyAsSlice(f.gpa, n);
+            if (from.valid) |bits| {
+                for (valid, 0..) |*v, i| v.* = table.getBit(bits, if (ids) |x| x[i] else i);
+            } else @memset(valid, true);
+            const values = try to.values.addManyAsSlice(f.gpa, n);
+            if (kind.kind == .varchar) {
+                const texts = try to.texts.addManyAsSlice(f.gpa, n);
+                @memset(texts, "");
+                for (values, texts, valid, 0..) |*v, *text, there, i| {
+                    v.* = @intCast(f.rows + i);
+                    // The text goes away with the step that made it.
+                    if (there) text.* = try f.arena.dupe(u8, textAt(from, if (ids) |x| x[i] else i));
+                }
+            } else switch (from.values) {
+                inline else => |items| if (ids) |x| {
+                    for (values, x) |*v, id| v.* = items[id];
+                } else for (values, items[0..n]) |*v, item| {
+                    v.* = item;
+                },
+            }
+        }
+        f.rows += @intCast(n);
+        return n == t.rows;
+    }
+
+    fn textAt(c: table.Column, row: usize) []const u8 {
+        return switch (c.values) {
+            inline else => |items| c.strings.?.items[@intCast(items[row])],
+        };
+    }
+
+    /// The rows of `t` that are not there yet, each once. Notes them as seen.
+    fn news(f: *Found, t: *const Table) Allocator.Error![]const u32 {
+        const hashes = try f.gpa.alloc(u64, t.rows);
+        defer f.gpa.free(hashes);
+        @memset(hashes, 0);
+        for (t.columns, f.types) |c, kind| {
+            for (hashes, 0..) |*h, i| {
+                const valid = if (c.valid) |bits| table.getBit(bits, i) else true;
+                const x: u64 = if (!valid) 0x9e37 else if (kind.kind == .varchar) std.hash.Wyhash.hash(1, textAt(c, i)) else switch (c.values) {
+                    inline else => |items| @bitCast(@as(i64, items[i])),
+                };
+                const mixed = (h.* ^ x) *% 0x9e3779b97f4a7c15;
+                h.* = mixed ^ (mixed >> 32);
+            }
+        }
+        const most = f.rows + t.rows;
+        if (most * 2 > f.seen.len) {
+            const larger = try f.gpa.alloc(u64, std.math.ceilPowerOfTwoAssert(usize, @max(most * 4, 64)));
+            @memset(larger, 0);
+            for (f.seen) |entry| if (entry != 0) {
+                var at: usize = @intCast(entry >> 32);
+                while (larger[at & (larger.len - 1)] != 0) at += 1;
+                larger[at & (larger.len - 1)] = entry;
+            };
+            f.gpa.free(f.seen);
+            f.seen = larger;
+        }
+        const ids = try f.gpa.alloc(u32, t.rows);
+        errdefer f.gpa.free(ids);
+        var n: usize = 0;
+        const mask = f.seen.len - 1;
+        for (hashes, 0..) |h, i| {
+            if (i + 16 < hashes.len) @prefetch(&f.seen[@as(u32, @truncate(hashes[i + 16])) & mask], .{ .rw = .write });
+            const short: u32 = @truncate(h);
+            var at: usize = short;
+            const found = while (true) : (at += 1) {
+                const entry = f.seen[at & mask];
+                if (entry == 0) break false;
+                if (entry >> 32 == short and f.same(t, ids, i, @as(u32, @truncate(entry)) - 1)) break true;
+            };
+            if (found) continue;
+            f.seen[at & mask] = @as(u64, short) << 32 | (f.rows + n + 1);
+            ids[n] = @intCast(i);
+            n += 1;
+        }
+        return f.gpa.realloc(ids, n);
+    }
+
+    /// Whether row `i` of `t` is the row `seen`, which `ids` has if it is new too.
+    fn same(f: *const Found, t: *const Table, ids: []const u32, i: usize, seen: usize) bool {
+        for (f.columns, t.columns, f.types) |old, c, kind| {
+            const valid = if (c.valid) |bits| table.getBit(bits, i) else true;
+            const new = seen >= f.rows;
+            const other = if (new) ids[seen - f.rows] else 0;
+            const there = if (!new) old.valid.items[seen] else if (c.valid) |bits| table.getBit(bits, other) else true;
+            if (valid != there) return false;
+            if (!valid) continue;
+            if (kind.kind == .varchar) {
+                if (!std.mem.eql(u8, textAt(c, i), if (new) textAt(c, other) else old.texts.items[seen])) return false;
+            } else switch (c.values) {
+                inline else => |items| if (items[i] != (if (new) items[other] else old.values.items[seen])) return false,
+            }
+        }
+        return true;
+    }
+
+    /// The rows from `first` on.
+    fn tableOf(f: *const Found, arena: Allocator, first: u32) Allocator.Error!*const Table {
+        const rows = f.rows - first;
+        const result = try arena.create(Table);
+        result.* = .{ .name = "", .columns = try arena.alloc(table.Column, f.columns.len), .rows = rows };
+        for (result.columns, f.columns, f.types, f.names) |*to, from, t, name| {
+            to.* = .{ .name = name, .type = t };
+            const values = from.values.items[first..];
+            const valid = from.valid.items[first..];
+            const text = t.kind == .varchar;
+            if (text) {
+                const strings = try arena.create(Strings);
+                const equal = try arena.create(table.Equal);
+                equal.* = .unknown;
+                strings.* = .{ .items = try arena.dupe([]const u8, from.texts.items[first..]), .repeats = equal, .temporary = true };
+                to.strings = strings;
+            }
+            if (rows == 0) continue;
+            const offset: i64 = if (text) first else 0;
+            to.min, to.max = std.mem.minMax(i64, values);
+            to.min -= offset;
+            to.max -= offset;
+            to.values = try .alloc(arena, rows, to.min, to.max);
+            switch (to.values) {
+                inline else => |items| for (items, values) |*v, x| {
+                    v.* = @intCast(x - offset);
+                },
+            }
+            if (std.mem.indexOfScalar(bool, valid, false) != null) {
+                const bits = try arena.alloc(u64, table.bitWords(rows));
+                @memset(bits, std.math.maxInt(u64));
+                for (valid, 0..) |v, i| if (!v) table.clearBit(bits, i);
+                to.valid = bits;
+            }
+        }
+        return result;
+    }
+};
 
 const Relation = struct {
     name: []const u8,
@@ -681,6 +1004,7 @@ const Block = struct {
         const e = b.e;
         switch (item.*) {
             .table => |t| _ = try b.addRelation(.{ .name = t.alias, .table = try e.rename(try e.lookup(t.name, b.names), t.columns), .kind = .inner }),
+            .file => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.readFile(item), x.columns), .kind = .inner }),
             .query => |q| _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.query(q.select, b.names, null), q.columns), .kind = .inner }),
             .values => |v| _ = try b.addRelation(.{ .name = v.alias, .table = try e.rename(try e.constants(v.rows), v.columns), .kind = .inner }),
             .series => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.series(x), x.columns), .kind = .inner }),
@@ -1133,7 +1457,7 @@ const Block = struct {
         const equal = strings.repeats orelse return arg;
         if (equal.* == .unknown) {
             const since = e.start();
-            equal.* = try table.findEqual(if (strings.temporary) e.arena else e.gpa, e.pool, strings.items);
+            equal.* = try table.findEqual(if (strings.temporary) e.keep orelse e.arena else e.gpa, e.pool, strings.items);
             e.note(since, "  equal ones of {d} strings", .{strings.items.len});
         }
         const twin = try e.twins.getOrPut(e.arena, strings);
@@ -3287,7 +3611,7 @@ const References = struct {
 
     fn source(f: *References, from: *const sql.From) Error!void {
         switch (from.*) {
-            .table, .series => {},
+            .table, .series, .file => {},
             .query => |x| try f.query(x.select),
             .values => |x| for (x.rows) |row| for (row) |e| try f.visit(e),
             .set => |x| {

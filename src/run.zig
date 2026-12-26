@@ -147,12 +147,13 @@ pub const Worker = struct {
     built_rows: usize = 0,
     built_ids: []std.ArrayList(u32) = &.{},
     built_keys: []std.ArrayList(i64) = &.{},
-    grouper: ?Grouper = null,
+    /// Not inside of the worker, because it is large.
+    grouper: ?*Grouper = null,
 
     pub fn deinit(w: *Worker) void {
         for (w.built_ids) |*l| l.deinit(w.gpa);
         for (w.built_keys) |*l| l.deinit(w.gpa);
-        if (w.grouper) |*g| g.groups.deinit();
+        if (w.grouper) |g| g.groups.deinit();
         w.arena.deinit();
     }
 
@@ -190,7 +191,13 @@ pub const Worker = struct {
                 // Not in place: a failure must not leave half of a grouper behind.
                 const key_registers = try arena.alloc([vector_size]i64, g.keys.len + 1);
                 const groups: Groups = try .init(w.gpa, g, 0);
-                w.grouper = .{ .plan = g, .groups = groups, .key_registers = key_registers };
+                const grouper = arena.create(Grouper) catch |e| {
+                    var unused = groups;
+                    unused.deinit();
+                    return e;
+                };
+                grouper.* = .{ .plan = g, .groups = groups, .key_registers = key_registers };
+                w.grouper = grouper;
             },
         }
     }
@@ -216,7 +223,7 @@ pub const Worker = struct {
                 try w.push(0, &batch);
             }
         }
-        if (w.grouper) |*g| if (g.plan.layout.direct == null) try g.partition(arena);
+        if (w.grouper) |g| if (g.plan.layout.direct == null) try g.partition(arena);
     }
 
     fn push(w: *Worker, i: usize, b: *const Batch) Allocator.Error!void {
@@ -471,11 +478,11 @@ pub fn execute(gpa: Allocator, arena: Allocator, p: *Pipeline, pool: *Pool, diag
     if (used == 0) {
         used = 1;
         try workers[0].prepare();
-        if (workers[0].grouper) |*g| if (g.plan.layout.direct == null) try g.partition(workers[0].arena.allocator());
+        if (workers[0].grouper) |g| if (g.plan.layout.direct == null) try g.partition(workers[0].arena.allocator());
     }
     var k: usize = 0;
     for (workers) |*w| if (w.prepared) {
-        std.mem.swap(Worker, &workers[k], w);
+        if (&workers[k] != w) std.mem.swap(Worker, &workers[k], w);
         k += 1;
     };
     return workers[0..used];
@@ -1433,13 +1440,13 @@ const Merger = struct {
                 continue;
             }
             if (s.workers.len == 1 and !s.workers[0].grouper.?.spilling) {
-                const w = &s.workers[0].grouper.?;
+                const w = s.workers[0].grouper.?;
                 for (w.order[w.starts[p]..w.starts[p + 1]]) |i| try m.add(first.row(i));
                 continue;
             }
             var expected: usize = 0;
             for (s.workers) |*worker| {
-                const w = &worker.grouper.?;
+                const w = worker.grouper.?;
                 expected += w.starts[p + 1] - w.starts[p] + w.spills[p].count();
             }
             if (expected == 0) continue;
@@ -1452,7 +1459,7 @@ const Merger = struct {
             const slots = m.slots[0..size];
             @memset(slots, 0);
             for (s.workers) |*worker| {
-                const w = &worker.grouper.?;
+                const w = worker.grouper.?;
                 const order = w.order[w.starts[p]..w.starts[p + 1]];
                 for (order, 0..) |i, at| {
                     if (at + 8 < order.len) @prefetch(w.groups.row(order[at + 8]), .{});

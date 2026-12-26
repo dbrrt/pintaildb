@@ -92,6 +92,8 @@ pub const JoinKind = enum { inner, left, right, full };
 pub const From = union(enum) {
     table: struct { name: []const u8, alias: []const u8, columns: []const []const u8 },
     query: struct { select: *const Select, alias: []const u8, columns: []const []const u8 },
+    /// Null is what the file itself tells.
+    file: struct { path: []const u8, header: ?bool = null, delimiter: ?u8 = null, all_varchar: bool = false, alias: []const u8, columns: []const []const u8 },
     values: struct { rows: []const []const *const Expr, alias: []const u8, columns: []const []const u8 },
     /// `last` tells whether `end` belongs to it.
     series: struct { start: i64, end: i64, step: i64, last: bool, name: []const u8, alias: []const u8, columns: []const []const u8 },
@@ -107,7 +109,8 @@ pub const From = union(enum) {
         natural: bool = false,
     },
 };
-pub const With = struct { name: []const u8, columns: []const []const u8, select: *const Select };
+/// A `recursive` one can read its own rows.
+pub const With = struct { name: []const u8, columns: []const []const u8, select: *const Select, recursive: bool = false };
 pub const Select = struct {
     with: []const With = &.{},
     distinct: bool = false,
@@ -382,7 +385,7 @@ pub const Parser = struct {
         defer p.depth -= 1;
         var with: std.ArrayList(With) = .empty;
         if (try p.accept("with")) {
-            if (p.at("recursive")) return p.diag.fail("WITH RECURSIVE is not supported yet", .{});
+            const recursive = try p.accept("recursive");
             while (true) {
                 const name = try p.identifier();
                 const columns = try p.columnNames();
@@ -390,7 +393,7 @@ pub const Parser = struct {
                 try p.expect("(");
                 const query = try p.select();
                 try p.expect(")");
-                try with.append(p.arena, .{ .name = name, .columns = columns, .select = query });
+                try with.append(p.arena, .{ .name = name, .columns = columns, .select = query, .recursive = recursive });
                 if (!try p.accept(",")) break;
             }
         }
@@ -604,14 +607,53 @@ pub const Parser = struct {
             try p.expect(")");
             const as = try p.alias() orelse "";
             item.* = .{ .query = .{ .select = query, .alias = as, .columns = try p.columnNames() } };
+        } else if (p.token.tag == .string) {
+            const path = try p.string();
+            for ([_][]const u8{ ".csv", ".tsv" }) |end| {
+                if (std.ascii.endsWithIgnoreCase(path, end)) break;
+            } else return p.diag.fail("only files that end in .csv or .tsv can be read by name. read_csv('{s}') reads others", .{path});
+            const as = try p.alias() orelse std.fs.path.stem(path);
+            item.* = .{ .file = .{ .path = path, .alias = as, .columns = try p.columnNames() } };
         } else {
             const name = try p.identifier();
             const is = std.ascii.eqlIgnoreCase;
+            if (p.at("(") and (is(name, "read_csv") or is(name, "read_csv_auto"))) return p.readCsv(name, item);
             if (p.at("(") and (is(name, "range") or is(name, "generate_series"))) return p.series(name, item);
             const as = try p.alias() orelse name;
             item.* = .{ .table = .{ .name = name, .alias = as, .columns = try p.columnNames() } };
         }
         return item;
+    }
+
+    /// read_csv('path', header = true, delim = ';', all_varchar = true)
+    fn readCsv(p: *Parser, name: []const u8, item: *From) Error!*const From {
+        try p.expect("(");
+        var file: @FieldType(From, "file") = .{ .path = try p.string(), .alias = name, .columns = &.{} };
+        while (try p.accept(",")) {
+            const option = try p.identifier();
+            const is = std.ascii.eqlIgnoreCase;
+            try p.expect("=");
+            if (is(option, "header")) {
+                file.header = try p.truth();
+            } else if (is(option, "all_varchar")) {
+                file.all_varchar = try p.truth();
+            } else if (is(option, "delim") or is(option, "sep")) {
+                const text = try p.string();
+                if (text.len != 1) return p.diag.fail("the delimiter must be one byte", .{});
+                file.delimiter = text[0];
+            } else return p.diag.fail("read_csv does not support {s} yet", .{option});
+        }
+        try p.expect(")");
+        file.alias = try p.alias() orelse name;
+        file.columns = try p.columnNames();
+        item.* = .{ .file = file };
+        return item;
+    }
+
+    fn truth(p: *Parser) Error!bool {
+        if (try p.accept("true")) return true;
+        if (try p.accept("false")) return false;
+        return p.unexpected("true or false");
     }
 
     /// Whole numbers from a function: range(end), or range(start, end, step).

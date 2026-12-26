@@ -6,7 +6,7 @@
 
     uv run bench/run.py [--sf 1] [--threads 1 8] [--rounds 3] [--runs 5]
     uv run bench/run.py --suite tpch                       (the 22 queries, all tables)
-    uv run bench/run.py --suite operators                  (windows, text and sorting, on orders)
+    uv run bench/run.py --suite operators                  (windows, text, recursion and sorting)
     uv run bench/run.py --against <older pintaildb binary>
     uv run bench/run.py --record bench/results/<name>.json     (idle machine only)
     uv run bench/run.py --ratchet bench/results/<name>.json
@@ -77,6 +77,14 @@ OPERATORS = {
         SELECT o_orderpriority || o_orderstatus AS k, count(*) AS n FROM orders GROUP BY k ORDER BY k""",
     "Text: group by first letters": """
         SELECT left(o_comment, 3) AS k, count(*) AS n FROM orders GROUP BY k ORDER BY n DESC, k LIMIT 5""",
+    "Recursion: 20,000 steps of one row": """
+        WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 20000) SELECT count(*) AS c, sum(n) AS s FROM t""",
+    "Recursion: a tree of 1,000,000 rows": """
+        WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n * 2 + x.range FROM t, range(2) x WHERE n < 500000)
+        SELECT count(*) AS c, sum(n) AS s FROM t""",
+    "Recursion: the same tree without repeats": """
+        WITH RECURSIVE t AS (SELECT 1 AS n UNION SELECT n * 2 + x.range FROM t, range(2) x WHERE n < 500000)
+        SELECT count(*) AS c, sum(n) AS s FROM t""",
     "Sort: all orders by price, 10 from the middle": """
         SELECT o_orderkey, o_totalprice FROM orders ORDER BY o_totalprice, o_orderkey LIMIT 10 OFFSET 700000""",
 }

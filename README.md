@@ -42,7 +42,8 @@ Basel,1,2.25
 
 - `CREATE TABLE` with integer types, `DECIMAL` up to 18 digits, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `VARCHAR`, with `NULL` and `NOT NULL`
 - `COPY ... FROM` a CSV file, with `HEADER` and `DELIMITER`, and quoted fields
-- `SELECT` with inner, left, right and full joins, subqueries (`IN`, `EXISTS`, scalar and correlated ones), `WITH`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `UNION`, `INTERSECT` and `EXCEPT`
+- `SELECT ... FROM 'file.csv'` and `read_csv`, which find out the format and the types
+- `SELECT` with inner, left, right and full joins, subqueries (`IN`, `EXISTS`, scalar and correlated ones), `WITH`, `WITH RECURSIVE`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `UNION`, `INTERSECT` and `EXCEPT`
 - Window functions with frames, named windows, and `QUALIFY`
 - `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE AS`, `DROP TABLE`, `VALUES`, and `SET threads`
 - `COPY ... TO` a CSV file, on all threads

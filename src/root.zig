@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Diagnostic = sql.Diagnostic;
 
-/// Rows that a query gave. Valid until its arena is freed or a table changes.
+/// Rows that a query gave. Valid until its arena is freed or the next statement runs.
 pub const Result = struct {
     table: *const table.Table,
 
@@ -32,6 +32,8 @@ pub const Database = struct {
     /// Prints the time of every step of a query to stderr.
     profile: bool = false,
     tables: std.ArrayList(table.Table) = .empty,
+    /// Files that the last statement has read. Its result can point into them.
+    files: std.ArrayList(plan.File) = .empty,
     /// Says what went wrong after `error.Sql`.
     diag: Diagnostic = .{},
 
@@ -48,9 +50,16 @@ pub const Database = struct {
 
     pub fn deinit(db: *Database) void {
         if (db.pool) |p| p.destroy();
+        db.closeFiles();
+        db.files.deinit(db.allocator());
         for (db.tables.items) |*t| t.deinit(db.allocator());
         db.tables.deinit(db.allocator());
         db.recycler.deinit();
+    }
+
+    fn closeFiles(db: *Database) void {
+        for (db.files.items) |*f| f.table.deinit(db.allocator());
+        db.files.clearRetainingCapacity();
     }
 
     /// Memory of `gpa`, where large blocks are used again. An arena for `execute` is faster on it.
@@ -60,20 +69,16 @@ pub const Database = struct {
     }
 
     /// Runs one statement. A SELECT returns its result, which is valid until the
-    /// arena is freed or the table changes.
+    /// arena is freed or the next statement runs.
     pub fn execute(db: *Database, arena: Allocator, statement: sql.Statement) !?Result {
+        db.closeFiles();
         switch (statement) {
             .create_table => |c| if (try db.makeRoom(c.name, c.exists)) try db.createTable(c.name, c.columns),
             .copy => |c| {
                 const t = try db.find(c.name);
-                if (std.ascii.isAlphanumeric(c.delimiter) or std.mem.indexOfScalar(u8, "-.\"\r\n", c.delimiter) != null)
-                    return db.diag.fail("this delimiter is not supported", .{});
-                const file = std.Io.Dir.cwd().openFile(db.io, c.path, .{}) catch |e|
-                    return db.diag.fail("cannot open {s}: {s}", .{ c.path, @errorName(e) });
-                defer file.close(db.io);
-                const size = file.length(db.io) catch |e|
-                    return db.diag.fail("cannot read {s}: {s}", .{ c.path, @errorName(e) });
-                try db.load(t, .{ .file = .{ .io = db.io, .file = file, .size = size } }, .{ .header = c.header, .delimiter = c.delimiter, .pool = try db.workers() });
+                const file = try plan.OpenFile.open(db.io, &db.diag, c.path);
+                defer file.file.close(db.io);
+                try plan.load(db.allocator(), &db.diag, t, file.source, .{ .header = c.header, .delimiter = c.delimiter, .pool = try db.workers() });
             },
             .create_table_as => |c| {
                 if (c.exists == .keep and db.position(c.name) != null) return null;
@@ -164,7 +169,7 @@ pub const Database = struct {
     }
 
     fn engine(db: *Database, arena: Allocator) !plan.Engine {
-        return .{ .gpa = db.allocator(), .arena = arena, .pool = try db.workers(), .diag = &db.diag, .tables = db.tables.items, .profile = if (db.profile) db.io else null };
+        return .{ .gpa = db.allocator(), .io = db.io, .files = &db.files, .arena = arena, .pool = try db.workers(), .diag = &db.diag, .tables = db.tables.items, .profile = if (db.profile) db.io else null };
     }
 
     fn insert(db: *Database, arena: Allocator, name: []const u8, names: []const []const u8, q: *const sql.Select) !void {
@@ -197,16 +202,6 @@ pub const Database = struct {
 
     pub fn parser(db: *Database, arena: Allocator, text: []const u8) !sql.Parser {
         return .init(arena, text, &db.diag);
-    }
-
-    fn load(db: *Database, t: *table.Table, source: csv.Source, options: csv.Options) !void {
-        var bad: csv.BadRow = .{};
-        csv.append(db.allocator(), t, source, options, &bad) catch |e| switch (e) {
-            error.BadValue => return db.diag.fail("line {d}: no valid value for {s}, or too many fields", .{ bad.line, bad.column }),
-            error.ReadFailed => return db.diag.fail("the file could not be read to its end", .{}),
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Quoted => unreachable, // the loader handles it
-        };
     }
 
     fn find(db: *Database, name: []const u8) !*table.Table {
@@ -271,7 +266,7 @@ fn check(gpa: Allocator, threads: usize, data: []const u8, query: []const u8, ou
     defer arena.deinit();
     var p = try db.parser(arena.allocator(), people);
     _ = try db.execute(arena.allocator(), (try p.next()).?);
-    try db.load(&db.tables.items[0], .{ .text = data }, .{ .header = true, .delimiter = ',', .pool = try db.workers(), .block_size = if (data.len < 1000) 7 else 1 << 16 });
+    try plan.load(db.allocator(), &db.diag, &db.tables.items[0], .{ .text = data }, .{ .header = true, .delimiter = ',', .pool = try db.workers(), .block_size = if (data.len < 1000) 7 else 1 << 16 });
     p = db.parser(arena.allocator(), query) catch |e| return explain(&db, e, out);
     const statement = p.next() catch |e| return explain(&db, e, out);
     const result = db.execute(arena.allocator(), statement.?) catch |e| return explain(&db, e, out);
@@ -326,7 +321,7 @@ fn expectJoin(query: []const u8, expected: []const u8) !void {
         var p = try db.parser(a, "CREATE TABLE t (id BIGINT, a BIGINT, s VARCHAR); CREATE TABLE u (a BIGINT, s VARCHAR, q DECIMAL(9,2))");
         while (try p.next()) |s| _ = try db.execute(a, s);
         for (db.tables.items, [_][]const u8{ "1,1,x\n2,2,\n3,,y\n4,2,\"x,\"\"\n\"\n5,7,z\n", "1,x,1.50\n2,y,\n2,x,2.25\n,z,9.00\n" }) |*t, text|
-            try db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = 4, .plain_from = if (round < 2) 1000 else 0 });
+            try plan.load(db.allocator(), &db.diag, t, .{ .text = text }, .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = 4, .plain_from = if (round < 2) 1000 else 0 });
         run_: {
             p = db.parser(a, query) catch |e| break :run_ try explain(&db, e, &out.writer);
             const statement = p.next() catch |e| break :run_ try explain(&db, e, &out.writer);
@@ -358,11 +353,11 @@ test "strings that hardly repeat" {
     for (0..20_100) |i| try data.writer.print("s{d},{d},1,2020-01-01\n", .{ i % 20_000, i });
     const t = &db.tables.items[0];
     const options: csv.Options = .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = 5000 };
-    try db.load(t, .{ .text = "s5,1,1,2020-01-01\nx,2,2,2020-01-01\n" }, options);
+    try plan.load(db.allocator(), &db.diag, t, .{ .text = "s5,1,1,2020-01-01\nx,2,2,2020-01-01\n" }, options);
     try testing.expect(t.columns[0].texts == null);
-    try db.load(t, .{ .text = data.written() }, options);
+    try plan.load(db.allocator(), &db.diag, t, .{ .text = data.written() }, options);
     try testing.expect(t.columns[0].texts != null);
-    try db.load(t, .{ .text = "x,3,3,2020-01-01\n" }, options);
+    try plan.load(db.allocator(), &db.diag, t, .{ .text = "x,3,3,2020-01-01\n" }, options);
     for ([_][2][]const u8{
         .{ "SELECT count(DISTINCT k) AS n FROM t", "n\n20001\n" },
         .{ "SELECT k, count(*) AS n, sum(price) AS p FROM t GROUP BY k ORDER BY n DESC, k LIMIT 2", "k,n,p\ns5,3,3.00\ns0,2,2.00\n" },
@@ -492,6 +487,34 @@ test "text" {
     try expectScript("SELECT substring('hällo', -4, 2) AS a, substring('hello', 0, 2) AS b, left('hällo', -1) AS c, right('hällo', 4) AS d, replace('abcab', 'ab', 'x') AS e, strpos('hällo', 'l') AS f, contains('abc', 'bc') AS g", "a,b,c,d,e,f,g\näl,h,häll,ällo,xcx,3,true\n");
 }
 
+test "recursive queries" {
+    try expectScript("WITH RECURSIVE t(a, b) AS (SELECT 1, 'x' UNION ALL SELECT a + 1, b || 'y' FROM t WHERE a < 4) SELECT * FROM t", "a,b\n1,x\n2,xy\n3,xyy\n4,xyyy\n");
+    try expectScript("WITH RECURSIVE t AS (SELECT 1 AS n UNION SELECT (n * 2) % 7 FROM t) SELECT * FROM t", "n\n1\n2\n4\n");
+    try expectScript("WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 3", "n\n1\n2\n3\n");
+    try expectScript("WITH RECURSIVE t AS (SELECT n + 1 AS n FROM t) SELECT * FROM t", "t can only read itself on the right side of UNION, without ORDER BY or LIMIT");
+    try expectScript("WITH RECURSIVE t AS (SELECT 9223372036854775806 AS n UNION ALL SELECT n + 1 FROM t) SELECT * FROM t", "a value does not fit in 64 bits");
+}
+
+test "reading files in FROM" {
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(testing.io, .{ .sub_path = "a.csv", .data = "id;name;day\n1;x;2024-01-05\n2;;2024-02-06\n" });
+    try dir.dir.writeFile(testing.io, .{ .sub_path = "bad.csv", .data = "a,b\n1,2\n3\n" });
+    var buffer: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    for ([_][3][]const u8{
+        .{ "SELECT a.name, id + 1 AS n, year(day) AS y FROM '", "/a.csv'", "name,n,y\nx,2,2024\nNULL,3,2024\n" },
+        .{ "SELECT count(*) AS n, min(column0) AS m FROM read_csv('", "/a.csv', header = false, all_varchar = true)", "n,m\n3,1\n" },
+        .{ "WITH RECURSIVE t AS (SELECT 0 AS n UNION ALL SELECT n + 1 FROM t JOIN read_csv('", "/a.csv') f ON f.id = n + 1) SELECT max(n) AS m FROM t", "m\n2\n" },
+        .{ "SELECT * FROM '", "/a.csv' WHERE id = 'x'", "comparing bigint with varchar is not supported" },
+        .{ "SELECT * FROM read_csv('", "/a.csv', skip = 1)", "read_csv does not support skip yet" },
+    }) |c| {
+        const script = try std.mem.concat(testing.allocator, u8, &.{ c[0], path, c[1] });
+        defer testing.allocator.free(script);
+        try expectScript(script, c[2]);
+    }
+}
+
 test "timestamps" {
     try expectScript("CREATE TABLE t (a TIMESTAMP); INSERT INTO t VALUES ('2024-02-29 23:59:59.25'), (TIMESTAMP '1969-12-31 12:00:00'), (DATE '2024-01-01'), (NULL); SELECT a, a + INTERVAL 12 MONTH AS b, date_trunc('week', a) AS c, a::DATE AS d, hour(a) AS h FROM t", "a,b,c,d,h\n2024-02-29 23:59:59.25,2025-02-28 23:59:59.25,2024-02-26 00:00:00,2024-02-29,23\n1969-12-31 12:00:00,1970-12-31 12:00:00,1969-12-29 00:00:00,1969-12-31,12\n2024-01-01 00:00:00,2025-01-01 00:00:00,2024-01-01 00:00:00,2024-01-01,0\nNULL,NULL,NULL,NULL,NULL\n");
     try expectScript("SELECT TIMESTAMP '2024-01-01 25:00:00' AS a", "'2024-01-01 25:00:00' is not a timestamp");
@@ -531,7 +554,7 @@ test "damaged rows change nothing" {
     for ([_][]const u8{ "a,1,1.5", "a,1,1.5,2020-01-01,x", "a,x,1.5,2020-01-01", "a,1,1.555,2020-01-01", "\"a\"b,1,1.5,2020-01-01", "a,1,1,2020-02-30" }) |row| {
         const text = try std.fmt.allocPrint(arena.allocator(), "a,1,1.5,2020-01-01\n{s}\n", .{row});
         for ([_]usize{ 1, 5, 19, 20, 1000 }) |block_size| {
-            try testing.expectError(error.Sql, db.load(t, .{ .text = text }, .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = block_size }));
+            try testing.expectError(error.Sql, plan.load(db.allocator(), &db.diag, t, .{ .text = text }, .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = block_size }));
             try testing.expect(std.mem.startsWith(u8, db.diag.message, "line 2:"));
             try testing.expectEqual(0, t.rows);
         }
@@ -580,8 +603,8 @@ test "lines are found in blocks of any size" {
             var p = try db.parser(a, people ++ "SELECT k, sum(n) AS n, sum(price) AS p, min(day) AS d FROM t GROUP BY k ORDER BY k");
             _ = try db.execute(a, (try p.next()).?);
             // A second load widens what the first one stored.
-            try db.load(&db.tables.items[0], .{ .text = "a,1,0,2020-01-02\n" }, .{ .header = false, .delimiter = ',', .pool = try db.workers() });
-            try db.load(&db.tables.items[0], .{ .text = text }, .{ .header = true, .delimiter = ',', .pool = try db.workers(), .block_size = block_size });
+            try plan.load(db.allocator(), &db.diag, &db.tables.items[0], .{ .text = "a,1,0,2020-01-02\n" }, .{ .header = false, .delimiter = ',', .pool = try db.workers() });
+            try plan.load(db.allocator(), &db.diag, &db.tables.items[0], .{ .text = text }, .{ .header = true, .delimiter = ',', .pool = try db.workers(), .block_size = block_size });
             var out: std.Io.Writer.Allocating = .init(a);
             const result = try db.execute(a, (try p.next()).?);
             try result.?.writeCsv(&out.writer);
