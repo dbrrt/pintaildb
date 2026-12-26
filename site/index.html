@@ -16,7 +16,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="top">
-  <div class="wrap bar">
+  <div class="wrap topbar">
     <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">scaupdb</a>
     <nav aria-label="Main">
       <a href="docs/">Docs</a>
@@ -28,48 +28,103 @@
 
 <main id="main">
   <section class="hero wrap">
-    <h1>Analytical SQL in pure Zig</h1>
-    <p class="lead">An alternative to DuckDB, faster on every TPC-H query. It runs inside your program or from the command line, with no dependencies.</p>
+    <p class="eyebrow">Analytical database in pure Zig</p>
+    <h1>Analytical SQL in <span class="mark">pure Zig</span></h1>
+    <p class="lead">An alternative to <span class="mark duck">DuckDB</span>, faster on every TPC-H query. It runs inside your program or from the command line, with no dependencies.</p>
     <p class="actions">
       <a class="button" href="#try">Try it</a>
       <a class="button ghost" href="docs/">Read the docs</a>
     </p>
+    <ul class="chips" aria-label="What it reads and how it runs">
+      <li>CSV</li>
+      <li>Parquet</li>
+      <li>In process</li>
+      <li>Command line</li>
+      <li>TPC-H</li>
+      <li>TPC-DS</li>
+    </ul>
   </section>
 
-  <section class="wrap features" aria-labelledby="features-title">
-    <h2 id="features-title" class="sr-only">Why scaupdb</h2>
-    <ul>
-      <li>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3 5 14h7l-1 7 8-11h-7z"/></svg>
-        <h3>Fast</h3>
-        <p>Ahead of DuckDB on all 22 TPC-H queries, on 1 and on 8 threads.</p>
-      </li>
-      <li>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h8v4H8zM4 10h16v10H4z"/></svg>
-        <h3>Zig all the way down</h3>
-        <p>One <code>zig build</code> makes the program and the library. There is no C library to link.</p>
-      </li>
-      <li>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/></svg>
-        <h3>Files are tables</h3>
-        <p>Write <code>FROM 'sales.csv'</code> or <code>FROM 'sales.parquet'</code>, with nothing to import first.</p>
-      </li>
-      <li>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13"/></svg>
-        <h3>Real SQL</h3>
-        <p>Joins, subqueries, recursive <code>WITH</code>, <code>ROLLUP</code>, <code>CUBE</code>, set operations and window functions.</p>
-      </li>
-      <li>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/></svg>
-        <h3>One file, safe writes</h3>
-        <p>Each statement is written completely or not at all, and checksums find damage.</p>
-      </li>
-      <li>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>
-        <h3>No guesses</h3>
-        <p>What is not supported gives an error instead of a wrong answer.</p>
-      </li>
-    </ul>
+  <section class="wrap showcase" aria-labelledby="showcase-title">
+    <div class="section-head">
+      <h2 id="showcase-title">The same job as DuckDB, in Zig</h2>
+      <p class="sub">Point it at a file, ask a question in SQL, and get the answer. Each card is one part of that.</p>
+    </div>
+    <div class="bento">
+      <article class="cell wide" data-animate>
+        <header>
+          <h3>Faster than DuckDB</h3>
+          <p>Ahead on all 22 TPC-H queries, on 1 and on 8 threads.</p>
+        </header>
+        <div class="viz race-mini" aria-hidden="true">
+          <div class="lane us"><span>scaupdb</span><i style="--w: 47%"></i><b>299 ms</b></div>
+          <div class="lane duck"><span>DuckDB</span><i style="--w: 100%"></i><b>632 ms</b></div>
+        </div>
+      </article>
+
+      <article class="cell" data-animate>
+        <header>
+          <h3>Files are tables</h3>
+          <p>Write <code>FROM 'sales.csv'</code> or <code>FROM 'sales.parquet'</code>, with nothing to import first.</p>
+        </header>
+        <div class="viz files" aria-hidden="true">
+          <span class="file csv">sales.csv</span>
+          <span class="file parquet">sales.parquet</span>
+          <span class="arrow"></span>
+          <span class="table">FROM 'sales.csv'</span>
+        </div>
+      </article>
+
+      <article class="cell" data-animate>
+        <header>
+          <h3>Zig all the way down</h3>
+          <p>One <code>zig build</code> makes the program and the library. There is no C library to link.</p>
+        </header>
+        <div class="viz term" aria-hidden="true">
+          <span class="prompt">$</span>
+          <span class="typed">zig build</span>
+        </div>
+      </article>
+
+      <article class="cell" data-animate>
+        <header>
+          <h3>Real SQL</h3>
+          <p>Joins, subqueries, recursive <code>WITH</code>, <code>ROLLUP</code>, <code>CUBE</code>, set operations and window functions.</p>
+        </header>
+        <div class="viz sql" aria-hidden="true">
+          <code>SELECT city, sum(sold * price)</code>
+          <code>FROM 'sales.csv'</code>
+          <code>GROUP BY city</code>
+          <ol>
+            <li><span>Bern</span><b>6.10</b></li>
+            <li><span>Zug</span><b>5.60</b></li>
+            <li><span>Basel</span><b>2.25</b></li>
+          </ol>
+        </div>
+      </article>
+
+      <article class="cell" data-animate>
+        <header>
+          <h3>One file, safe writes</h3>
+          <p>Each statement is written completely or not at all, and checksums find damage.</p>
+        </header>
+        <div class="viz store" aria-hidden="true">
+          <span class="db">sales.db</span>
+          <span class="check">written</span>
+        </div>
+      </article>
+
+      <article class="cell full" data-animate>
+        <header>
+          <h3>No guesses</h3>
+          <p>What is not supported gives an error instead of a wrong answer.</p>
+        </header>
+        <div class="viz refuse" aria-hidden="true">
+          <code>SELECT … TABLESAMPLE</code>
+          <span class="err">error</span>
+        </div>
+      </article>
+    </div>
   </section>
 
   <section class="wrap bench" id="benchmark" aria-labelledby="benchmark-title">
@@ -186,16 +241,6 @@ zig build run -Doptimize=ReleaseFast -- -c "
     <p>Tried it? <a href="https://github.com/dbrrt/scaupdb/issues">Tell us what broke, or what was slow.</a></p>
   </div>
 </footer>
-<script>
-  // The bars grow in CSS. This only starts them again.
-  const button = document.querySelector("button");
-  button.hidden = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  button.onclick = () => {
-    const race = document.querySelector(".race");
-    race.classList.add("still");
-    void race.offsetWidth;
-    race.classList.remove("still");
-  };
-</script>
+<script src="bento.js"></script>
 </body>
 </html>
