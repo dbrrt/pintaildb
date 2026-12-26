@@ -1,0 +1,8 @@
+[data-layout-item="navbar"] {
+  background: color-mix(in srgb, #fcfcfc 86%, transparent);
+  backdrop-filter: blur(12px);
+}
+
+html.dark [data-layout-item="navbar"] {
+  background: color-mix(in srgb, #0d0d0d 86%, transparent);
+}
