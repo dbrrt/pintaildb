@@ -45,6 +45,12 @@ pub const Node = struct {
         date_part: struct { part: DatePart, arg: NodeIndex },
         /// Replaces the codes of strings. -1 equals no string.
         map: struct { arg: NodeIndex, codes: []const i32 },
+        /// A number, date or boolean for each string. What is not one is NULL, or an error.
+        parse: struct { arg: NodeIndex, values: []const i64, valid: []const u64, strict: bool },
+        /// The same integer. Outside of these it is NULL, or an error.
+        limit: struct { arg: NodeIndex, min: i64, max: i64, strict: bool },
+        /// A double times `unit`, rounded to an integer.
+        from_double: struct { arg: NodeIndex, unit: f64, half_even: bool, min: i64, max: i64, strict: bool },
         case: struct { branches: []const Branch, otherwise: NodeIndex },
         /// The value of a condition: 0 or 1.
         flag: NodeIndex,
@@ -123,6 +129,14 @@ pub fn positions(mask: *const Mask, n: usize, out: *[vector_size]u32) usize {
     return k;
 }
 
+pub fn fromDouble(v: f64, half_even: bool, min: i64, max: i64) ?i64 {
+    var rounded = @round(v);
+    if (half_even and @abs(v - @trunc(v)) == 0.5) rounded = 2 * @round(v / 2);
+    if (!(rounded >= -0x1p63 and rounded < 0x1p63)) return null;
+    const result: i64 = @intFromFloat(rounded);
+    return if (result >= min and result <= max) result else null;
+}
+
 pub fn asDouble(v: i64) f64 {
     return @bitCast(v);
 }
@@ -139,6 +153,8 @@ pub const Machine = struct {
     ready: []?Operand,
     ready_masks: []?Truth,
     overflow: bool = false,
+    /// The cast that failed for some row.
+    failed_cast: ?NodeIndex = null,
 
     pub fn init(arena: Allocator, nodes: []const Node, relations: []const Relation) Allocator.Error!Machine {
         const m: Machine = .{
@@ -265,6 +281,25 @@ pub const Machine = struct {
                     if (rest <= -half and rest < 0) o.* -= 1;
                 }
                 return .{ .values = out, .valid = a.valid };
+            },
+            inline .parse, .limit, .from_double => |x, op| {
+                const a = m.eval(x.arg, b);
+                valid.* = if (a.valid) |v| v.* else all;
+                for (out, 0..) |*o, i| {
+                    const v = a.constant orelse a.values[i];
+                    const result: ?i64 = switch (op) {
+                        .parse => if (x.values.len > 0 and table.getBit(x.valid, @intCast(v))) x.values[@intCast(v)] else null,
+                        .limit => if (v >= x.min and v <= x.max) v else null,
+                        .from_double => fromDouble(asDouble(v) * x.unit, x.half_even, x.min, x.max),
+                        else => unreachable,
+                    };
+                    o.* = result orelse 0;
+                    if (result == null and bit(valid, i)) {
+                        if (x.strict) m.failed_cast = index;
+                        valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+                    }
+                }
+                return .{ .values = out, .valid = if (node.nullable) valid else null };
             },
             .date_part => |x| {
                 const a = m.eval(x.arg, b);

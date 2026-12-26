@@ -463,6 +463,8 @@ pub fn execute(gpa: Allocator, arena: Allocator, p: *Pipeline, pool: *Pool, diag
     for (workers) |*w| {
         if (w.err) |e| return e;
         if (w.prepared) used += 1;
+        if (w.prepared) if (w.machine.failed_cast) |node|
+            return diag.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(p.nodes[node].type.kind)});
         if (w.prepared and w.machine.overflow) return diag.fail("a value does not fit in 64 bits", .{});
     }
     // There is always one result, even without rows.

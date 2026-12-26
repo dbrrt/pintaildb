@@ -29,7 +29,8 @@ pub const Expr = union(enum) {
     exists: *const Select,
     scalar: *const Select,
     like: struct { value: *const Expr, pattern: *const Expr },
-    cast: struct { value: *const Expr, type: table.Type },
+    /// `strict` says that a value that does not fit is an error, and not NULL.
+    cast: struct { value: *const Expr, type: table.Type, strict: bool = true },
     call: struct { name: []const u8, args: []const *const Expr },
     /// Only `count(*)` has no argument.
     aggregate: struct { func: AggregateFn, arg: ?*const Expr, distinct: bool = false },
@@ -955,12 +956,13 @@ pub const Parser = struct {
     fn call(p: *Parser, name: []const u8) Error!*const Expr {
         const is = std.ascii.eqlIgnoreCase;
         if (is(name, "exists")) return p.new(.{ .exists = try p.select() });
-        if (is(name, "cast")) {
+        const strict = is(name, "cast");
+        if (strict or is(name, "try_cast")) {
             const value = try p.expr();
             try p.expect("as");
             const t = try p.typeName();
-            if (t.kind == .date and value.* == .string) return p.date(value.string);
-            return p.new(.{ .cast = .{ .value = value, .type = t } });
+            if (strict and t.kind == .date and value.* == .string) return p.date(value.string);
+            return p.new(.{ .cast = .{ .value = value, .type = t, .strict = strict } });
         }
         var args: std.ArrayList(*const Expr) = .empty;
         if (is(name, "extract")) {
@@ -1013,7 +1015,9 @@ pub const Parser = struct {
             try p.advance();
             return std.mem.replaceOwned(u8, p.arena, text[1 .. text.len - 1], "\"\"", "\"");
         }
-        if (p.token.tag != .word or isReserved(text)) return p.unexpected("a name");
+        // LEFT and RIGHT are functions too.
+        const function = (p.at("left") or p.at("right")) and std.mem.startsWith(u8, std.mem.trimStart(u8, p.source[p.pos..], " "), "(");
+        if (p.token.tag != .word or (isReserved(text) and !function)) return p.unexpected("a name");
         try p.advance();
         return text;
     }

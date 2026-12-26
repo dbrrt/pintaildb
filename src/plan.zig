@@ -10,6 +10,7 @@ const table = @import("table.zig");
 const vector = @import("vector.zig");
 const run = @import("run.zig");
 const window = @import("window.zig");
+const write = @import("write.zig");
 const Allocator = std.mem.Allocator;
 const Error = sql.Error;
 const Expr = sql.Expr;
@@ -478,6 +479,25 @@ fn hasWindow(e: *const Expr) bool {
     return finder.found;
 }
 
+/// Whether an expression may need the rows to be settled to build text for each of them. In WHERE,
+/// it is better if the other conditions have dropped rows before.
+fn buildsText(e: *const Expr) bool {
+    var finder: struct {
+        found: bool = false,
+        fn visit(s: *@This(), x: *const Expr) Error!void {
+            const builds = switch (x.*) {
+                .binary => |y| y.op == .concat,
+                .cast => |y| y.type.kind == .varchar,
+                .call => |y| std.ascii.eqlIgnoreCase(y.name, "concat"),
+                else => false,
+            };
+            if (builds) s.found = true else try walk(x, s, visit);
+        }
+    } = .{};
+    finder.visit(e) catch {};
+    return finder.found;
+}
+
 fn hasAggregate(e: *const Expr) bool {
     var finder: struct {
         found: bool = false,
@@ -768,7 +788,7 @@ const Block = struct {
             .constant, .null => 0,
             inline .arith, .float, .divide, .compare => |x| b.uses(x.left) | b.uses(x.right),
             .both, .either => |x| b.uses(x.left) | b.uses(x.right),
-            inline .to_double, .round, .date_part, .map, .lookup => |x| b.uses(x.arg),
+            inline .to_double, .round, .date_part, .map, .parse, .limit, .from_double, .lookup => |x| b.uses(x.arg),
             .case => |x| {
                 var set = b.uses(x.otherwise);
                 for (x.branches) |branch| set |= b.uses(branch.condition) | b.uses(branch.value);
@@ -810,7 +830,9 @@ const Block = struct {
         const node = if (b.grouping) |g| try b.bindGrouped(g, e) orelse try b.bindNew(e) else try b.bindNew(e);
         if (b.aliases.len == 0) switch (e.*) {
             .column => |c| if (b.mergedColumn(c) != null) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
-            .case, .call, .like, .in_list, .window => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
+            // A second one would be another column, which is not the key of a group anymore.
+            .binary => |x| if (x.op == .concat) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
+            .cast, .case, .call, .like, .in_list, .window => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             else => {},
         };
         return node;
@@ -877,7 +899,7 @@ const Block = struct {
                 };
                 return b.lookup(try b.value(x.value), .{ .like = try .init(b.e.arena, pattern) });
             },
-            .cast => |x| return b.cast(try b.value(x.value), x.type),
+            .cast => |x| return b.castTo(try b.value(x.value), x.type, x.strict),
             .call => |x| return b.call(x.name, x.args),
         }
     }
@@ -959,26 +981,43 @@ const Block = struct {
             left.* = try b.rescale(left.*, scale);
             right.* = try b.rescale(right.*, scale);
         } else if (l.type.kind == .varchar and r.type.kind == .varchar) {
-            left.* = try b.canonical(left.*);
-            right.* = try b.canonical(right.*);
-            const a = b.at(left.*).strings.?;
-            const c = b.at(right.*).strings.?;
-            if (a == c or a.items.ptr == c.items.ptr) return;
-            var index: table.Dictionary = .empty;
-            const lookup_table = a.lookup orelse table_: {
-                for (a.items) |item| try index.put(b.e.arena, item, {});
-                break :table_ &index;
+            const a = l.strings.?;
+            const c = r.strings.?;
+            if (a == c or a.items.ptr == c.items.ptr) {
+                left.* = try b.canonical(left.*);
+                right.* = try b.canonical(right.*);
+                return;
+            }
+            const arena = b.e.arena;
+            if (a.lookup) |lookup_table| {
+                const codes = try arena.alloc(i32, c.items.len);
+                for (codes, c.items) |*code, item| code.* = if (lookup_table.getIndex(item)) |i| @intCast(i) else -1;
+                right.* = try b.add(.{
+                    .type = r.type,
+                    .op = .{ .map = .{ .arg = right.*, .codes = codes } },
+                    .min = -1,
+                    .max = @intCast(a.items.len),
+                    .nullable = r.nullable,
+                    .can_fail = r.can_fail,
+                    .strings = a,
+                });
+                return;
+            }
+            // Equal strings get one code, on whichever side they are.
+            const since = b.e.start();
+            const all = try arena.create(Strings);
+            all.* = .{ .items = try std.mem.concat(arena, []const u8, &.{ a.items, c.items }) };
+            const codes = switch (try table.findEqual(arena, b.e.pool, all.items)) {
+                .codes => |codes| codes,
+                else => none: {
+                    const codes = try arena.alloc(i32, all.items.len);
+                    for (codes, 0..) |*code, i| code.* = @intCast(i);
+                    break :none codes;
+                },
             };
-            const codes = try b.e.arena.alloc(i32, c.items.len);
-            for (codes, c.items) |*code, item| code.* = if (lookup_table.getIndex(item)) |i| @intCast(i) else -1;
-            right.* = try b.add(.{
-                .type = r.type,
-                .op = .{ .map = .{ .arg = right.*, .codes = codes } },
-                .min = -1,
-                .max = @intCast(a.items.len),
-                .nullable = r.nullable,
-                .strings = a,
-            });
+            b.e.note(since, "  equal ones of {d} strings", .{all.items.len});
+            for ([_]*NodeIndex{ left, right }, [_]Node{ l, r }, [_][]const i32{ codes[0..a.items.len], codes[a.items.len..] }) |node, n, own|
+                node.* = try b.add(.{ .type = n.type, .op = .{ .map = .{ .arg = node.*, .codes = own } }, .min = 0, .max = @intCast(all.items.len -| 1), .nullable = n.nullable, .can_fail = n.can_fail, .strings = all });
         } else if (l.type.kind != r.type.kind)
             return b.fail("comparing {s} with {s} is not supported", .{ @tagName(l.type.kind), @tagName(r.type.kind) });
     }
@@ -987,6 +1026,12 @@ const Block = struct {
         switch (op) {
             .@"and" => return b.both(try b.condition(left_expr), try b.condition(right_expr)),
             .@"or" => return b.either(try b.condition(left_expr), try b.condition(right_expr)),
+            .concat => {
+                var parts: std.ArrayList(NodeIndex) = .empty;
+                try b.concatParts(left_expr, &parts);
+                try b.concatParts(right_expr, &parts);
+                return b.joinTexts(parts.items, false);
+            },
             .add, .sub => if (right_expr.* == .interval) return b.shift(try b.value(left_expr), right_expr.interval, op == .sub),
             else => {},
         }
@@ -1008,7 +1053,7 @@ const Block = struct {
                 return b.float(.div, left, right);
             },
             .int_div, .mod => return b.divide(op == .mod, left, right),
-            .concat => return b.concat(left, right),
+            .concat => unreachable,
             .@"and", .@"or" => unreachable,
         };
         return b.compare(kind, left, right);
@@ -1282,8 +1327,33 @@ const Block = struct {
     }
 
     fn cast(b: *Block, arg: NodeIndex, to: Type) Error!NodeIndex {
+        return b.castTo(arg, to, true);
+    }
+
+    /// What does not fit is an error if `strict`, and otherwise NULL.
+    fn castTo(b: *Block, arg: NodeIndex, to: Type, strict: bool) Error!NodeIndex {
         const n = b.at(arg);
         if (n.op == .null) return b.nullNode(to);
+        if (to.kind == .varchar) return b.toText(arg);
+        if (n.type.kind == .varchar) return b.parse(arg, to, strict);
+        if (n.type.kind == .double and isNumber(to)) {
+            const range = to.range();
+            const unit: f64 = @floatFromInt(table.pow10(to.scale));
+            const half_even = to.kind == .bigint;
+            if (b.constantOf(arg)) |v| {
+                if (vector.fromDouble(vector.asDouble(v) * unit, half_even, range[0], range[1])) |x| return b.constantNode(to, x);
+                if (!strict) return b.nullNode(to);
+                return b.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(to.kind)});
+            }
+            return b.add(.{
+                .type = .{ .kind = to.kind, .scale = to.scale },
+                .op = .{ .from_double = .{ .arg = arg, .unit = unit, .half_even = half_even, .min = range[0], .max = range[1], .strict = strict } },
+                .min = range[0],
+                .max = range[1],
+                .nullable = n.nullable or !strict,
+                .can_fail = n.can_fail or strict,
+            });
+        }
         if (to.kind == .double and isNumber(n.type)) return b.toDouble(arg);
         if (to.kind == .date) if (b.textOf(arg)) |text|
             return b.constantNode(.{ .kind = .date }, table.parseDate(text) orelse return b.fail("'{s}' is not a date", .{text}));
@@ -1303,10 +1373,20 @@ const Block = struct {
                 });
             }
             const r = b.at(result);
-            const limit = if (to.kind == .decimal) table.pow10(to.precision) else if (to.bits < 64) @as(i64, 1) << @intCast(to.bits - 1) else std.math.maxInt(i64);
-            if (to.bits < 64 or to.kind == .decimal) if (r.min <= -limit or r.max >= limit)
-                return b.fail("a cast of values that may not fit is not supported yet", .{});
-            return result;
+            const range = to.range();
+            if (r.min >= range[0] and r.max <= range[1]) return result;
+            if (b.constantOf(result)) |v| if (v < range[0] or v > range[1]) {
+                if (!strict) return b.nullNode(to);
+                return b.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(to.kind)});
+            };
+            return b.add(.{
+                .type = r.type,
+                .op = .{ .limit = .{ .arg = result, .min = range[0], .max = range[1], .strict = strict } },
+                .min = std.math.clamp(r.min, range[0], range[1]),
+                .max = std.math.clamp(r.max, range[0], range[1]),
+                .nullable = r.nullable or !strict,
+                .can_fail = r.can_fail or strict,
+            });
         }
         if (n.type.kind == to.kind) return arg;
         return b.fail("a cast from {s} to {s} is not supported yet", .{ @tagName(n.type.kind), @tagName(to.kind) });
@@ -1429,29 +1509,46 @@ const Block = struct {
             const length: ?i64 = if (args.len == 3) b.constantOf(try b.value(args[2])) else std.math.maxInt(i32);
             const n = b.at(arg);
             if (n.type.kind != .varchar or start == null or length == null) return b.fail("substring needs a string and constant positions", .{});
-            if (start.? < 1 or length.? < 0) return b.fail("substring from the end is not supported yet", .{});
-            return b.change(arg, .{ .substring = .{ .start = @intCast(start.? - 1), .length = @intCast(length.?) } });
+            if (length.? < 0) return b.fail("substring with a negative length is not supported yet", .{});
+            return b.change(arg, .{ .substring = .{ .start = start.?, .length = length.? } });
+        }
+        if (is(name, "concat")) {
+            const values = try b.e.arena.alloc(NodeIndex, args.len);
+            for (values, args) |*v, arg| v.* = try b.value(arg);
+            return b.joinTexts(values, true);
+        }
+        if (args.len == 2 and (is(name, "left") or is(name, "right"))) {
+            const arg = try b.value(args[0]);
+            const count = b.constantOf(try b.value(args[1])) orelse return b.fail("{s} needs a constant number", .{name});
+            if (count == std.math.minInt(i64)) return b.fail("the number is too large", .{});
+            return b.change(arg, if (is(name, "left")) .{ .left = count } else .{ .right = count });
+        }
+        if (args.len == 3 and is(name, "replace")) {
+            const from = b.textOf(try b.value(args[1]));
+            const to = b.textOf(try b.value(args[2]));
+            if (from == null or to == null) return b.fail("replace needs constant strings to look for and to insert", .{});
+            return b.change(try b.value(args[0]), .{ .replace = .{ .from = from.?, .to = to.? } });
+        }
+        inline for (.{ .{ "contains", .contains }, .{ "starts_with", .start }, .{ "prefix", .start }, .{ "ends_with", .end }, .{ "suffix", .end } }) |f|
+            if (args.len == 2 and is(name, f[0])) {
+                const arg = try b.value(args[0]);
+                const text = b.textOf(try b.value(args[1])) orelse return b.fail("{s} needs a constant string to look for", .{name});
+                if (b.at(arg).op == .null) return b.nullNode(.{ .kind = .boolean });
+                if (b.at(arg).type.kind != .varchar) return b.fail("{s} needs a string", .{name});
+                return b.lookup(arg, .{ .part = .{ .where = f[1], .text = text } });
+            };
+        if (args.len == 2 and (is(name, "strpos") or is(name, "instr"))) {
+            const text = b.textOf(try b.value(args[1])) orelse return b.fail("{s} needs a constant string to look for", .{name});
+            return b.measure(try b.value(args[0]), text);
         }
         if (args.len == 1) {
             const Change = union(enum) { text: TextChange, length, abs, round };
-            const what: Change = if (is(name, "upper")) .{ .text = .upper } else if (is(name, "lower")) .{ .text = .lower } else if (is(name, "trim")) .{ .text = .trim } else if (is(name, "length") or is(name, "len")) .length else if (is(name, "abs")) .abs else if (is(name, "round")) .round else return b.fail("the function {s} is not supported", .{name});
+            const what: Change = if (is(name, "upper")) .{ .text = .upper } else if (is(name, "lower")) .{ .text = .lower } else if (is(name, "trim")) .{ .text = .trim } else if (is(name, "ltrim")) .{ .text = .ltrim } else if (is(name, "rtrim")) .{ .text = .rtrim } else if (is(name, "reverse")) .{ .text = .reverse } else if (is(name, "length") or is(name, "len")) .length else if (is(name, "abs")) .abs else if (is(name, "round")) .round else return b.fail("the function {s} is not supported", .{name});
             const arg = try b.value(args[0]);
             const n = b.at(arg);
             switch (what) {
                 .text => |t| return b.change(arg, t),
-                .length => {
-                    if (n.op == .null) return b.nullNode(.{ .kind = .bigint });
-                    if (n.type.kind != .varchar) return b.fail("{s} is not a string", .{@tagName(n.type.kind)});
-                    const lengths = try b.e.arena.alloc(i32, n.strings.?.items.len);
-                    var max: i32 = 0;
-                    for (lengths, n.strings.?.items) |*to, item| {
-                        to.* = 0;
-                        var i: usize = 0;
-                        while (i < item.len) : (i += characterLength(item[i])) to.* += 1;
-                        max = @max(max, to.*);
-                    }
-                    return b.add(.{ .type = .{ .kind = .bigint }, .op = .{ .map = .{ .arg = arg, .codes = lengths } }, .min = 0, .max = max, .nullable = n.nullable });
-                },
+                .length => return b.measure(arg, null),
                 .abs => {
                     if (n.op == .null) return arg;
                     const zero = try b.constantNode(.{ .kind = .bigint }, 0);
@@ -1489,32 +1586,305 @@ const Block = struct {
         const n = b.at(arg);
         if (n.op == .null) return b.nullNode(.{ .kind = .varchar });
         if (n.type.kind != .varchar) return b.fail("{s} is not a string", .{@tagName(n.type.kind)});
-        var all: table.Dictionary = .empty;
-        const codes = try arena.alloc(i32, n.strings.?.items.len);
-        for (codes, n.strings.?.items) |*code, item| {
-            const text = switch (what) {
-                .substring => |x| substring(item, x.start, x.length),
-                .upper, .lower => text: {
-                    for (item) |c| if (c >= 0x80) return b.fail("upper and lower support only ASCII yet", .{});
-                    break :text if (what == .upper) try std.ascii.allocUpperString(arena, item) else try std.ascii.allocLowerString(arena, item);
-                },
-                .trim => std.mem.trim(u8, item, " "),
-                .before => |x| try std.mem.concat(arena, u8, &.{ x, item }),
-                .after => |x| try std.mem.concat(arena, u8, &.{ item, x }),
-            };
-            code.* = @intCast((try all.getOrPut(arena, text)).index);
+        const from = n.strings.?.items;
+        const Job = struct {
+            from: []const []const u8,
+            to: [][]const u8,
+            what: *const TextChange,
+            arena: std.heap.ArenaAllocator,
+            err: ?TextChange.Error = null,
+            /// How much text is new, and later the place for it.
+            size: usize = 0,
+            text: []u8 = &.{},
+
+            fn work(j: *@This()) void {
+                for (j.from, j.to) |item, *to| {
+                    to.* = j.what.apply(j.arena.allocator(), item) catch |e| {
+                        j.err = e;
+                        return;
+                    };
+                    if (j.what.makesText() and to.ptr != item.ptr) j.size += to.len;
+                }
+            }
+
+            fn move(j: *@This()) void {
+                var start: usize = 0;
+                for (j.from, j.to) |item, *to| if (to.ptr != item.ptr) {
+                    const place = j.text[start..][0..to.len];
+                    @memcpy(place, to.*);
+                    start += to.len;
+                    to.* = place;
+                };
+            }
+        };
+        const texts = try arena.alloc([]const u8, from.len);
+        const jobs = try arena.alloc(Job, from.len / text_rows + 1);
+        for (jobs, 0..) |*j, i| {
+            const start = i * text_rows;
+            const end = @min(start + text_rows, from.len);
+            j.* = .{ .from = from[start..end], .to = texts[start..end], .what = &what, .arena = .init(b.e.gpa) };
         }
+        defer for (jobs) |*j| j.arena.deinit();
+        const since = b.e.start();
+        b.e.pool.parallel(Job, jobs, Job.work);
+        for (jobs) |j| if (j.err) |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotAscii => return b.fail("upper, lower and reverse support only ASCII yet", .{}),
+        };
+        if (what.makesText()) {
+            // The result needs the text for longer than this function runs.
+            for (jobs) |*j| j.text = try arena.alloc(u8, j.size);
+            b.e.pool.parallel(Job, jobs, Job.move);
+        }
+        b.e.note(since, "  new text for {d} strings", .{from.len});
+        if (b.constantOf(arg)) |v| return b.textNode(texts[@intCast(v)]);
         const strings = try arena.create(Strings);
+        var result = n;
+        result.strings = strings;
+        if (from.len > 4096) {
+            // Whoever needs to know which ones are equal now finds out.
+            const equal = try arena.create(table.Equal);
+            equal.* = .unknown;
+            strings.* = .{ .items = texts, .repeats = equal, .temporary = true };
+            return b.add(result);
+        }
+        var all: table.Dictionary = .empty;
+        const codes = try arena.alloc(i32, from.len);
+        for (codes, texts) |*code, text| code.* = @intCast((try all.getOrPut(arena, text)).index);
         strings.* = .{ .items = all.keys() };
-        if (b.constantOf(arg)) |v| return b.textNode(strings.items[@intCast(codes[@intCast(v)])]);
-        return b.add(.{ .type = n.type, .op = .{ .map = .{ .arg = arg, .codes = codes } }, .min = 0, .max = @intCast(all.count() -| 1), .nullable = n.nullable, .strings = strings });
+        result.op = .{ .map = .{ .arg = arg, .codes = codes } };
+        result.min = 0;
+        result.max = @intCast(all.count() -| 1);
+        return b.add(result);
     }
 
-    fn concat(b: *Block, left: NodeIndex, right: NodeIndex) Error!NodeIndex {
-        if (b.at(left).op == .null or b.at(right).op == .null) return b.nullNode(.{ .kind = .varchar });
-        if (b.textOf(left)) |text| return b.change(right, .{ .before = text });
-        if (b.textOf(right)) |text| return b.change(left, .{ .after = text });
-        return b.fail("|| of two columns is not supported yet", .{});
+    /// How many characters strings have, or where a text starts in them: from 1, or 0 if nowhere.
+    fn measure(b: *Block, arg: NodeIndex, text: ?[]const u8) Error!NodeIndex {
+        const n = b.at(arg);
+        if (n.op == .null) return b.nullNode(.{ .kind = .bigint });
+        if (n.type.kind != .varchar) return b.fail("{s} is not a string", .{@tagName(n.type.kind)});
+        const lengths = try b.e.arena.alloc(i32, n.strings.?.items.len);
+        var max: i32 = 0;
+        for (lengths, n.strings.?.items) |*to, item| {
+            to.* = @intCast(if (text) |x| (if (std.mem.find(u8, item, x)) |at_| characters(item[0..at_]) + 1 else 0) else characters(item));
+            max = @max(max, to.*);
+        }
+        return b.add(.{ .type = .{ .kind = .bigint }, .op = .{ .map = .{ .arg = arg, .codes = lengths } }, .min = 0, .max = max, .nullable = n.nullable });
+    }
+
+    /// The numbers, dates or booleans that strings stand for.
+    fn parse(b: *Block, arg: NodeIndex, to: Type, strict: bool) Error!NodeIndex {
+        const arena = b.e.arena;
+        const n = b.at(arg);
+        if (b.textOf(arg)) |text| {
+            if (table.parseValue(text, to)) |v| return b.constantNode(to, v);
+            return if (strict) b.fail("'{s}' cannot be cast to {s}", .{ text, @tagName(to.kind) }) else b.nullNode(to);
+        }
+        const items = n.strings.?.items;
+        const Job = struct {
+            items: []const []const u8,
+            to: Type,
+            values: []i64,
+            valid: []u64,
+            min: i64 = std.math.maxInt(i64),
+            max: i64 = std.math.minInt(i64),
+            failed: bool = false,
+
+            fn work(j: *@This()) void {
+                for (j.items, j.values, 0..) |item, *v, i| {
+                    v.* = table.parseValue(item, j.to) orelse {
+                        v.* = 0;
+                        table.clearBit(j.valid, i);
+                        j.failed = true;
+                        continue;
+                    };
+                    j.min = @min(j.min, v.*);
+                    j.max = @max(j.max, v.*);
+                }
+            }
+        };
+        const values = try arena.alloc(i64, items.len);
+        const valid = try arena.alloc(u64, table.bitWords(items.len));
+        @memset(valid, std.math.maxInt(u64));
+        const jobs = try arena.alloc(Job, items.len / text_rows + 1);
+        for (jobs, 0..) |*j, i| {
+            const from = i * text_rows;
+            const end = @min(from + text_rows, items.len);
+            j.* = .{ .items = items[from..end], .to = to, .values = values[from..end], .valid = valid[from / 64 ..] };
+        }
+        b.e.pool.parallel(Job, jobs, Job.work);
+        var min: i64 = std.math.maxInt(i64);
+        var max: i64 = std.math.minInt(i64);
+        var failed = false;
+        for (jobs) |j| {
+            min = @min(min, j.min);
+            max = @max(max, j.max);
+            failed = failed or j.failed;
+        }
+        if (min > max) {
+            min = 0;
+            max = 0;
+        }
+        return b.add(.{
+            .type = .{ .kind = to.kind, .scale = to.scale },
+            .op = .{ .parse = .{ .arg = arg, .values = values, .valid = valid, .strict = strict } },
+            // Rows that fail have a 0.
+            .min = if (to.kind == .double) 0 else @min(min, 0),
+            .max = if (to.kind == .double) 0 else @max(max, 0),
+            .nullable = n.nullable or (failed and !strict),
+            .can_fail = n.can_fail or (failed and strict),
+        });
+    }
+
+    /// Whether a value has so few texts that each gets a code of its own.
+    fn hasFewTexts(n: Node) bool {
+        return n.type.kind != .double and n.min >= 0 and n.max < 1 << 16;
+    }
+
+    fn toText(b: *Block, arg: NodeIndex) Error!NodeIndex {
+        const arena = b.e.arena;
+        const n = b.at(arg);
+        if (n.type.kind == .varchar) return arg;
+        if (n.op == .null) return b.nullNode(.{ .kind = .varchar });
+        if (b.constantOf(arg)) |v| return b.textNode(try textOfValue(arena, n.type, v));
+        if (!hasFewTexts(n)) return b.joinTexts(&.{arg}, false);
+        const items = try arena.alloc([]const u8, @intCast(n.max + 1));
+        const codes = try arena.alloc(i32, items.len);
+        for (items, codes, 0..) |*item, *code, i| {
+            item.* = try textOfValue(arena, n.type, @intCast(i));
+            code.* = @intCast(i);
+        }
+        const strings = try arena.create(Strings);
+        strings.* = .{ .items = items };
+        return b.add(.{ .type = .{ .kind = .varchar }, .op = .{ .map = .{ .arg = arg, .codes = codes } }, .min = 0, .max = n.max, .nullable = n.nullable, .can_fail = n.can_fail, .strings = strings });
+    }
+
+    /// The parts of a || b || c, in order.
+    fn concatParts(b: *Block, e: *const Expr, parts: *std.ArrayList(NodeIndex)) Error!void {
+        if (e.* == .binary and e.binary.op == .concat) {
+            try b.concatParts(e.binary.left, parts);
+            return b.concatParts(e.binary.right, parts);
+        }
+        try parts.append(b.e.arena, try b.value(e));
+    }
+
+    /// Puts values together to one text. NULL makes it NULL, or counts as nothing.
+    fn joinTexts(b: *Block, nodes: []const NodeIndex, skip_null: bool) Error!NodeIndex {
+        const arena = b.e.arena;
+        var parts: std.ArrayList(TextPart) = .empty;
+        var values: std.ArrayList(NodeIndex) = .empty;
+        for (nodes) |node| {
+            const n = b.at(node);
+            if (n.op == .null) {
+                if (skip_null) continue;
+                return b.nullNode(.{ .kind = .varchar });
+            }
+            if (b.constantOf(node) != null) {
+                const text = b.textOf(try b.toText(node)).?;
+                if (parts.items.len > 0 and parts.items[parts.items.len - 1] == .text) {
+                    const last = &parts.items[parts.items.len - 1];
+                    last.* = .{ .text = try std.mem.concat(arena, u8, &.{ last.text, text }) };
+                } else try parts.append(arena, .{ .text = text });
+                continue;
+            }
+            try parts.append(arena, .{ .column = values.items.len });
+            try values.append(arena, node);
+        }
+        if (values.items.len == 0) return b.textNode(if (parts.items.len == 0) "" else parts.items[0].text);
+        if (values.items.len == 1) {
+            const node = values.items[0];
+            const n = b.at(node);
+            if ((n.type.kind == .varchar or hasFewTexts(n)) and !(skip_null and n.nullable)) {
+                const before = if (parts.items[0] == .text) parts.items[0].text else "";
+                const last = parts.items[parts.items.len - 1];
+                return b.change(try b.toText(node), .{ .around = .{ .before = before, .after = if (last == .text) last.text else "" } });
+            }
+        }
+        const t = try b.evaluate(values.items);
+        const since = b.e.start();
+        const Job = struct {
+            gpa: Allocator,
+            t: *const Table,
+            parts: []const TextPart,
+            skip_null: bool,
+            from: usize,
+            items: [][]const u8,
+            valid: ?[]u64,
+            out: std.Io.Writer.Allocating,
+            text: []u8 = &.{},
+            err: bool = false,
+
+            fn work(j: *@This()) void {
+                j.writeAll() catch {
+                    j.err = true;
+                };
+            }
+
+            fn writeAll(j: *@This()) std.Io.Writer.Error!void {
+                const w = &j.out.writer;
+                for (j.items, 0..) |*item, i| {
+                    const start = j.out.written().len;
+                    for (j.parts) |part| switch (part) {
+                        .text => |text| try w.writeAll(text),
+                        .column => |c| {
+                            const column = &j.t.columns[c];
+                            switch (run.cellOf(column, j.from + i)) {
+                                .null => if (!j.skip_null) {
+                                    j.out.shrinkRetainingCapacity(start);
+                                    table.clearBit(j.valid.?, j.from + i);
+                                    break;
+                                },
+                                .double => |v| try write.writeDouble(w, v),
+                                .integer => |v| if (column.strings) |strings|
+                                    try w.writeAll(strings.items[@intCast(v)])
+                                else
+                                    try write.writeInteger(w, column.type, @intCast(v)),
+                            }
+                        },
+                    };
+                    item.len = j.out.written().len - start;
+                }
+            }
+
+            /// Moves the text to where the result can keep it.
+            fn move(j: *@This()) void {
+                @memcpy(j.text, j.out.written());
+                var start: usize = 0;
+                for (j.items) |*item| {
+                    const length = item.len;
+                    item.* = j.text[start..][0..length];
+                    start += length;
+                }
+            }
+        };
+        const items = try arena.alloc([]const u8, t.rows);
+        @memset(items, "");
+        const nullable = !skip_null and for (t.columns) |c| {
+            if (c.valid != null) break true;
+        } else false;
+        const valid: ?[]u64 = if (nullable) try arena.alloc(u64, table.bitWords(t.rows)) else null;
+        if (valid) |v| @memset(v, std.math.maxInt(u64));
+        const jobs = try arena.alloc(Job, t.rows / text_rows + 1);
+        for (jobs, 0..) |*j, i| {
+            const from = i * text_rows;
+            j.* = .{ .gpa = b.e.gpa, .t = t, .parts = parts.items, .skip_null = skip_null, .from = from, .items = items[from..@min(from + text_rows, t.rows)], .valid = valid, .out = .init(b.e.gpa) };
+        }
+        defer for (jobs) |*j| j.out.deinit();
+        b.e.pool.parallel(Job, jobs, Job.work);
+        for (jobs) |*j| {
+            if (j.err) return error.OutOfMemory;
+            j.text = try arena.alloc(u8, j.out.written().len);
+        }
+        b.e.pool.parallel(Job, jobs, Job.move);
+        b.e.note(since, "  text for {d} rows", .{t.rows});
+
+        const codes = try arena.alloc(i64, t.rows);
+        for (codes, 0..) |*code, i| code.* = @intCast(i);
+        const equal = try arena.create(table.Equal);
+        equal.* = .unknown;
+        const strings = try arena.create(Strings);
+        strings.* = .{ .items = items, .repeats = equal, .temporary = true };
+        return b.attachColumn(.{ .name = "", .type = .{ .kind = .varchar }, .values = .{ .w64 = codes }, .valid = valid, .max = @intCast(t.rows -| 1), .strings = strings });
     }
 
     /// A condition on a string is decided once for each different string.
@@ -1605,6 +1975,7 @@ const Block = struct {
         more.ids = try std.mem.concat(arena, []u32, &.{ ids, &.{try b.positions(settled.rows)} });
         b.settled = more;
         b.settled_set |= single(i);
+        b.referenced |= single(i);
         b.aligned = i;
         return b.columnNode(i, 0);
     }
@@ -1856,10 +2227,13 @@ const Block = struct {
                 if (b.at(v).nullable) try b.conjuncts.append(arena, try b.negate(try b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .is_null = v }, .min = 0, .max = 1 })));
             }
         }
-        const index = try b.addRelation(relation);
+        // Binding a key can settle the rows, and that must not join a relation without its keys.
         const outer_exprs = if (plain) c.outer_keys.items else if (in) |v| try arena.dupe(*const Expr, &.{v}) else &.{};
-        for (outer_exprs, 0..) |e, i| {
-            var outer = try b.value(e);
+        const outers = try arena.alloc(NodeIndex, outer_exprs.len);
+        for (outers, outer_exprs) |*outer, e| outer.* = try b.value(e);
+        const index = try b.addRelation(relation);
+        for (outers, 0..) |key, i| {
+            var outer = key;
             var own = try b.columnNode(index, i);
             try b.unify(&outer, &own);
             const r = &b.relations.items[index];
@@ -1870,6 +2244,8 @@ const Block = struct {
             try aliases.append(arena, .{ .expr = item.expr.expr, .node = try b.columnNode(index, i) });
         b.aliases = aliases.items;
         defer b.aliases = &.{};
+        if (c.rest.items.len == 0) return;
+        for (c.rest.items) |e| if (buildsText(e)) return b.fail("text from several columns in this condition of a subquery is not supported yet", .{});
         for (c.rest.items) |e| try b.relations.items[index].residual.append(arena, try b.condition(e));
     }
 
@@ -1902,9 +2278,11 @@ const Block = struct {
         const query = try arena.create(sql.Select);
         query.* = .{ .items = items, .where = c.own, .group_by = c.inner_keys.items };
         const t = try b.e.query(query, names, inner);
+        const outers = try arena.alloc(NodeIndex, c.outer_keys.items.len);
+        for (outers, c.outer_keys.items) |*outer, e| outer.* = try b.value(e);
         const index = try b.addRelation(.{ .name = "", .table = t, .kind = .left, .optional = true, .visible = false });
-        for (c.outer_keys.items, 1..) |e, i| {
-            var outer = try b.value(e);
+        for (outers, 1..) |key, i| {
+            var outer = key;
             var own = try b.columnNode(index, i);
             try b.unify(&outer, &own);
             const r = &b.relations.items[index];
@@ -1928,10 +2306,10 @@ const Block = struct {
         try conjunctsOf(arena, e, &all);
         // Subqueries come last. A correlated one then only needs to look at what is left.
         var list: std.ArrayList(*const Expr) = .empty;
-        for (0..4) |wanted| for (all.items) |c| {
+        for (0..5) |wanted| for (all.items) |c| {
             var inner = c;
             while (inner.* == .not) inner = inner.not;
-            const rank: usize = if (inner.* == .in_query) 1 else if (inner.* == .exists) 3 else if (hasQuery(c)) 2 else 0;
+            const rank: usize = if (inner.* == .in_query) 1 else if (inner.* == .exists) 3 else if (hasQuery(c)) 2 else if (buildsText(c)) 4 else 0;
             if (rank == wanted) try list.append(arena, c);
         };
         for (list.items) |c| {
@@ -2217,14 +2595,16 @@ const Block = struct {
             const node = try b.value(outer);
             // A subquery before this one may have added what the rows do not have yet.
             if (b.uses(node) & ~b.settled_set != 0) continue;
+            // Binding the key can have added a column to the rows.
+            const rows = b.settled.?;
             const p = try arena.create(run.Pipeline);
-            p.* = .{ .nodes = b.nodes.items, .relations = try b.runtime(0), .rows = settled.rows, .steps = &.{}, .sink = .{ .collect = try arena.dupe(NodeIndex, &.{node}) }, .source = settled };
+            p.* = .{ .nodes = b.nodes.items, .relations = try b.runtime(0), .rows = rows.rows, .steps = &.{}, .sink = .{ .collect = try arena.dupe(NodeIndex, &.{node}) }, .source = rows };
             const workers = try run.execute(b.e.gpa, arena, p, b.e.pool, b.e.diag);
             defer run.free(workers);
             const n = b.at(node);
             const t = try b.tableOf(workers, &.{.{ .name = "", .type = n.type, .strings = n.strings }});
-            const index = try inner.addRelation(.{ .name = "", .table = t, .kind = .semi, .visible = false });
             var left = try inner.value(own);
+            const index = try inner.addRelation(.{ .name = "", .table = t, .kind = .semi, .visible = false });
             var right = try inner.columnNode(index, 0);
             try inner.unify(&left, &right);
             const r = &inner.relations.items[index];
@@ -2648,23 +3028,96 @@ const References = struct {
 };
 
 const TextChange = union(enum) {
-    substring: struct { start: usize, length: usize },
+    /// `start` is as in SQL: from 1, or from the end if it is negative.
+    substring: struct { start: i64, length: i64 },
     upper,
     lower,
     trim,
-    before: []const u8,
-    after: []const u8,
+    ltrim,
+    rtrim,
+    reverse,
+    /// So many characters, or all but so many.
+    left: i64,
+    right: i64,
+    replace: struct { from: []const u8, to: []const u8 },
+    around: struct { before: []const u8, after: []const u8 },
+
+    const Error = Allocator.Error || error{NotAscii};
+
+    /// Whether the result can be anything but a part of the old text.
+    fn makesText(what: *const TextChange) bool {
+        return switch (what.*) {
+            .substring, .left, .right, .trim, .ltrim, .rtrim => false,
+            .upper, .lower, .reverse, .replace, .around => true,
+        };
+    }
+
+    fn apply(what: *const TextChange, arena: Allocator, item: []const u8) TextChange.Error![]const u8 {
+        switch (what.*) {
+            .upper, .lower, .reverse => for (item) |c| if (c >= 0x80) return error.NotAscii,
+            else => {},
+        }
+        return switch (what.*) {
+            .substring => |x| substring(item, if (x.start < 0) characters(item) + x.start else x.start - 1, x.length),
+            .upper => try std.ascii.allocUpperString(arena, item),
+            .lower => try std.ascii.allocLowerString(arena, item),
+            .trim => std.mem.trim(u8, item, " "),
+            .ltrim => std.mem.trimStart(u8, item, " "),
+            .rtrim => std.mem.trimEnd(u8, item, " "),
+            .around => |x| try std.mem.concat(arena, u8, &.{ x.before, item, x.after }),
+            .left => |x| substring(item, 0, if (x >= 0) x else characters(item) + x),
+            .right => |x| substring(item, if (x >= 0) characters(item) - x else -x, std.math.maxInt(i32)),
+            .replace => |x| try replaced(arena, item, x.from, x.to),
+            .reverse => text: {
+                const text = try arena.dupe(u8, item);
+                std.mem.reverse(u8, text);
+                break :text text;
+            },
+        };
+    }
+
+    fn replaced(arena: Allocator, item: []const u8, from: []const u8, to: []const u8) Allocator.Error![]const u8 {
+        if (from.len == 0) return item;
+        var at = indexOf(item, 0, from) orelse return item;
+        var text: std.ArrayList(u8) = .empty;
+        var done: usize = 0;
+        while (true) {
+            try text.appendSlice(arena, item[done..at]);
+            try text.appendSlice(arena, to);
+            done = at + from.len;
+            at = indexOf(item, done, from) orelse break;
+        }
+        try text.appendSlice(arena, item[done..]);
+        return text.items;
+    }
 };
+
+const TextPart = union(enum) { text: []const u8, column: usize };
+
+/// How many texts a thread writes at a time. A multiple of 64, so that no two share a word of bits.
+const text_rows = 16384;
+
+fn textOfValue(arena: Allocator, t: Type, v: i64) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    (if (t.kind == .double) write.writeDouble(&out.writer, vector.asDouble(v)) else write.writeInteger(&out.writer, t, v)) catch return error.OutOfMemory;
+    return out.written();
+}
 
 const StringTest = union(enum) {
     compare: struct { op: vector.CompareOp, text: []const u8 },
     like: Pattern,
     any: []const []const u8,
+    part: struct { where: enum { start, end, contains }, text: []const u8 },
 
     fn check(t: *const StringTest, item: []const u8) bool {
         switch (t.*) {
             .compare => |c| return holds(c.op, std.mem.order(u8, item, c.text)),
             .like => |pattern| return pattern.matches(item),
+            .part => |x| return switch (x.where) {
+                .start => std.mem.startsWith(u8, item, x.text),
+                .end => std.mem.endsWith(u8, item, x.text),
+                .contains => std.mem.find(u8, item, x.text) != null,
+            },
             .any => |texts| {
                 for (texts) |text| if (std.mem.eql(u8, item, text)) return true;
                 return false;
@@ -2809,18 +3262,25 @@ fn like(text: []const u8, pattern: []const u8) bool {
 }
 
 /// Counts characters, not bytes.
-fn substring(text: []const u8, start: usize, length: usize) []const u8 {
+/// Some characters. `start` can lie before the text, and the length counts from there.
+fn substring(text: []const u8, start: i64, length: i64) []const u8 {
+    const from = skip(text, start);
+    return text[from .. from + skip(text[from..], if (start < 0) length +| start else length)];
+}
+
+/// How many bytes the first characters take.
+fn skip(text: []const u8, count: i64) usize {
     var i: usize = 0;
-    for (0..start) |_| {
-        if (i >= text.len) break;
-        i = @min(i + characterLength(text[i]), text.len);
-    }
-    const from = i;
-    for (0..length) |_| {
-        if (i >= text.len) break;
-        i = @min(i + characterLength(text[i]), text.len);
-    }
-    return text[from..i];
+    var left = count;
+    while (left > 0 and i < text.len) : (left -= 1) i = @min(i + characterLength(text[i]), text.len);
+    return i;
+}
+
+fn characters(text: []const u8) i64 {
+    var i: usize = 0;
+    var n: i64 = 0;
+    while (i < text.len) : (i += characterLength(text[i])) n += 1;
+    return n;
 }
 
 fn conjunctsOf(arena: Allocator, e: *const Expr, list: *std.ArrayList(*const Expr)) Allocator.Error!void {
@@ -2876,7 +3336,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
     const everything = for (q.items) |item| {
         if (item == .star) break true;
     } else for (block.on.items) |on| {
-        if (hasQuery(on)) break true;
+        if (hasQuery(on) or buildsText(on)) break true;
     } else false;
     if (!everything) {
         var later: References = .{ .block = block };
@@ -2885,7 +3345,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
         if (q.where) |w| {
             var conditions: std.ArrayList(*const Expr) = .empty;
             try conjunctsOf(arena, w, &conditions);
-            for (conditions.items) |c| if (hasQuery(c)) try later.visit(c);
+            for (conditions.items) |c| if (hasQuery(c) or buildsText(c)) try later.visit(c);
         }
         // What was joined before for another subquery is there already.
         block.referenced = later.set | block.settled_set;

@@ -12,6 +12,14 @@ pub const Type = struct {
     /// How large an integer in a table may get. Expressions always compute with 64 bits.
     bits: u8 = 64,
 
+    /// The smallest and largest integer of a number.
+    pub fn range(t: Type) [2]i64 {
+        if (t.kind == .decimal) return .{ 1 - pow10(t.precision), pow10(t.precision) - 1 };
+        if (t.bits == 64) return .{ std.math.minInt(i64), std.math.maxInt(i64) };
+        const limit = @as(i64, 1) << @intCast(t.bits - 1);
+        return .{ -limit, limit - 1 };
+    }
+
     /// As SQL calls it.
     pub fn name(t: Type, arena: Allocator) Allocator.Error![]const u8 {
         return switch (t.kind) {
@@ -473,6 +481,45 @@ pub fn parseDecimal(text: []const u8) ?struct { value: i64, scale: u8 } {
     }
     if (count == 0 or scale > 18) return null;
     return .{ .value = if (negative) -value else value, .scale = scale };
+}
+
+/// A number, date or boolean that is written as text, as an integer. Null if it is not one.
+pub fn parseValue(given: []const u8, to: Type) ?i64 {
+    const text = std.mem.trim(u8, given, " \t\r\n");
+    switch (to.kind) {
+        .varchar => unreachable,
+        .date => return parseDate(text),
+        .boolean => {
+            for ([_][]const u8{ "true", "t", "yes", "y", "1" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 1;
+            for ([_][]const u8{ "false", "f", "no", "n", "0" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 0;
+            return null;
+        },
+        .double => return @bitCast(parseDouble(text) orelse return null),
+        .bigint, .decimal => {
+            const limits = to.range();
+            const unit = pow10(to.scale);
+            const exact = parseDecimal(text) orelse {
+                const v = parseDouble(text) orelse return null;
+                const scaled = @round(v * @as(f64, @floatFromInt(unit)));
+                if (!(scaled >= -0x1p63 and scaled < 0x1p63)) return null;
+                const i: i64 = @intFromFloat(scaled);
+                return if (i >= limits[0] and i <= limits[1]) i else null;
+            };
+            var v: i128 = exact.value;
+            if (exact.scale <= to.scale) v *= pow10(to.scale - exact.scale) else {
+                const divisor = pow10(exact.scale - to.scale);
+                const half = @divTrunc(divisor, 2);
+                v = @divTrunc(if (v < 0) v - half else v + half, divisor);
+            }
+            return if (v >= limits[0] and v <= limits[1]) @intCast(v) else null;
+        },
+    }
+}
+
+fn parseDouble(text: []const u8) ?f64 {
+    // The standard library also takes 1_000 and 0x10.
+    if (std.mem.findAny(u8, text, "_xX") != null) return null;
+    return std.fmt.parseFloat(f64, text) catch null;
 }
 
 /// Days since 1970-01-01 of a date written as YYYY-MM-DD.

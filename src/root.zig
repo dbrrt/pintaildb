@@ -416,7 +416,7 @@ test "INSERT and CREATE TABLE AS" {
     // What fails changes nothing.
     for ([_][2][]const u8{
         .{ "INSERT INTO t (k) VALUES ('x')", "n must not be NULL" },
-        .{ "INSERT INTO t VALUES ('x', 40000, 1)", "a cast of values that may not fit is not supported yet" },
+        .{ "INSERT INTO t VALUES ('x', 40000, 1)", "a value cannot be cast to bigint, or does not fit in it" },
         .{ "INSERT INTO t VALUES ('x')", "the table needs 3 columns, but there are 1" },
         .{ "CREATE TABLE c AS SELECT 1", "the table c exists already" },
     }) |case| {
@@ -479,6 +479,17 @@ test "window functions" {
     try expectScript(t ++ "SELECT g, sum(v) AS s, rank() OVER (ORDER BY sum(v) DESC) AS r FROM t GROUP BY g ORDER BY r", "g,s,r\na,20,1\nb,12,2\n");
     try expectScript(t ++ "SELECT count(*) AS n, max(r) AS m FROM (SELECT row_number() OVER (ORDER BY i) AS r FROM t WHERE i > 9) x", "n,m\n0,NULL\n");
     try expectScript(t ++ "SELECT i FROM t WHERE row_number() OVER (ORDER BY i) = 1", "a window function is not allowed in WHERE");
+}
+
+test "text" {
+    const t = "CREATE TABLE t (i INTEGER, s VARCHAR, d DATE, p DECIMAL(8,2), x DOUBLE); INSERT INTO t VALUES (1, 'a', DATE '2024-02-03', 1.5, 2), (-2, NULL, NULL, -0.05, 1e20), (300, '17', DATE '2020-01-01', NULL, NULL); ";
+    try expectScript(t ++ "SELECT i || '-' || s AS a, concat(s, ':', p) AS b, i::VARCHAR AS c, x::VARCHAR AS d, d::VARCHAR AS e FROM t", "a,b,c,d,e\n1-a,a:1.50,1,2.0,2024-02-03\nNULL,:-0.05,-2,1e+20,NULL\n300-17,17:,300,NULL,2020-01-01\n");
+    try expectScript(t ++ "SELECT TRY_CAST(s AS INTEGER) AS a, TRY_CAST(i AS TINYINT) AS b, TRY_CAST(x AS BIGINT) AS c FROM t", "a,b,c\nNULL,1,2\nNULL,-2,NULL\n17,NULL,NULL\n");
+    try expectScript(t ++ "SELECT CAST(s AS INTEGER) AS a FROM t WHERE i = 300", "a\n17\n");
+    try expectScript(t ++ "SELECT CAST(s AS INTEGER) AS a FROM t", "a value cannot be cast to bigint, or does not fit in it");
+    try expectScript(t ++ "SELECT CAST(i AS TINYINT) AS a FROM t", "a value cannot be cast to bigint, or does not fit in it");
+    try expectScript(t ++ "SELECT count(*) AS n FROM t WHERE s || i = 'a1' AND i || d = '12024-02-03'", "n\n1\n");
+    try expectScript("SELECT substring('hällo', -4, 2) AS a, substring('hello', 0, 2) AS b, left('hällo', -1) AS c, right('hällo', 4) AS d, replace('abcab', 'ab', 'x') AS e, strpos('hällo', 'l') AS f, contains('abc', 'bc') AS g", "a,b,c,d,e,f,g\näl,h,häll,ällo,xcx,3,true\n");
 }
 
 test "joins" {

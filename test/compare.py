@@ -181,6 +181,31 @@ SELECT id, sum(a) FILTER (WHERE b > 0) OVER (PARTITION BY s ORDER BY id) FROM t
 SELECT a, count(*) FILTER (WHERE b > 0), sum(p) FILTER (b < 0), count(DISTINCT s) FILTER (WHERE ok) FROM t GROUP BY a
 SELECT count(*), max(n) FROM (SELECT row_number() OVER (ORDER BY id) AS n FROM t WHERE a > 100) z
 SELECT id, b + 1 AS c FROM t WHERE c > 3
+SELECT id || s, s || '-' || a || '/' || p, concat(s, a, d), id::VARCHAR, x::VARCHAR, d::VARCHAR, ok::VARCHAR, p::VARCHAR || '!' FROM t
+SELECT id FROM t WHERE s || a = 'a1' OR a || s LIKE '2%'
+SELECT s || a, count(*), max(id || s) FROM t GROUP BY s || a
+SELECT t.id, u.s || t.s AS k FROM t JOIN u ON t.a = u.a WHERE u.s || t.s > 'b' AND t.id < 60
+SELECT count(*) FROM t JOIN u ON t.s || t.a = u.s || u.a
+SELECT id, TRY_CAST(s AS INTEGER), TRY_CAST(s AS DOUBLE), TRY_CAST(s AS DATE), TRY_CAST(p AS TINYINT), TRY_CAST(x AS SMALLINT), TRY_CAST(p * 100 AS DECIMAL(4,1)) FROM t
+SELECT id::VARCHAR::INTEGER + 1, p::VARCHAR::DECIMAL(10,1), p::VARCHAR::DOUBLE, d::VARCHAR::DATE FROM t
+SELECT CAST(x AS INTEGER), CAST(x AS DECIMAL(12,1)) FROM t WHERE abs(id) < 100
+SELECT id, substring(s, -2), substring(s, 0, 2), substring(s, -3, 2), left(s, 1), right(s, 1), left(s, -1), right(s, -1), replace(s, 'a', 'xy'), strpos(s, 'b') FROM t
+SELECT id FROM t WHERE contains(s, 'a') AND NOT starts_with(s, 'a') OR ends_with(s, 'b')
+SELECT id, row_number() OVER (ORDER BY id) || s, s || s FROM t WHERE a || '' <> '1'
+SELECT id FROM t WHERE a || s IN (SELECT a || s FROM u)
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a || u.s = t.a || t.s) AND NOT EXISTS (SELECT 1 FROM v WHERE v.s || v.a = t.s || t.a)
+SELECT id, (SELECT max(u.q) FROM u WHERE u.a || u.s = t.a || t.s) FROM t
+SELECT id FROM t WHERE a || s NOT IN (SELECT a || s FROM u WHERE a IS NOT NULL AND s IS NOT NULL) AND b > 0
+SELECT id FROM t WHERE id < 9 AND EXISTS (SELECT 1 FROM w WHERE 'k' || w.id || w.id = 'k' || t.id || t.id)
+SELECT id, k FROM w x WHERE id < 9 AND id <= (SELECT max(y.id) FROM w y WHERE y.k || y.id = x.k || x.id)
+SELECT count(*), sum(x.id) FROM w x JOIN w y ON x.k = y.k
+SELECT count(*), sum(w.id) FROM w JOIN (SELECT DISTINCT k FROM w WHERE k LIKE '%7') x ON x.k = w.k
+SELECT count(*) FROM w WHERE replace(k, 'k1', 'k') IN (SELECT k FROM w WHERE id < 9000)
+SELECT left(k, 3), count(*), count(DISTINCT k), max(upper(k)), min(k || '!') FROM w GROUP BY left(k, 3)
+SELECT count(*), max(k || id), min(id || k), sum(right(k, 2)::INTEGER) FROM w WHERE length(k) = 5
+SELECT (SELECT max(u.a || u.s) FROM u WHERE u.a = t.a), id || '' FROM t
+SELECT id, CASE WHEN a > 1 THEN s || id ELSE id::VARCHAR END FROM t ORDER BY id || 'x' LIMIT 9
+UPDATE t SET s = s || id WHERE a = 1; SELECT id, s FROM t
 CREATE TABLE n AS SELECT a, s, p * 2 AS p FROM t WHERE b > 0; SELECT * FROM n
 CREATE TABLE n (a INTEGER, s VARCHAR, p DECIMAL(9,2)); INSERT INTO n SELECT a, s, p FROM t; INSERT INTO n (s) VALUES ('new'), (NULL); INSERT INTO n VALUES (7, 'ab', 1.5); SELECT s, count(*), sum(a), sum(p) FROM n GROUP BY s
 INSERT INTO v SELECT a, s, id FROM u; INSERT INTO v SELECT * FROM v; SELECT s, a, count(*), max(n) FROM v GROUP BY s, a
@@ -287,7 +312,7 @@ class Maker:
             if r.random() < 0.3:
                 query += f" HAVING count(*) {r.choice(['>', '<'])} 3"
             return query
-        columns = [self.number(tables) for _ in range(2)] + [self.column("text", tables)]
+        columns = [self.number(tables) for _ in range(2)] + [self.column("text", tables) if r.random() < 0.7 else f"{self.column('text', tables)} || {self.number(tables, 1)} || {self.column('text', tables)}"]
         if r.random() < 0.25:
             # Without a unique order, only some functions have one answer.
             unique = ", ".join(f"{alias}.{c}" for alias, t in tables for c, _ in SCHEMA[t])
@@ -321,6 +346,10 @@ def make_data(folder, seed):
                 values = [kinds[c](i) for c, _ in columns]
                 f.write(",".join("" if v is None else '"' + v.replace('"', '""') + '"' if c[0] == "s" else str(v) for v, c in zip(values, columns)) + "\n")
         script += f"CREATE TABLE {t} ({', '.join(' '.join(c) for c in columns)});\nCOPY {t} FROM '{folder}/{t}.csv' (HEADER);\n"
+    # So many different strings that a column keeps them by row, some of them more than once.
+    with open(f"{folder}/w.csv", "w") as f:
+        f.writelines(f"{i},k{r.randrange(40_000)}\n" for i in range(60_000))
+    script += f"CREATE TABLE w (id INTEGER, k VARCHAR);\nCOPY w FROM '{folder}/w.csv' (HEADER false);\n"
     return script
 
 
