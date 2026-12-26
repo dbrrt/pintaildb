@@ -115,12 +115,59 @@ pub const Database = struct {
                     return db.diag.fail("cannot read {s}: {s}", .{ c.path, @errorName(e) });
                 try db.load(t, .{ .file = .{ .io = db.io, .file = file, .size = size } }, .{ .header = c.header, .delimiter = c.delimiter, .pool = try db.workers() });
             },
+            .create_table_as => |c| {
+                var e = try db.engine(arena);
+                const result = try e.select(c.select);
+                const defs = try arena.alloc(sql.ColumnDef, result.columns.len);
+                for (defs, result.columns) |*to, from| to.* = .{ .name = from.name, .type = from.type, .not_null = false };
+                try db.createTable(c.name, defs);
+                errdefer {
+                    var t = db.tables.pop().?;
+                    t.deinit(db.allocator());
+                }
+                try table.append(db.allocator(), &db.tables.items[db.tables.items.len - 1], result);
+            },
+            .insert => |i| try db.insert(arena, i.name, i.columns, i.select),
+            .set_threads => |n| db.threads = n,
             .select => |q| {
-                var engine: plan.Engine = .{ .gpa = db.allocator(), .arena = arena, .pool = try db.workers(), .diag = &db.diag, .tables = db.tables.items, .profile = if (db.profile) db.io else null };
-                return .{ .table = try engine.select(q) };
+                var e = try db.engine(arena);
+                return .{ .table = try e.select(q) };
             },
         }
         return null;
+    }
+
+    fn engine(db: *Database, arena: Allocator) !plan.Engine {
+        return .{ .gpa = db.allocator(), .arena = arena, .pool = try db.workers(), .diag = &db.diag, .tables = db.tables.items, .profile = if (db.profile) db.io else null };
+    }
+
+    fn insert(db: *Database, arena: Allocator, name: []const u8, names: []const []const u8, q: *const sql.Select) !void {
+        const t = try db.find(name);
+        var e = try db.engine(arena);
+        const wanted = try arena.alloc(table.Column, if (names.len > 0) names.len else t.columns.len);
+        const places = try arena.alloc(?usize, t.columns.len);
+        @memset(places, null);
+        for (wanted, 0..) |*c, i| {
+            const at = if (names.len == 0) i else t.find(names[i]) orelse return db.diag.fail("there is no column {s}", .{names[i]});
+            if (places[at] != null) return db.diag.fail("the column {s} is there twice", .{names[i]});
+            places[at] = i;
+            c.* = t.columns[at];
+        }
+        const rows = try e.selectAs(q, wanted);
+        const all: table.Table = .{ .name = "", .columns = try arena.alloc(table.Column, t.columns.len), .rows = rows.rows };
+        for (all.columns, t.columns, places) |*to, c, place| {
+            if (place) |i| to.* = rows.columns[i] else {
+                // Columns that are not named become NULL.
+                const zero: table.Values = .{ .w8 = try arena.alloc(i8, rows.rows) };
+                @memset(zero.w8, 0);
+                const valid = try arena.alloc(u64, table.bitWords(rows.rows));
+                @memset(valid, 0);
+                to.* = .{ .name = c.name, .type = c.type, .values = zero, .valid = valid, .strings = &.{ .items = &.{""} } };
+            }
+            if (c.not_null) if (to.valid) |v| for (0..rows.rows) |i| if (!table.getBit(v, i))
+                return db.diag.fail("{s} must not be NULL", .{c.name});
+        }
+        try table.append(db.allocator(), t, &all);
     }
 
     pub fn parser(db: *Database, arena: Allocator, text: []const u8) !sql.Parser {
@@ -272,6 +319,8 @@ test "strings that hardly repeat" {
         .{ "SELECT k, count(*) AS n, sum(price) AS p FROM t GROUP BY k ORDER BY n DESC, k LIMIT 2", "k,n,p\ns5,3,3.00\ns0,2,2.00\n" },
         .{ "SELECT count(*) AS n FROM t WHERE k = 'x' OR k LIKE 's1234%'", "n\n13\n" },
         .{ "SELECT count(*) AS n FROM t a JOIN t b ON a.k = b.k", "n\n20309\n" },
+        // The strings of the last rows stand for others that come first.
+        .{ "SELECT k, count(*) AS n FROM (SELECT k FROM t WHERE n > 20098) AS z GROUP BY k", "k,n\ns99,1\n" },
     }) |case| {
         for (0..2) |_| {
             var out: std.Io.Writer.Allocating = .init(a);
@@ -280,6 +329,53 @@ test "strings that hardly repeat" {
             try result.?.writeCsv(&out.writer);
             try testing.expectEqualStrings(case[1], out.written());
         }
+    }
+}
+
+test "set operations, and DISTINCT next to other aggregates" {
+    try expectJoin("SELECT a FROM t UNION SELECT a FROM u ORDER BY a", "a\n1\n2\n7\nNULL\n");
+    try expectJoin("SELECT a FROM t INTERSECT SELECT a FROM u ORDER BY a", "a\n1\n2\nNULL\n");
+    try expectJoin("SELECT s FROM t EXCEPT SELECT s FROM u WHERE s <> 'z' ORDER BY s", "s\n\"x,\"\"\n\"\nz\nNULL\n");
+    try expectJoin("SELECT s FROM u UNION ALL VALUES ('new') ORDER BY s LIMIT 2", "s\nnew\nx\n");
+    try expectJoin("SELECT count(DISTINCT a) AS a, count(*) AS n, count(DISTINCT s) AS s FROM t", "a,n,s\n3,5,4\n");
+}
+
+test "INSERT and CREATE TABLE AS" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db: Database = .{ .gpa = testing.allocator, .io = testing.io };
+    defer db.deinit();
+    var p = try db.parser(a,
+        \\SET threads = 2;
+        \\CREATE TABLE t (k VARCHAR, n SMALLINT NOT NULL, p DECIMAL(5,2));
+        \\INSERT INTO t VALUES ('a', 1, 2.5), (NULL, 300, NULL);
+        \\INSERT INTO t (n, k) SELECT n + 1, k || '!' FROM t;
+        \\CREATE TABLE c AS SELECT k, n * 2 AS n FROM t WHERE k IS NOT NULL;
+        \\INSERT INTO c SELECT * FROM c;
+    );
+    while (try p.next()) |s| _ = try db.execute(a, s);
+    for ([_][2][]const u8{
+        .{ "SELECT * FROM t", "k,n,p\na,1,2.50\nNULL,300,NULL\na!,2,NULL\nNULL,301,NULL\n" },
+        .{ "SELECT k, sum(n) AS n FROM c GROUP BY k ORDER BY k", "k,n\na,4\na!,8\n" },
+    }) |case| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        p = try db.parser(a, case[0]);
+        try (try db.execute(a, (try p.next()).?)).?.writeCsv(&out.writer);
+        try testing.expectEqualStrings(case[1], out.written());
+    }
+    // What fails changes nothing.
+    for ([_][2][]const u8{
+        .{ "INSERT INTO t (k) VALUES ('x')", "n must not be NULL" },
+        .{ "INSERT INTO t VALUES ('x', 40000, 1)", "a cast of values that may not fit is not supported yet" },
+        .{ "INSERT INTO t VALUES ('x')", "the table needs 3 columns, but there are 1" },
+        .{ "CREATE TABLE c AS SELECT 1", "the table c exists already" },
+    }) |case| {
+        p = try db.parser(a, case[0]);
+        try testing.expectError(error.Sql, db.execute(a, (try p.next()).?));
+        try testing.expectEqualStrings(case[1], db.diag.message);
+        try testing.expectEqual(4, db.tables.items[0].rows);
+        try testing.expectEqual(2, db.tables.items.len);
     }
 }
 

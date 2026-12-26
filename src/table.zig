@@ -99,6 +99,8 @@ pub const Strings = struct {
     /// If set, some may be equal. This is where to find out, and to note it.
     repeats: ?*Equal = null,
     lookup: ?*const Dictionary = null,
+    /// Whether `repeats` ends with the query.
+    temporary: bool = false,
 
     pub fn find(s: *const Strings, text: []const u8) ?usize {
         if (s.lookup) |d| return d.getIndex(text);
@@ -146,6 +148,83 @@ pub const Heap = struct {
         other.* = .{};
     }
 };
+
+/// Adds rows whose columns have the types of the table.
+pub fn append(gpa: Allocator, t: *Table, from: *const Table) Allocator.Error!void {
+    const rows = t.rows + from.rows;
+    if (from.rows == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const columns = try arena.dupe(Column, t.columns);
+    var done: usize = 0;
+    errdefer for (columns[0..done], t.columns[0..done]) |c, old| {
+        c.values.free(gpa);
+        if (c.valid) |v| if (old.valid == null or v.ptr != old.valid.?.ptr) gpa.free(v);
+    };
+    for (columns, t.columns, from.columns) |*c, *old, new| {
+        var values = new.values;
+        if (c.type.kind == .varchar) {
+            const codes = try arena.alloc(i64, from.rows);
+            const map = try arena.alloc(i64, new.strings.?.items.len);
+            @memset(map, -1);
+            var added: std.ArrayList([]const u8) = .empty;
+            c.min = std.math.maxInt(i64);
+            c.max = 0;
+            for (codes, 0..) |*code, i| {
+                const at: usize = switch (new.values) {
+                    inline else => |items| @intCast(items[i]),
+                };
+                if (map[at] < 0) {
+                    const text = new.strings.?.items[at];
+                    if (old.texts) |texts| {
+                        try added.append(arena, try old.heap.add(gpa, text));
+                        map[at] = @intCast(texts.len + added.items.len - 1);
+                    } else map[at] = try intern(&old.dictionary, gpa, text);
+                }
+                code.* = map[at];
+                c.min = @min(c.min, code.*);
+                c.max = @max(c.max, code.*);
+            }
+            if (added.items.len > 0) {
+                old.forget(gpa);
+                const texts = try std.mem.concat(gpa, []const u8, &.{ old.texts.?, added.items });
+                gpa.free(old.texts.?);
+                old.texts = texts;
+            }
+            if (t.rows > 0) c.min = @min(c.min, old.min);
+            if (t.rows > 0) c.max = @max(c.max, old.max);
+            values = .{ .w64 = codes };
+        } else {
+            c.min = if (t.rows > 0) @min(old.min, new.min) else new.min;
+            c.max = if (t.rows > 0) @max(old.max, new.max) else new.max;
+        }
+        const all: Values = try .alloc(gpa, rows, c.min, c.max);
+        errdefer all.free(gpa);
+        if (t.rows > 0) all.copyFrom(0, old.values);
+        all.copyFrom(t.rows, values);
+        if (old.valid != null or new.valid != null) {
+            const bits = try gpa.alloc(u64, bitWords(rows));
+            @memset(bits, std.math.maxInt(u64));
+            if (old.valid) |v| for (0..t.rows) |i| if (!getBit(v, i)) clearBit(bits, i);
+            if (new.valid) |v| for (0..from.rows) |i| if (!getBit(v, i)) clearBit(bits, t.rows + i);
+            c.valid = bits;
+        }
+        c.values = all;
+        done += 1;
+    }
+    for (t.columns, columns) |*to, c| {
+        if (c.valid) |v| {
+            if (to.valid) |old| gpa.free(old);
+            to.valid = v;
+        }
+        to.values.free(gpa);
+        to.values = c.values;
+        to.min = c.min;
+        to.max = c.max;
+    }
+    t.rows = rows;
+}
 
 /// Finds strings that are equal. The threads share one hash table.
 pub fn findEqual(gpa: Allocator, pool: *Pool, items: []const []const u8) Allocator.Error!Equal {

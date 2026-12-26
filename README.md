@@ -27,10 +27,11 @@ Basel,1,2.25
 
 - `CREATE TABLE` with integer types, `DECIMAL` up to 18 digits, `DOUBLE`, `BOOLEAN`, `DATE` and `VARCHAR`, with `NULL` and `NOT NULL`
 - `COPY ... FROM` a CSV file, with `HEADER` and `DELIMITER`, and quoted fields
-- `SELECT` with inner and left joins, subqueries (`IN`, `EXISTS`, scalar and correlated ones), `WITH`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` and `LIMIT`
-- `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `coalesce`, `substring`, `extract`, and the aggregates `count`, `sum`, `avg`, `min` and `max`
+- `SELECT` with inner and left joins, subqueries (`IN`, `EXISTS`, scalar and correlated ones), `WITH`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `UNION`, `INTERSECT` and `EXCEPT`
+- `INSERT`, `CREATE TABLE AS`, `VALUES`, and `SET threads`
+- `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `||`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `extract`, and the aggregates `count`, `sum`, `avg`, `min` and `max`
 
-Not yet: right and full joins, window functions, `UNION`, `INSERT`, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows.
+Not yet: right and full joins, window functions, `UPDATE` and `DELETE`, timestamps, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows.
 
 ## Benchmark
 
@@ -115,7 +116,7 @@ How to read these numbers:
 - They are provisional. They were measured on 2026-12-26 on a laptop (Intel Core Ultra 7 165H, Linux) that was busy with other programs.
 - The machine was so busy that half of the TPC-H cells cannot be decided. In some of them, such as Q13, Q18 and Q21 on 8 threads, DuckDB had the better median.
 - TPC-H is one benchmark, with short strings and evenly spread data. Nothing here measures storage on disk, or data that does not fit in memory.
-- Both programs load the same CSV file, (for the smaller queries only 9 of the 16 `lineitem` columns), and run the same SQL. The script stops if any result differs. Memory is the peak of the whole script.
+- Both programs load the same CSV files (for the smaller queries only 9 of the 16 `lineitem` columns) and run the same SQL. The script stops if any result differs. Memory is the peak of the whole script.
 
 To run it yourself, with [uv](https://docs.astral.sh/uv/) installed:
 

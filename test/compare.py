@@ -97,6 +97,29 @@ SELECT min(x), max(x), sum(x), avg(x) FROM t
 SELECT sum(CASE WHEN a > 2 THEN 1 ELSE 0 END), sum(CASE WHEN a > 2 THEN p END) FROM t
 SELECT s, sum(p) FROM t GROUP BY s ORDER BY s DESC LIMIT 4
 SELECT s, a, id FROM t ORDER BY s, a DESC, id LIMIT 20
+SELECT a, s FROM t UNION SELECT a, s FROM u
+SELECT a, s FROM t UNION ALL SELECT a, s FROM u
+SELECT p, 'x' FROM t UNION ALL SELECT a, NULL FROM u UNION ALL SELECT q, s FROM u
+SELECT a, s FROM t INTERSECT SELECT a, s FROM u
+SELECT a, s FROM t EXCEPT SELECT a, s FROM u
+SELECT a FROM t EXCEPT SELECT a FROM u UNION SELECT 77
+SELECT a FROM v UNION SELECT a FROM t INTERSECT SELECT a FROM u WHERE a > 3
+SELECT a AS k, id FROM t UNION ALL SELECT a, id FROM u ORDER BY k DESC, id LIMIT 9 OFFSET 2
+SELECT k, count(*) FROM (SELECT s AS k FROM t UNION ALL SELECT s FROM u) AS z GROUP BY k
+SELECT z.k, v.n FROM (SELECT s AS k FROM t UNION ALL SELECT s FROM u) AS z JOIN v ON z.k = v.s
+(SELECT a FROM t ORDER BY a LIMIT 3) UNION ALL (SELECT a FROM u ORDER BY a DESC NULLS LAST LIMIT 2)
+SELECT id FROM t WHERE a IN (SELECT a FROM u UNION SELECT 5)
+VALUES (1, 'a', 2.50), (2, NULL, 3), (NULL, 'b', NULL)
+SELECT x + 1, y FROM (VALUES (1, DATE '2024-01-01'), (2, NULL)) AS z(x, y)
+SELECT count(DISTINCT a), count(DISTINCT s), count(*), sum(p), avg(DISTINCT b) FROM t
+SELECT s, count(DISTINCT a), sum(b), sum(DISTINCT b), min(p) FROM t GROUP BY s
+SELECT t.a, count(DISTINCT u.id), count(*), max(t.p) FROM t LEFT JOIN u ON t.a = u.a WHERE t.b > 0 GROUP BY t.a ORDER BY 2 DESC, 1
+SELECT count(DISTINCT a), count(*) FROM t WHERE a > 100
+SELECT id, upper('x' || s), lower(s), length(s), trim(s || ' ') FROM t WHERE s < 'c'
+SELECT id, abs(p), abs(b), round(p), round(p, 1), nullif(a, 3), abs(x) FROM t
+CREATE TABLE n AS SELECT a, s, p * 2 AS p FROM t WHERE b > 0; SELECT * FROM n
+CREATE TABLE n (a INTEGER, s VARCHAR, p DECIMAL(9,2)); INSERT INTO n SELECT a, s, p FROM t; INSERT INTO n (s) VALUES ('new'), (NULL); INSERT INTO n VALUES (7, 'ab', 1.5); SELECT s, count(*), sum(a), sum(p) FROM n GROUP BY s
+INSERT INTO v SELECT a, s, id FROM u; INSERT INTO v SELECT * FROM v; SELECT s, a, count(*), max(n) FROM v GROUP BY s, a
 """.strip().split("\n")
 
 
@@ -184,10 +207,16 @@ class Maker:
         if r.random() < 0.3:
             where.append(self.subquery(tables))
         tail = f" WHERE {' AND '.join(where)}" if where else ""
+        if r.random() < 0.12 and not tail:
+            other = r.choice("tuv")
+            kinds = [r.choice(["number", "text"]) for _ in range(r.choice([1, 2]))]
+            side = lambda some: ", ".join(self.column(k, some) for k in kinds)
+            return (f"SELECT {side(tables)} FROM {source} {r.choice(['UNION', 'UNION ALL', 'EXCEPT', 'INTERSECT'])} "
+                    f"SELECT {side([('w', other)])} FROM {other} w WHERE {self.condition([('w', other)], 1)}")
         if r.random() < 0.5:
             keys = [self.column(r.choice(["number", "text"]), tables) for _ in range(r.choice([0, 1, 1, 2]))]
             aggregates = [r.choice(["count(*)", f"count({self.number(tables, 1)})", f"sum({self.number(tables, 1)})", f"min({self.number(tables, 1)})",
-                                    f"max({self.number(tables, 1)})", f"avg({self.column('number', tables)})", f"max({self.column('text', tables)})"]) for _ in range(r.choice([1, 2, 3]))]
+                                    f"max({self.number(tables, 1)})", f"count(DISTINCT {self.column('number', tables)})", f"sum(DISTINCT {self.number(tables, 1)})", f"avg({self.column('number', tables)})", f"max({self.column('text', tables)})"]) for _ in range(r.choice([1, 2, 3]))]
             query = f"SELECT {', '.join(keys + aggregates)} FROM {source}{tail}"
             if keys:
                 query += f" GROUP BY {', '.join(keys)}"
@@ -259,10 +288,12 @@ def main():
         jobs = []
         for query in FIXED + [maker.select() for _ in range(a.random)]:
             try:
-                result = con.execute(query)
-                rows = result.fetchall()
-            except duckdb.Error as e:
+                con.execute("BEGIN")
+                rows = con.execute(query).fetchall()
+            except duckdb.Error:
                 continue
+            finally:
+                con.execute("ROLLBACK")
             jobs.append((query, rows))
 
         def check(job):
@@ -270,7 +301,7 @@ def main():
             out = subprocess.run([a.binary, "--threads", "2", "-c", load + query], capture_output=True, text=True, timeout=60)
             if out.returncode:
                 crashed = out.returncode != 1 or "panic" in out.stderr
-                return ("crashed" if crashed else "refused"), query, out.stderr.strip()[:900 if crashed else 200]
+                return ("crashed" if crashed else "refused"), query, " | ".join(l.strip()[:150] for l in out.stderr.splitlines() if "panic" in l or "src/" in l)[:900] if crashed else out.stderr.strip()[:200]
             mine = list(csv.reader(io.StringIO(out.stdout)))[1:]
             sample = [next((r[i] for r in rows if r[i] is not None), None) for i in range(len(rows[0]))] if rows else []
             try:
@@ -278,9 +309,10 @@ def main():
             except ValueError as e:
                 return "wrong", query, str(e)
             theirs = [[cell(v) for v in row] for row in rows]
-            if " ORDER BY " in query and mine == theirs:
+            ordered = " ORDER BY " in query.split(")")[-1]
+            if ordered and mine == theirs:
                 return "equal", query, ""
-            if " ORDER BY " in query or sorted(mine) != sorted(theirs):
+            if ordered or sorted(mine) != sorted(theirs):
                 less = collections.Counter(map(tuple, theirs)) - collections.Counter(map(tuple, mine))
                 more = collections.Counter(map(tuple, mine)) - collections.Counter(map(tuple, theirs))
                 return "wrong", query, f"{len(mine)} rows for {len(theirs)}; missing {list(less.items())[:3]}; extra {list(more.items())[:3]}"
