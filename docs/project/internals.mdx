@@ -22,6 +22,7 @@ flowchart LR
 | `src/run.zig` | Pipelines: scans, joins, groups and sorting |
 | `src/table.zig` | Columns in memory, and the parsing of decimals and dates |
 | `src/store.zig` | Database files |
+| `src/pack.zig` | Integers in as few bits as possible, for those files |
 | `src/csv.zig` | The CSV loader |
 | `src/pool.zig`, `src/memory.zig` | Threads and large blocks of memory, both used again |
 | `src/main.zig` | The command line |
@@ -47,7 +48,9 @@ A quoted field can hold line breaks. When the first one appears, the load starts
 
 ## Database files
 
-A file consists of blocks of 4 KiB. The first two hold the same header, which leads to the catalog: the tables, their columns, and where the segments of each column are. A segment has the values of up to 131,072 rows in the narrowest width that holds them, or some strings. If all values are equal, the catalog has the value and there is no segment.
+A file consists of blocks of 4 KiB. The first two hold the same header, which leads to the catalog: the tables, their columns, and where the segments of each column are. A segment has the values of up to 131,072 rows, or some strings. If all values are equal, the catalog has the value and there is no segment.
+
+Values are packed in blocks of 1024. A block has its smallest value and the distance of each value from it, all with the same number of bits. If the distances from one value to the next need fewer bits, as in a sorted column, the block has those instead. The value behind a `NULL` is that of the row before, which takes no space.
 
 Nothing that the header leads to is ever overwritten. A statement writes the segments that it changed to free blocks, then a new catalog, and waits until both are on the disk. Then it writes the headers, one after the other. A crash leaves the old header or the new one, and each leads to complete data. If a statement fails, the tables are read again from what the file has.
 

@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const sql = @import("sql.zig");
 const table = @import("table.zig");
 const Pool = @import("pool.zig").Pool;
+const packing = @import("pack.zig");
 const Allocator = std.mem.Allocator;
 const Column = table.Column;
 const Table = table.Table;
@@ -22,7 +23,7 @@ const Error = sql.Error;
 
 const magic = "pintail\n";
 /// Goes up with every change of the format.
-const version = 1;
+const version = 2;
 const block_size = 4096;
 /// A multiple of 64, so that a segment starts with a whole word of `valid`.
 const group_rows = 1 << 17;
@@ -35,29 +36,31 @@ const max_rows = std.math.maxInt(u32) - 1;
 pub const Segment = struct {
     /// 0 if the file does not have the current values.
     rows: u32 = 0,
-    /// Bytes for each value. 0 if all are `min`.
-    width: u8 = 0,
+    /// Bytes of the packed values. 0 if all are `min`.
+    bytes: u32 = 0,
     /// Whether one bit for each row follows the values.
     nulls: bool = false,
+    /// The range without what is behind NULL.
     min: i64 = 0,
     max: i64 = 0,
     block: u64 = 0,
     hash: u64 = 0,
 
     fn size(s: Segment) u64 {
-        return @as(u64, s.rows) * s.width + if (s.nulls) table.bitWords(s.rows) * 8 else 0;
+        return s.bytes + if (s.nulls) table.bitWords(s.rows) * 8 else 0;
     }
 };
 
-/// Some strings: where each of them ends, as 32 bits, and then all of the text.
+/// Some strings: the length of each, packed, and then all of the text.
 pub const TextSegment = struct {
     count: u32,
     bytes: u32,
+    lengths: u32 = 0,
     block: u64 = 0,
     hash: u64 = 0,
 
     fn size(s: TextSegment) u64 {
-        return @as(u64, s.count) * 4 + s.bytes;
+        return @as(u64, s.lengths) + s.bytes;
     }
 
     fn isFull(s: TextSegment) bool {
@@ -407,9 +410,12 @@ pub const Store = struct {
                 for ([_]u8{ kindCode(c.type.kind), c.type.scale, c.type.precision, c.type.bits, @intFromBool(c.not_null), @intFromBool(plain) }) |x| try out.int(u8, x);
                 // One for each group of rows, so their number is known.
                 for (c.saved.segments.items) |x| {
-                    try out.int(u8, x.width | @as(u8, if (x.nulls) 0x80 else 0));
+                    try out.int(u8, @as(u8, @intFromBool(x.nulls)) | @as(u8, @intFromBool(x.bytes > 0)) << 1);
                     try out.int(i64, x.min);
-                    if (x.width > 0) try out.int(i64, x.max);
+                    if (x.bytes > 0) {
+                        try out.int(i64, x.max);
+                        try out.int(u32, x.bytes);
+                    }
                     if (x.size() == 0) continue;
                     try out.int(u64, x.block);
                     try out.int(u64, x.hash);
@@ -418,6 +424,7 @@ pub const Store = struct {
                 for (c.saved.texts.items) |x| {
                     try out.int(u32, x.count);
                     try out.int(u32, x.bytes);
+                    try out.int(u32, x.lengths);
                     try out.int(u64, x.block);
                     try out.int(u64, x.hash);
                 }
@@ -475,15 +482,14 @@ pub const Store = struct {
         var min: i64 = std.math.maxInt(i64);
         var max: i64 = std.math.minInt(i64);
         for (0..groupsOf(rows)) |i| {
-            const first = try in.int(u8);
-            var x: Segment = .{ .rows = rowsIn(rows, i), .width = first & 0x7f, .nulls = first & 0x80 != 0, .min = try in.int(i64) };
-            switch (x.width) {
-                0 => x.max = x.min,
-                1, 2, 4, 8 => {
-                    x.max = try in.int(i64);
-                    if (x.width != widthOf(x.min, x.max)) return error.Damaged;
-                },
-                else => return error.Damaged,
+            const flags = try in.int(u8);
+            if (flags > 3) return error.Damaged;
+            var x: Segment = .{ .rows = rowsIn(rows, i), .nulls = flags & 1 != 0, .min = try in.int(i64) };
+            x.max = x.min;
+            if (flags & 2 != 0) {
+                x.max = try in.int(i64);
+                x.bytes = try in.int(u32);
+                if (x.bytes == 0) return error.Damaged;
             }
             if (x.min > x.max or !isAllowed(c.type, x.min, x.max)) return error.Damaged;
             if (x.size() > 0) {
@@ -501,7 +507,7 @@ pub const Store = struct {
         const count = try in.int(u32);
         var strings: u64 = 0;
         for (0..count) |_| {
-            const x: TextSegment = .{ .count = try in.int(u32), .bytes = try in.int(u32), .block = try in.int(u64), .hash = try in.int(u64) };
+            const x: TextSegment = .{ .count = try in.int(u32), .bytes = try in.int(u32), .lengths = try in.int(u32), .block = try in.int(u64), .hash = try in.int(u64) };
             if (x.count == 0) return error.Damaged;
             strings += x.count;
             try c.saved.texts.append(gpa, x);
@@ -547,7 +553,10 @@ pub const Store = struct {
         var next: std.atomic.Value(usize) = .init(0);
         const loaders = try arena.alloc(Loader, @max(1, @min(jobs.len, pool.size())));
         @memset(loaders, .{ .store = s, .jobs = jobs, .next = &next, .values = values, .valid = valid });
-        defer for (loaders) |*x| x.buffer.deinit(gpa);
+        defer for (loaders) |*x| {
+            x.buffer.deinit(gpa);
+            x.lengths.deinit(gpa);
+        };
         pool.parallel(Loader, loaders, Loader.run);
         for (loaders) |x| if (x.err) |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
@@ -655,74 +664,58 @@ const Saver = struct {
     fn saveValues(w: *Saver, c: *Column, index: usize, rows: u32) !void {
         const first = index * group_rows;
         var x: Segment = .{ .rows = rows };
-        switch (c.values) {
-            inline else => |items| {
-                const min, const max = std.mem.minMax(std.meta.Elem(@TypeOf(items)), items[first..][0..rows]);
-                x.min = min;
-                x.max = max;
-            },
-        }
         const valid: ?[]const u64 = if (c.valid) |v| v[first / 64 ..][0..table.bitWords(rows)] else null;
         if (valid) |v| x.nulls = for (v, 0..) |word, i| {
             const here = rows - i * 64;
             if (word | (if (here < 64) ~@as(u64, 0) << @intCast(here) else 0) != std.math.maxInt(u64)) break true;
         } else false;
-        var values = c.values;
-        var start = first;
-        if (!isAllowed(c.type, x.min, x.max)) {
-            // What is behind a NULL can be anything.
-            if (!x.nulls) return error.OutOfRange;
+        if (x.nulls) {
+            // What is behind a NULL can be anything. The value before it takes no space.
             try w.clean.resize(w.store.gpa, rows);
             const out = w.clean.items;
-            x.min = std.math.maxInt(i64);
-            x.max = std.math.minInt(i64);
-            switch (c.values) {
-                inline else => |items| for (out, items[first..][0..rows], 0..) |*o, v, i| {
-                    o.* = v;
-                    if (!table.getBit(valid.?, i)) continue;
-                    x.min = @min(x.min, v);
-                    x.max = @max(x.max, v);
+            const start = for (0..rows) |i| {
+                if (table.getBit(valid.?, i)) break i;
+            } else rows;
+            if (start == rows) @memset(out, 0) else switch (c.values) {
+                inline else => |items| {
+                    var last: i64 = items[first + start];
+                    for (out, items[first..][0..rows], 0..) |*o, v, i| {
+                        if (table.getBit(valid.?, i)) last = v;
+                        o.* = last;
+                    }
                 },
             }
-            if (x.min > x.max) {
-                x.min = 0;
-                x.max = 0;
-            }
-            if (!isAllowed(c.type, x.min, x.max)) return error.OutOfRange;
-            for (out, 0..) |*o, i| if (!table.getBit(valid.?, i)) {
-                o.* = x.min;
-            };
-            values = .{ .w64 = out };
-            start = 0;
         }
-        x.width = widthOf(x.min, x.max);
-        if (x.size() > 0) {
-            const bytes = try w.room(x.size());
-            const size = @as(usize, rows) * x.width;
-            inline for (.{ i8, i16, i32, i64 }) |T| if (x.width == @sizeOf(T)) {
-                const out: []T = @alignCast(std.mem.bytesAsSlice(T, bytes[0..size]));
-                switch (values) {
-                    inline else => |items| for (out, items[start..][0..rows]) |*o, v| {
-                        o.* = @intCast(v);
-                    },
-                }
-            };
-            if (x.nulls) @memcpy(bytes[size..], std.mem.sliceAsBytes(valid.?));
-            x.block, x.hash = try w.put(bytes);
+        const bits = if (x.nulls) table.bitWords(rows) * 8 else 0;
+        const bytes = try w.room(packing.limit(rows) + bits);
+        const values: table.Values = if (x.nulls) .{ .w64 = w.clean.items } else c.values;
+        switch (values) {
+            inline else => |all| {
+                const items = if (x.nulls) all else all[first..][0..rows];
+                const min, const max = std.mem.minMax(std.meta.Elem(@TypeOf(items)), items);
+                x.min = min;
+                x.max = max;
+                if (min != max) x.bytes = @intCast(packing.pack(std.meta.Elem(@TypeOf(items)), items, bytes));
+            },
         }
+        if (!isAllowed(c.type, x.min, x.max)) return error.OutOfRange;
+        if (x.nulls) @memcpy(bytes[x.bytes..][0..bits], std.mem.sliceAsBytes(valid.?));
+        if (x.size() > 0) x.block, x.hash = try w.put(bytes[0..@intCast(x.size())]);
         c.saved.segments.items[index] = x;
     }
 
     fn saveTexts(w: *Saver, to: *TextSegment, items: []const []const u8, size: u64) !void {
         if (size > std.math.maxInt(u32)) return error.TooLong;
-        const bytes = try w.room(to.size());
-        var end: u32 = 0;
-        for (items, 0..) |text, i| {
-            @memcpy(bytes[items.len * 4 + end ..][0..text.len], text);
-            end += @intCast(text.len);
-            std.mem.writeInt(u32, bytes[i * 4 ..][0..4], end, .little);
+        try w.clean.resize(w.store.gpa, items.len);
+        for (w.clean.items, items) |*n, text| n.* = @intCast(text.len);
+        const bytes = try w.room(packing.limit(items.len) + size);
+        to.lengths = @intCast(packing.pack(i64, w.clean.items, bytes));
+        var at: usize = to.lengths;
+        for (items) |text| {
+            @memcpy(bytes[at..][0..text.len], text);
+            at += text.len;
         }
-        to.block, to.hash = try w.put(bytes);
+        to.block, to.hash = try w.put(bytes[0..at]);
     }
 };
 
@@ -734,6 +727,7 @@ const Loader = struct {
     values: table.Values,
     valid: ?[]u64,
     buffer: std.ArrayList(u64) = .empty,
+    lengths: std.ArrayList(i64) = .empty,
     err: ?anyerror = null,
 
     const Job = union(enum) {
@@ -768,35 +762,32 @@ const Loader = struct {
 
     fn loadValues(w: *Loader, x: Segment, first: usize) !void {
         const bytes: []const u8 = if (x.size() > 0) try w.get(x.block, x.size(), x.hash) else &.{};
-        const size = @as(usize, x.rows) * x.width;
         switch (w.values) {
             inline else => |all| {
                 const out = all[first..][0..x.rows];
-                if (x.width == 0) @memset(out, @intCast(x.min));
-                inline for (.{ i8, i16, i32, i64 }) |T| if (x.width == @sizeOf(T)) {
-                    const items: []const T = @alignCast(std.mem.bytesAsSlice(T, bytes[0..size]));
-                    const min, const max = std.mem.minMax(T, items);
+                if (x.bytes == 0) @memset(out, @intCast(x.min)) else {
+                    try packing.unpack(std.meta.Elem(@TypeOf(out)), bytes[0..x.bytes], out);
+                    const min, const max = std.mem.minMax(std.meta.Elem(@TypeOf(out)), out);
                     // Others rely on it.
                     if (min < x.min or max > x.max) return error.Damaged;
-                    for (out, items) |*o, v| o.* = @intCast(v);
-                };
+                }
             },
         }
         const valid = w.valid orelse return;
         const words = valid[first / 64 ..][0..table.bitWords(x.rows)];
-        if (x.nulls) @memcpy(std.mem.sliceAsBytes(words), bytes[size..]) else @memset(words, std.math.maxInt(u64));
+        if (x.nulls) @memcpy(std.mem.sliceAsBytes(words), bytes[x.bytes..]) else @memset(words, std.math.maxInt(u64));
     }
 
     fn loadTexts(w: *Loader, x: TextSegment, piece: []u8, to: [][]const u8) !void {
         const bytes = try w.get(x.block, x.size(), x.hash);
-        const ends = bytes[0 .. to.len * 4];
-        @memcpy(piece, bytes[ends.len..]);
-        var start: u32 = 0;
-        for (to, 0..) |*text, i| {
-            const end = std.mem.readInt(u32, ends[i * 4 ..][0..4], .little);
-            if (end < start or end > piece.len) return error.Damaged;
-            text.* = piece[start..end];
-            start = end;
+        @memcpy(piece, bytes[x.lengths..]);
+        try w.lengths.resize(w.store.gpa, to.len);
+        try packing.unpack(i64, bytes[0..x.lengths], w.lengths.items);
+        var start: usize = 0;
+        for (to, w.lengths.items) |*text, n| {
+            if (n < 0 or n > piece.len - start) return error.Damaged;
+            text.* = piece[start..][0..@intCast(n)];
+            start += @intCast(n);
         }
         if (start != piece.len) return error.Damaged;
     }
@@ -817,12 +808,6 @@ fn groupsOf(rows: usize) usize {
 
 fn rowsIn(rows: usize, group: usize) u32 {
     return @intCast(@min(rows - group * group_rows, group_rows));
-}
-
-fn widthOf(min: i64, max: i64) u8 {
-    if (min == max) return 0;
-    inline for (.{ i8, i16, i32 }) |T| if (min >= std.math.minInt(T) and max <= std.math.maxInt(T)) return @sizeOf(T);
-    return 8;
 }
 
 /// Whether the rest of the program can deal with such values.

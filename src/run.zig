@@ -1524,12 +1524,14 @@ const Output = struct {
         };
         if (a.func != .avg) return value;
         const n: f64 = @floatFromInt(count);
-        return .{ .double = switch (value) {
-            // One division, so that the average of equal numbers is that number.
-            .integer => |v| @as(f64, @floatFromInt(v)) / (@as(f64, @floatFromInt(table.pow10(a.scale))) * n),
-            .double => |v| v / n,
-            .null => unreachable,
-        } };
+        return .{
+            .double = switch (value) {
+                // One division, so that the average of equal numbers is that number.
+                .integer => |v| @as(f64, @floatFromInt(v)) / (@as(f64, @floatFromInt(table.pow10(a.scale))) * n),
+                .double => |v| v / n,
+                .null => unreachable,
+            },
+        };
     }
 
     fn before(o: *const Output, a: [*]const u64, b: [*]const u64) bool {

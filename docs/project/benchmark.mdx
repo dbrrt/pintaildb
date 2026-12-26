@@ -20,14 +20,14 @@ TPC-H at scale factor 1 in a file, on the same laptop in use, 8 threads, with fi
 
 | Measured | pintaildb | DuckDB | pintaildb / DuckDB |
 | --- | ---: | ---: | ---: |
-| Load the CSV into a file | 1986 | 12290 | 0.16 |
-| Open, and count the rows of a table | 2.9 | 20.7 | 0.14 |
-| Open, and find one order | 27.6 | 27.0 | 1.02 |
-| Open, and all 22 queries | 456 | 815 | 0.56 |
-| One of 50 small commits | 1.77 | 1.90 | 0.93 |
-| Size, MB | 651 | 293 | 2.23 |
+| Load the CSV into a file | 1638 | 8563 | 0.19 |
+| Open, and count the rows of a table | 2.1 | 17.5 | 0.12 |
+| Open, and find one order | 24.7 | 18.2 | 1.36 |
+| Open, and all 22 queries | 395 | 685 | 0.58 |
+| One of 50 small commits | 1.70 | 1.57 | 1.08 |
+| Size, MB | 493 | 293 | 1.68 |
 
-pintaildb does not compress its files yet, so they are more than twice as large.
+In the three large tables, each column of numbers, dates or strings that repeat is smaller than in DuckDB. The file as a whole is larger, because pintaildb does not compress long texts yet, here the comments.
 
 ## All 22 TPC-H queries
 

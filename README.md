@@ -51,7 +51,7 @@ Basel,1,2.25
 - `EXPLAIN ANALYZE`, `SHOW TABLES` and `DESCRIBE`
 - `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `TRY_CAST`, `||`, `replace`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `floor`, `sqrt`, `power`, `ln`, `greatest`, `least`, `extract`, and the aggregates `count`, `sum`, `avg`, `min`, `max`, `stddev` and `variance`
 
-Not yet: transactions, Parquet, and compression of the database file. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
+Not yet: transactions, Parquet, and compression of texts in the database file. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
 
 ## Use it from Zig
 
