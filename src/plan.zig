@@ -124,6 +124,8 @@ const Relation = struct {
     inner_keys: std.ArrayList(NodeIndex) = .empty,
     residual: std.ArrayList(NodeIndex) = .empty,
 
+    /// About how many rows the filters leave.
+    expected: usize = 0,
     parent: ?usize = null,
     attached: bool = false,
     children: std.ArrayList(usize) = .empty,
@@ -1333,9 +1335,15 @@ const Block = struct {
             for (relations, 0..) |r, i| if (!r.attached) try b.attach(i, 0);
             return 0;
         }
+        try b.estimate();
         var root: ?usize = null;
         for (relations, 0..) |r, i| {
-            if (r.kind == .inner and (root == null or r.table.rows > relations[root.?].table.rows)) root = i;
+            if (r.kind != .inner) continue;
+            const best = if (root) |x| relations[x] else {
+                root = i;
+                continue;
+            };
+            if (r.expected > best.expected or (r.expected == best.expected and r.table.rows > best.table.rows)) root = i;
         }
         const top = root.?;
         relations[top].attached = true;
@@ -1399,7 +1407,7 @@ const Block = struct {
         const root = try b.arrange();
         const set = b.subtree(root);
         const relations = try b.members(set);
-        const workers = try b.runTree(root, .{ .build = .{ .keys = &.{}, .relations = relations } }, set);
+        const workers = try b.runTree(root, .{ .build = .{ .keys = &.{}, .relations = relations } }, set, &.{});
         defer run.free(workers);
         b.settled = try run.joinTable(arena, b.e.pool, workers, relations, 0, 0);
         b.settled_set = set;
@@ -1439,6 +1447,50 @@ const Block = struct {
         }
     }
 
+    /// Tries the filters on some rows of each large relation.
+    fn estimate(b: *Block) Error!void {
+        const e = b.e;
+        const arena = e.arena;
+        const relations = b.relations.items;
+        for (relations) |*r| r.expected = r.table.rows;
+        if (relations.len == 1) return;
+        const runs = 64;
+        const length = 128;
+        for (relations, 0..) |*r, i| {
+            if (r.table.rows < 4 * runs * length) continue;
+            var filter = try b.boolean(true);
+            for (r.filters.items) |f| filter = try b.both(filter, f);
+            if (b.constantOf(filter)) |v| {
+                if (v == 0) r.expected = 0;
+                continue;
+            }
+            if (b.at(filter).can_fail) continue;
+            const ids = try arena.alloc(u32, runs * length);
+            for (0..runs) |k| {
+                const start = (r.table.rows - length) / (runs - 1) * k;
+                for (ids[k * length ..][0..length], start..) |*id, row| id.* = @intCast(row);
+            }
+            const live = try arena.dupe(u32, &.{@as(u32, @intCast(i))});
+            const some = try arena.create(run.JoinTable);
+            some.* = .{ .relations = live, .rows = ids.len, .ids = try arena.dupe([]u32, &.{ids}) };
+            const p = try arena.create(run.Pipeline);
+            p.* = .{
+                .nodes = b.nodes.items,
+                .relations = try b.runtime(0),
+                .rows = ids.len,
+                .steps = try arena.dupe(run.Step, &.{.{ .what = .{ .filter = filter }, .live = live }}),
+                .sink = .{ .build = .{ .keys = &.{}, .relations = &.{} } },
+                .source = some,
+            };
+            const workers = try run.execute(e.gpa, arena, p, e.pool, e.diag);
+            defer run.free(workers);
+            var kept: usize = 0;
+            for (workers) |w| kept += w.built_rows;
+            // Even if no row of the sample is left, some others may be.
+            r.expected = r.table.rows * (kept + 1) / (ids.len + 1);
+        }
+    }
+
     /// The relations as a pipeline sees them, where `root` has changed places with the first.
     fn runtime(b: *const Block, root: usize) Allocator.Error![]vector.Relation {
         const result = try b.e.arena.alloc(vector.Relation, b.relations.items.len);
@@ -1469,8 +1521,27 @@ const Block = struct {
 
     const Joined = struct { child: usize, table: *const run.JoinTable, share: f64 };
 
+    /// A key that must be in a join table, or the row would find no partner later anyway.
+    const Hint = struct { key: NodeIndex, table: *const run.JoinTable };
+
+    /// Which join tables also say something about the rows of `c`: those with the same outer key.
+    fn hintsFor(b: *Block, c: usize, joins: []const Joined) Error![]const Hint {
+        const child = b.relations.items[c];
+        var hints: std.ArrayList(Hint) = .empty;
+        if (child.table.rows < 10_000) return hints.items;
+        for (child.outer_keys.items, child.inner_keys.items) |outer, own| for (joins) |j| {
+            const other = b.relations.items[j.child];
+            if (other.kind != .inner and other.kind != .semi) continue;
+            if (j.table.bits == null and j.table.rows > 0) continue;
+            if (j.share > 0.5 or other.outer_keys.items.len != 1 or other.outer_keys.items[0] != outer) continue;
+            if (b.uses(own) != single(c)) continue;
+            try hints.append(b.e.arena, .{ .key = own, .table = j.table });
+        };
+        return hints.items;
+    }
+
     /// Runs one side of a join and makes it searchable. `needs` is what is read of its rows.
-    fn runChild(b: *Block, c: usize, needs: Set, probes: usize) Error!*const run.JoinTable {
+    fn runChild(b: *Block, c: usize, needs: Set, probes: usize, hints: []const Hint) Error!*const run.JoinTable {
         const arena = b.e.arena;
         const child = b.relations.items[c];
         if (child.kind == .semi or child.kind == .anti) if (child.residual.items.len == 0 and child.inner_keys.items.len == 1) {
@@ -1480,7 +1551,7 @@ const Block = struct {
             if (!key.can_fail and key.type.kind != .double and range > 0 and range <= run.maxRange(child.table.rows, probes)) {
                 const bits = try arena.alloc(u64, table.bitWords(@intCast(range)));
                 @memset(bits, 0);
-                run.free(try b.runTree(c, .{ .mark = .{ .key = child.inner_keys.items[0], .min = key.min, .bits = bits } }, 0));
+                run.free(try b.runTree(c, .{ .mark = .{ .key = child.inner_keys.items[0], .min = key.min, .bits = bits } }, 0, hints));
                 const t = try arena.create(run.JoinTable);
                 t.* = .{ .relations = &.{}, .min = key.min, .bits = bits };
                 for (bits) |word| t.rows += @popCount(word);
@@ -1488,7 +1559,7 @@ const Block = struct {
             }
         };
         const relations = try b.members(b.subtree(c) & needs);
-        const workers = try b.runTree(c, .{ .build = .{ .keys = child.inner_keys.items, .relations = relations } }, needs);
+        const workers = try b.runTree(c, .{ .build = .{ .keys = child.inner_keys.items, .relations = relations } }, needs, hints);
         defer run.free(workers);
         const since = b.e.start();
         const t = try run.joinTable(arena, b.e.pool, workers, relations, child.inner_keys.items.len, @max(probes, 1));
@@ -1498,7 +1569,7 @@ const Block = struct {
 
     /// Runs the pipeline that starts with `root`, after everything that it joins with. The sink
     /// reads the relations `needs`.
-    fn runTree(b: *Block, root: usize, sink: run.Sink, needs: Set) Error![]run.Worker {
+    fn runTree(b: *Block, root: usize, sink: run.Sink, needs: Set, hints: []const Hint) Error![]run.Worker {
         const e = b.e;
         const arena = e.arena;
         const r = &b.relations.items[root];
@@ -1506,7 +1577,13 @@ const Block = struct {
         const source = if (root == 0) b.settled else null;
         const source_rows = if (source) |t| t.rows else r.table.rows;
         const joins = try arena.alloc(Joined, r.children.items.len);
-        for (joins, r.children.items) |*j, c| {
+        // Small ones first. What they keep can make the large ones smaller.
+        std.mem.sort(usize, r.children.items, b, struct {
+            fn f(block: *Block, x: usize, y: usize) bool {
+                return block.relations.items[x].expected < block.relations.items[y].expected;
+            }
+        }.f);
+        for (joins, r.children.items, 0..) |*j, c, done_joins| {
             const child = b.relations.items[c];
             var used = needs;
             for (b.conjuncts.items) |x| used |= b.uses(x);
@@ -1518,7 +1595,7 @@ const Block = struct {
                 .mark => |x| used |= b.uses(x.key),
                 else => {},
             }
-            j.* = .{ .child = c, .table = try b.runChild(c, used, source_rows), .share = 0 };
+            j.* = .{ .child = c, .table = try b.runChild(c, used, source_rows, try b.hintsFor(c, joins[0..done_joins])), .share = 0 };
             const rows: f64 = @floatFromInt(j.table.rows);
             const all: f64 = @floatFromInt(@max(child.table.rows, 1));
             j.share = switch (child.kind) {
@@ -1557,11 +1634,16 @@ const Block = struct {
             if (b.uses(c) & ~have == 0) filter = try b.both(filter, c) else try late.append(arena, c);
         };
         var stages: std.ArrayList(struct { filter: ?NodeIndex = null, probe: ?run.Probe = null, live: Set }) = .empty;
+        var first: ?NodeIndex = null;
         if (b.constantOf(filter)) |v| {
             if (v == 0) rows = 0;
         } else if (b.at(filter).op == .null) {
             rows = 0;
-        } else try stages.append(arena, .{ .filter = filter, .live = have });
+        } else first = filter;
+        for (hints) |h| try stages.append(arena, .{
+            .probe = .{ .table = h.table, .keys = try arena.dupe(NodeIndex, &.{h.key}), .kind = .semi },
+            .live = have,
+        });
 
         const done = try arena.alloc(bool, joins.len);
         @memset(done, false);
@@ -1576,6 +1658,11 @@ const Block = struct {
             } else return b.fail("these joins depend on each other in a way that is not supported yet", .{});
             done[next] = true;
             const j = joins[next];
+            // Looking at a bitmap costs less than most filters, if few rows are left after it.
+            if (first) |f| if (j.share > 0.1 or j.table.bits == null) {
+                try stages.append(arena, .{ .filter = f, .live = have });
+                first = null;
+            };
             const child = b.relations.items[j.child];
             var residual: ?NodeIndex = null;
             for (child.residual.items) |c| residual = if (residual) |x| try b.both(x, c) else c;
@@ -1592,6 +1679,7 @@ const Block = struct {
                 } else k += 1;
             }
         }
+        if (first) |f| try stages.append(arena, .{ .filter = f, .live = have });
         // Only positions that somebody still reads are copied from step to step.
         var later = needs;
         switch (sink) {
@@ -1698,7 +1786,7 @@ const Block = struct {
         var needs: Set = 0;
         for (nodes) |n| needs |= b.uses(n);
         try b.distribute();
-        const workers = try b.runTree(try b.arrange(), .{ .collect = nodes }, needs);
+        const workers = try b.runTree(try b.arrange(), .{ .collect = nodes }, needs, &.{});
         defer run.free(workers);
         return b.tableOf(workers, infos);
     }
@@ -1740,24 +1828,45 @@ fn characterLength(first: u8) usize {
 fn indexOf(text: []const u8, start: usize, word: []const u8) ?usize {
     if (word.len == 0) return start;
     if (text.len < start + word.len) return null;
-    const lanes = 32;
-    const last = text.len - word.len; // the last place where the word can start
+    const places = text.len - word.len + 1; // where the word can start
     var i = start;
-    while (i + lanes <= last + 1) : (i += lanes) {
-        const first_bytes: @Vector(lanes, u8) = text[i..][0..lanes].*;
-        const last_bytes: @Vector(lanes, u8) = text[i + word.len - 1 ..][0..lanes].*;
-        const a: u32 = @bitCast(first_bytes == @as(@Vector(lanes, u8), @splat(word[0])));
-        const b: u32 = @bitCast(last_bytes == @as(@Vector(lanes, u8), @splat(word[word.len - 1])));
-        var found = a & b;
-        while (found != 0) : (found &= found - 1) {
-            const at = i + @ctz(found);
-            if (std.mem.eql(u8, text[at..][0..word.len], word)) return at;
+    inline for (.{ 32, 8 }) |lanes| {
+        while (i < places and places >= lanes) {
+            // The last block overlaps the one before.
+            const block = @min(i, places - lanes);
+            const Bytes = @Vector(lanes, u8);
+            const Bits = std.meta.Int(.unsigned, lanes);
+            const first_bytes: Bytes = text[block..][0..lanes].*;
+            const last_bytes: Bytes = text[block + word.len - 1 ..][0..lanes].*;
+            var found = @as(Bits, @bitCast(first_bytes == @as(Bytes, @splat(word[0])))) &
+                @as(Bits, @bitCast(last_bytes == @as(Bytes, @splat(word[word.len - 1])))) &
+                @as(Bits, std.math.maxInt(Bits)) << @intCast(i - block);
+            while (found != 0) : (found &= found - 1) {
+                const at = block + @ctz(found);
+                if (std.mem.eql(u8, text[at..][0..word.len], word)) return at;
+            }
+            i = block + lanes;
         }
     }
-    while (i <= last) : (i += 1) {
+    while (i < places) : (i += 1) {
         if (text[i] == word[0] and std.mem.eql(u8, text[i..][0..word.len], word)) return i;
     }
     return null;
+}
+
+test indexOf {
+    var random: std.Random.DefaultPrng = .init(1);
+    const r = random.random();
+    var buffer: [90]u8 = undefined;
+    for (0..20_000) |_| {
+        const text = buffer[0..r.uintAtMost(usize, buffer.len)];
+        for (text) |*c| c.* = 'a' + r.uintLessThan(u8, 3);
+        var word: [4]u8 = undefined;
+        for (&word) |*c| c.* = 'a' + r.uintLessThan(u8, 3);
+        const w = word[0..r.intRangeAtMost(usize, 1, 4)];
+        const start = r.uintAtMost(usize, text.len);
+        try std.testing.expectEqual(std.mem.indexOfPos(u8, text, start, w), indexOf(text, start, w));
+    }
 }
 
 /// `%` stands for any text, and `_` for one character.
@@ -2064,7 +2173,7 @@ fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates
     var needs: Set = 0;
     for (keys) |k| needs |= block.uses(k);
     for (plan.states) |state| needs |= block.uses(state.arg);
-    const workers = try block.runTree(root, .{ .groups = plan }, needs);
+    const workers = try block.runTree(root, .{ .groups = plan }, needs, &.{});
     defer run.free(workers);
     const since = e.start();
     const result = try run.groupTable(e.gpa, arena, workers, plan, columns, order, limit, e.pool, e.diag);
