@@ -5,7 +5,7 @@
 .samples { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1.2rem; }
 .play textarea {
   display: block; width: 100%; min-height: 9rem; margin-top: 1rem; padding: 1rem 1.1rem;
-  border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 16px; background: var(--panel); color: var(--ink);
   font: 14px/1.5 "Commit Mono", ui-monospace, monospace; resize: vertical;
 }
 .play .actions { justify-content: flex-start; }
@@ -24,12 +24,10 @@
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
 .pair h2 { font-size: 1.05rem; margin-bottom: .5rem; }
 .mismatch { margin-top: .8rem; color: #9a2f2f; }
-@media (prefers-color-scheme: dark) { .mismatch { color: #f0a0a0; } }
 @media (max-width: 40rem) { .pair { grid-template-columns: 1fr; } }
 .out table { margin-top: 0; }
 .out th .type { display: block; color: var(--muted); font-weight: 400; font-size: 12px; }
 .out .fail { color: #9a2f2f; }
-@media (prefers-color-scheme: dark) { .out .fail { color: #f0a0a0; } }
 .play .time, .play .cap { margin-top: .6rem; color: var(--muted); font-size: 13px; }
 @media (max-width: 40rem) {
   .play { padding-top: 1.5rem; }

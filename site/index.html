@@ -22,21 +22,46 @@
       <a href="docs/">Docs</a>
       <a href="play/">Playground</a>
       <a href="#benchmark">Benchmark</a>
+      <a class="nav-cta" href="play/">Open the playground</a>
       <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
     </nav>
   </div>
 </header>
 
 <main id="main">
-  <section class="hero wrap">
-    <p class="eyebrow">Analytical database in pure Zig</p>
-    <h1>Analytical SQL in <span class="mark">pure Zig</span></h1>
-    <p class="lead">An alternative to <span class="mark duck">DuckDB</span>, faster on every TPC-H query. It runs inside your program or from the command line, with no dependencies.</p>
-    <p class="actions">
-      <a class="button" href="play/">Try DuckDB in the browser</a>
-      <a class="button ghost" href="docs/">Read the docs</a>
-    </p>
-    <ul class="chips" aria-label="What it reads and how it runs">
+  <section class="hero">
+    <div class="wrap hero-copy">
+      <p class="eyebrow">Analytical database in pure Zig</p>
+      <h1>Analytical SQL<br>in pure Zig</h1>
+      <p class="lead">An alternative to DuckDB, faster on every TPC-H query. It runs inside your program or from the command line, with no dependencies.</p>
+      <p class="actions">
+        <a class="button" href="play/">Open the playground</a>
+        <a class="button ghost" href="docs/">Read the docs</a>
+      </p>
+    </div>
+    <div class="wrap">
+      <figure class="window">
+        <figcaption class="chrome"><i></i><i></i><i></i><span>sales.csv</span></figcaption>
+        <div class="window-body">
+          <pre><code>SELECT city, sum(sold * price) AS revenue
+FROM 'sales.csv'
+GROUP BY city
+ORDER BY revenue DESC</code></pre>
+          <table>
+            <thead><tr><th>city</th><th>revenue</th></tr></thead>
+            <tbody>
+              <tr><td>Bern</td><td>6.10</td></tr>
+              <tr><td>Zug</td><td>5.60</td></tr>
+              <tr><td>Basel</td><td>2.25</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <section class="wrap chips-band" aria-label="What it reads and how it runs">
+    <ul class="chips">
       <li>CSV</li>
       <li>Parquet</li>
       <li>In process</li>
@@ -48,7 +73,7 @@
 
   <section class="wrap showcase" aria-labelledby="showcase-title">
     <div class="section-head">
-      <h2 id="showcase-title">The same job as DuckDB, in Zig</h2>
+      <h2 id="showcase-title">The same job as DuckDB.<br>Written in Zig.</h2>
       <p class="sub">Point it at a file, ask a question in SQL, and get the answer. Each card is one part of that.</p>
     </div>
     <div class="bento">
@@ -131,7 +156,7 @@
   <section class="wrap bench" id="benchmark" aria-labelledby="benchmark-title">
     <div class="title">
       <div>
-        <h2 id="benchmark-title">All 22 TPC-H queries, at real speed</h2>
+        <h2 id="benchmark-title">All 22 TPC-H queries,<br>at real speed</h2>
         <p class="sub">Both bars grow for as long as the queries took, on 8 threads.</p>
       </div>
       <button type="button" hidden>Replay</button>
@@ -222,10 +247,10 @@ zig build run -Doptimize=ReleaseFast -- -c "
 
   <section class="wrap close" aria-labelledby="close-title">
     <h2 id="close-title">Run a first query</h2>
-    <p class="sub">Build it from the repository, or read how the SQL and the Zig module work.</p>
+    <p class="sub">Open the playground, or build it from the repository.</p>
     <p class="actions">
-      <a class="button" href="#try">Try it</a>
-      <a class="button ghost" href="docs/">Read the docs</a>
+      <a class="button" href="play/">Open the playground</a>
+      <a class="button ghost" href="#try">Build it locally</a>
     </p>
   </section>
 </main>
@@ -235,6 +260,7 @@ zig build run -Doptimize=ReleaseFast -- -c "
     <p>scaupdb 0.0.1</p>
     <nav aria-label="Footer">
       <a href="docs/">Docs</a>
+      <a href="play/">Playground</a>
       <a href="docs/project/benchmark/">Benchmark</a>
       <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
       <a href="https://github.com/dbrrt/scaupdb/issues">Issues</a>
