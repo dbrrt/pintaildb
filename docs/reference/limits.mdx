@@ -10,15 +10,16 @@ Each of these gives an error.
 
 | Area | Missing |
 | --- | --- |
-| Queries | `UNION`, `INTERSECT`, `EXCEPT`, window functions, `WITH RECURSIVE`, `VALUES`, `GROUP BY ALL` |
-| Joins | `RIGHT` and `FULL` joins, `USING`, `NATURAL`, a join on the right side of a `LEFT JOIN` |
+| Queries | `WITH RECURSIVE`, `TABLESAMPLE`, views |
+| Joins | A join in parentheses on the right side of an outer join |
 | Subqueries | `IN (SELECT ...)` and `EXISTS` inside of `OR` or outside of `WHERE`; a correlated subquery with groups or `LIMIT`, or one that gives a value without an aggregate |
-| Expressions | `%`, <code>\|\|</code>, `::`, `ILIKE`, `LIKE ... ESCAPE`, `/* */` comments, casts from and to strings, months added to a column, `<` between two string columns |
+| Window functions | `DISTINCT`, `EXCLUDE`, and `RANGE` with a distance over `DOUBLE` values |
+| Expressions | <code>\|\|</code> of two columns, `LIKE ... ESCAPE`, `ILIKE` with letters outside of ASCII, casts from and to strings, months added to a column, `%` of `DOUBLE`, `//` of decimals |
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
-| Aggregates | `DISTINCT` next to other aggregates |
-| Changing data | `INSERT`, `UPDATE`, `DELETE`, `DROP`, transactions |
+| Changing data | `UPDATE ... FROM`, `DELETE ... USING`, `RETURNING`, `ALTER TABLE`, transactions |
 | Types | `TIMESTAMP`, `TIME`, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
-| Files | Parquet, JSON, writing files, reading a file without `COPY`, and storing a database on disk |
+| Files | Parquet, JSON, reading a file without `COPY`, and storing a database on disk |
+| Plans | `EXPLAIN` without `ANALYZE`, because the plan is made while the query runs |
 
 Tables have to fit in memory, and so do the groups and join tables of a query.
 

@@ -1,7 +1,7 @@
 ---
 title: Create and load tables
 sidebarTitle: Tables and CSV
-description: CREATE TABLE and COPY.
+description: CREATE TABLE, COPY, INSERT, UPDATE and DELETE.
 icon: table
 ---
 
@@ -20,7 +20,25 @@ CREATE TABLE sales (
 
 Names of tables and columns are not case-sensitive. They start with a letter or `_`, and go on with letters, digits and `_`. Other names go in double quotes: `"unit price"`.
 
-## COPY
+`CREATE TABLE IF NOT EXISTS` does nothing if there is such a table, and `CREATE OR REPLACE TABLE` replaces it. `CREATE TABLE busy AS SELECT ...` makes a table from the result of a query. `DROP TABLE sales` removes one, and `DROP TABLE IF EXISTS` is no error without it.
+
+`SHOW TABLES` lists the tables, and `DESCRIBE sales` the columns of one.
+
+## INSERT, UPDATE and DELETE
+
+```sql
+INSERT INTO sales (city, sold) VALUES ('Bern', 3), ('Basel', 1);
+INSERT INTO sales SELECT * FROM old_sales;
+UPDATE sales SET price = price * 2, sold = sold + 1 WHERE city = 'Bern';
+DELETE FROM sales WHERE sold IS NULL;
+TRUNCATE sales;
+```
+
+`UPDATE` computes all new values from the old ones. `WHERE` can contain subqueries. `TRUNCATE` removes all rows. If a statement fails, the table stays as it was. There are no transactions over several statements.
+
+`UPDATE` and `DELETE` write whole columns again, so changing many rows at once is much faster than one statement for each.
+
+## COPY from a file
 
 ```sql
 COPY sales FROM 'sales.csv' (HEADER, DELIMITER ';');
@@ -50,3 +68,12 @@ line 2: no valid value for price, or too many fields
 ```
 
 A file with quoted fields loads more slowly, because pintaildb first has to find out which line breaks are inside of quotes.
+
+## COPY to a file
+
+```sql
+COPY sales TO 'copy.csv';
+COPY (SELECT city, sum(sold) AS sold FROM sales GROUP BY city) TO 'cities.csv' (DELIMITER ';');
+```
+
+This writes a header, unless you say `HEADER false`. `NULL` becomes an empty field, and an empty string becomes `""`. The file appears when it is complete, and replaces one of the same name.

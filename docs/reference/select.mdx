@@ -16,7 +16,7 @@ ORDER BY sold DESC, s.city
 LIMIT 10;
 ```
 
-The clauses come in this order: `WITH`, `SELECT`, `FROM`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`. Only `SELECT` is required. [Expressions and functions](/reference/expressions) has what can stand inside them.
+The clauses come in this order: `WITH`, `SELECT`, `FROM`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `QUALIFY`, `ORDER BY`, `LIMIT`, `OFFSET`. Only `SELECT` is required. [Expressions and functions](/reference/expressions) has what can stand inside them.
 
 ## The SELECT list
 
@@ -30,12 +30,17 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 | --- | --- |
 | `a JOIN b ON ...`, `a INNER JOIN b ON ...` | The pairs of rows that match |
 | `a LEFT JOIN b ON ...` | The same, and the rows of `a` without a match, with `NULL` for `b` |
+| `a RIGHT JOIN b ON ...` | The pairs, and the rows of `b` without a match |
+| `a FULL JOIN b ON ...` | The pairs, and the rows of both without a match |
+| `a JOIN b USING (city)` | The pairs with the same `city`, which appears once in the result. Works with all kinds of joins |
+| `a NATURAL JOIN b` | The same, for all columns that both have |
 | `a, b` or `a CROSS JOIN b` | All pairs. Conditions in `WHERE` can join them |
 | `(SELECT ...) AS x` | The result of a subquery |
+| `range(10)`, `range(2, 10, 3)` | Whole numbers up to the end, without it. `generate_series` includes the end |
 
 A table can get another name with `AS`, also with new names for its columns: `sales AS s (place, day)`. The order in which you write inner joins does not matter for speed: pintaildb scans the largest table and looks up the others.
 
-A query can join up to 64 tables. The right side of a `LEFT JOIN` must be one table or subquery, not another join. `USING` is not supported.
+A query can join up to 64 tables. The right side of an outer join must be one table or subquery, not another join.
 
 ## Subqueries
 
@@ -74,9 +79,35 @@ JOIN shops ON shops.city = busy.city;
 
 ## GROUP BY and HAVING
 
-`GROUP BY` takes up to 64 columns or expressions. It can also name an item of the `SELECT` list, or give its position: `GROUP BY 1`. Rows with `NULL` form a group of their own.
+`GROUP BY` takes up to 64 columns or expressions. It can also name an item of the `SELECT` list, or give its position: `GROUP BY 1`. `GROUP BY ALL` takes every item without an aggregate. Rows with `NULL` form a group of their own.
 
 Everything in the `SELECT` list must then be a key, an aggregate, or made of these. `HAVING` keeps only some of the groups.
+
+## Window functions
+
+A window function gives every row a value that depends on other rows:
+
+```sql
+SELECT city, day, sold,
+       sum(sold) OVER (PARTITION BY city ORDER BY day) AS so_far,
+       rank() OVER (ORDER BY sold DESC) AS place
+FROM sales;
+```
+
+`PARTITION BY` splits the rows, and `ORDER BY` puts each part in order. A frame limits which rows count, by `ROWS`, `GROUPS` or `RANGE`: `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`. With `ORDER BY` and no frame, it reaches from the start of the part to the current row and those equal to it.
+
+`QUALIFY` keeps only some rows by the result. This gives the best day of each city:
+
+```sql
+SELECT city, day, sold FROM sales
+QUALIFY row_number() OVER (PARTITION BY city ORDER BY sold DESC) = 1;
+```
+
+Several functions can share a window with a name: `sum(sold) OVER w ... WINDOW w AS (PARTITION BY city)`. [Window functions](/reference/expressions#window-functions) lists them.
+
+## UNION, INTERSECT and EXCEPT
+
+`UNION` gives the rows of both queries, `INTERSECT` those that are in both, and `EXCEPT` those that are only in the first. They drop repeated rows, unless you add `ALL`.
 
 ## ORDER BY, LIMIT and OFFSET
 

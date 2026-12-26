@@ -14,7 +14,7 @@ icon: sigma
 | `DATE '2026-01-31'` | A date |
 | `TRUE`, `FALSE`, `NULL` | As they say |
 
-A name that contains spaces or is a keyword goes in double quotes: `"order"`. A comment starts with `--`.
+A name that contains spaces or is a keyword goes in double quotes: `"order"`. A comment starts with `--`, or stands between `/*` and `*/`.
 
 ## Arithmetic
 
@@ -22,6 +22,7 @@ A name that contains spaces or is a keyword goes in double quotes: `"order"`. A 
 | --- | --- |
 | `+`, `-`, `*` | Numbers |
 | `/` | Numbers. The result is always a `DOUBLE`: `7 / 2` is 3.5 |
+| `a // b`, `a % b` | Whole numbers, for the whole part of a division and what is left. `%` takes decimals too. Division by 0 gives `NULL` |
 | `day + 7`, `day - 7` | A date and a whole number of days. The date comes first |
 | `day - other_day` | Two dates, for the days between them |
 | `day + INTERVAL 1 DAY` | A date and an interval in days or weeks |
@@ -33,10 +34,13 @@ Integers and decimals are computed exactly with 64 bits. A value that does not f
 
 | Operators | Work on |
 | --- | --- |
-| `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=` | Two values of the same kind. Two string columns can only be compared with `=` and `<>` |
+| `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=` | Two values of the same kind. Strings are ordered by their bytes |
+| `a IS DISTINCT FROM b`, `a IS NOT DISTINCT FROM b` | The same as `<>` and `=`, but `NULL` equals `NULL` |
 | `x BETWEEN a AND b` | The same. Both ends count |
 | `x IN (1, 2, 3)` | A list. [Subqueries](/reference/select#subqueries) work too |
 | `x LIKE 'B%'` | A string and a constant pattern. `%` stands for any text, `_` for one character |
+| `x ILIKE 'b%'` | The same without a difference between `b` and `B`, for ASCII letters |
+| `x IS TRUE`, `x IS FALSE` | Conditions, also with `NOT` |
 | `x IS NULL`, `x IS NOT NULL` | Anything |
 | `AND`, `OR`, `NOT` | Conditions |
 
@@ -50,7 +54,7 @@ A string next to a date is read as a date: `day = '2026-01-31'`.
 | --- | --- |
 | `CASE WHEN a > 1 THEN 'x' ELSE 'y' END` | The value of the first condition that is true. `CASE a WHEN 1 THEN ...` works too |
 | `coalesce(a, b, ...)` | The first value that is not `NULL` |
-| `CAST(x AS type)` | Numbers as another number type, or a constant string as a `DATE` |
+| `CAST(x AS type)`, `x::type` | Numbers as another number type, or a constant string as a `DATE` |
 | `extract(year FROM day)`, `year(day)` | The year of a date. `month` and `day` work the same way |
 | `substring(x, 1, 2)`, `substring(x FROM 1 FOR 2)` | Part of a string, counted in characters from 1. The positions are constants. `substr` is the same |
 
@@ -70,4 +74,19 @@ All of them skip `NULL`. When there is nothing left, `count` is 0 and the others
 
 An aggregate can be part of an expression, and contain one: `sum(sold * price) / count(*)`.
 
-`count(DISTINCT x)` counts different values, and `DISTINCT` works in the others too. All aggregates of a query must then be `DISTINCT` over the same `x`.
+`count(DISTINCT x)` counts different values, and `DISTINCT` works in the others too.
+
+`FILTER` limits an aggregate to some rows: `count(*) FILTER (WHERE sold > 1)`.
+
+## Window functions
+
+These need `OVER`, see [`SELECT`](/reference/select#window-functions). All aggregates work with `OVER` too, but not with `DISTINCT`.
+
+| Function | Returns |
+| --- | --- |
+| `row_number()` | 1, 2, 3 and so on |
+| `rank()`, `dense_rank()` | The place of the row. Equal rows share one, and only `rank` leaves a gap after them |
+| `percent_rank()`, `cume_dist()` | The place as a number from 0 to 1 |
+| `ntile(n)` | The number of the row's part, when the rows are split into `n` parts of about the same size |
+| `lag(x, n, default)`, `lead(x, n, default)` | `x` of the row `n` before or after. Without `n`, that is 1, and without `default`, `NULL` where there is no such row |
+| `first_value(x)`, `last_value(x)`, `nth_value(x, n)` | `x` of a row in the frame |
