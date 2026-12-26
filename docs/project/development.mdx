@@ -17,6 +17,7 @@ Two scripts compare results with DuckDB. They need [uv](https://docs.astral.sh/u
 ```sh
 uv run test/compare.py           # fixed and random queries over tables full of NULL
 uv run bench/tpch.py --sf 0.01   # all 22 TPC-H queries on 1 and 8 threads
+uv run bench/tpch.py --sf 0.01 --stored   # the same from a database file. compare.py has this too
 ```
 
 ## Rules

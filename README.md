@@ -17,7 +17,7 @@
 
 pintaildb runs inside your program or from the command line. It has no dependency but the Zig standard library.
 
-It is young: it answers analytical queries over tables in memory, among them all 22 queries of TPC-H and all 99 of TPC-DS, and does not store anything on disk yet.
+It is young: it answers analytical queries, among them all 22 queries of TPC-H and all 99 of TPC-DS, over tables in memory or in a database file. The columns that a query reads have to fit in memory.
 
 ## Try it
 
@@ -47,10 +47,11 @@ Basel,1,2.25
 - Window functions with frames, named windows, and `QUALIFY`
 - `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE AS`, `DROP TABLE`, `VALUES`, and `SET threads`
 - `COPY ... TO` a CSV file, on all threads
+- A database in one file, with `ATTACH` or `--database`. Each statement is written completely or not at all, and checksums find damage
 - `EXPLAIN ANALYZE`, `SHOW TABLES` and `DESCRIBE`
 - `CASE`, `LIKE`, `IN`, `BETWEEN`, `CAST`, `TRY_CAST`, `||`, `replace`, `coalesce`, `nullif`, `if`, `substring`, `upper`, `lower`, `trim`, `length`, `abs`, `round`, `floor`, `sqrt`, `power`, `ln`, `greatest`, `least`, `extract`, and the aggregates `count`, `sum`, `avg`, `min`, `max`, `stddev` and `variance`
 
-Not yet: transactions, Parquet, and storage on disk. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
+Not yet: transactions, Parquet, and compression of the database file. What is not supported gives an error, and so does arithmetic that overflows. [Limits](docs/reference/limits.mdx) has the full list, with the differences from DuckDB.
 
 ## Use it from Zig
 
@@ -154,7 +155,7 @@ Six smaller queries on `lineitem` alone:
 How to read these numbers:
 
 - They are provisional. They were measured on 2026-12-26 on a laptop (Intel Core Ultra 7 165H, Linux) on which other programs used up to 10% of the processor.
-- TPC-H is one benchmark, with short strings and evenly spread data. Nothing here measures storage on disk, or data that does not fit in memory.
+- TPC-H is one benchmark, with short strings and evenly spread data. Nothing here measures data that does not fit in memory. `bench/store.py` measures database files.
 - Both programs load the same CSV files (for the smaller queries only 9 of the 16 `lineitem` columns) and run the same SQL. The script stops if any result differs. Memory is the peak of the whole script.
 
 To run it yourself, with [uv](https://docs.astral.sh/uv/) installed:
@@ -164,6 +165,7 @@ uv run bench/run.py                              # against DuckDB
 uv run bench/run.py --suite tpch                 # all 22 TPC-H queries
 uv run bench/run.py --suite tpcds                # all 99 TPC-DS queries
 uv run bench/run.py --against path/to/pintaildb  # against another build
+uv run bench/store.py                            # database files: write, open, change, size
 ```
 
 ## Documentation

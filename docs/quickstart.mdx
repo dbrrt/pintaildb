@@ -55,7 +55,7 @@ You need [Zig 0.16.0](https://ziglang.org/download/) and Git.
 </Steps>
 
 <Note>
-  Tables live in memory and are gone when the program ends, so each run starts with `CREATE TABLE` and `COPY`.
+  Here, tables live in memory and are gone when the program ends. To keep them, add `--database sales.db`: [Database files](/reference/tables#database-files) says more.
 </Note>
 
 For a short query, pass the SQL with `-c` in place of a file. [Command line](/reference/cli) has the other options, and [`SELECT`](/reference/select) shows joins and subqueries.

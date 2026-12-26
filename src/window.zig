@@ -284,7 +284,8 @@ const Worker = struct {
                     }
                     const sum = sums[f[1]] - sums[f[0]];
                     if (w.call.function == .avg) {
-                        w.put(i, double(@as(f64, @floatFromInt(sum)) / unit / @as(f64, @floatFromInt(count))));
+                        // One division, so that equal averages of different frames are the same number.
+                        w.put(i, double(@as(f64, @floatFromInt(sum)) / (unit * @as(f64, @floatFromInt(count)))));
                     } else w.put(i, std.math.cast(i64, sum) orelse over: {
                         w.overflow = true;
                         break :over 0;

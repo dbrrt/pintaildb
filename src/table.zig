@@ -1,6 +1,7 @@
 //! Columns in memory, and CSV into columns.
 const std = @import("std");
 const Pool = @import("pool.zig").Pool;
+const storage = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
 /// A timestamp counts microseconds since 1970, and a date days.
@@ -108,6 +109,10 @@ pub const Column = struct {
     equal: Equal = .unknown,
     /// What the values of a string column stand for, in results of queries.
     strings: ?*const Strings = null,
+    /// What the database file has of this column.
+    saved: storage.Saved = .{},
+    /// In queries, the column of the table, if its values were not read from the file yet.
+    base: ?*Column = null,
 
     /// All strings that the values stand for.
     pub fn allTexts(c: *const Column) []const []const u8 {
@@ -126,6 +131,7 @@ pub const Column = struct {
         c.heap.deinit(gpa);
         c.forget(gpa);
         c.values.free(gpa);
+        c.saved.deinit(gpa);
         gpa.free(c.name);
     }
 };
@@ -294,6 +300,7 @@ pub fn change(gpa: Allocator, t: *Table, targets: []const usize, from: *const Ta
         to.values = c.values;
         to.min = c.min;
         to.max = c.max;
+        if (places) |ids| for (ids[0..from.rows]) |id| to.saved.touch(id);
     }
     t.rows = rows;
 }
@@ -345,7 +352,9 @@ pub fn remove(gpa: Allocator, t: *Table, ids: []const u32) Allocator.Error!void 
         };
         to.valid = bits;
     };
+    const first = std.mem.min(u32, ids);
     for (t.columns, columns) |*to, c| {
+        to.saved.touchFrom(first);
         if (to.valid) |old| gpa.free(old);
         to.valid = c.valid;
         to.values.free(gpa);
@@ -493,6 +502,8 @@ pub const Table = struct {
     name: []const u8,
     columns: []Column,
     rows: usize = 0,
+    /// The database that it belongs to, if that is a file.
+    store: ?*storage.Store = null,
 
     pub fn deinit(t: *Table, gpa: Allocator) void {
         for (t.columns) |*c| c.deinit(gpa);
@@ -505,6 +516,26 @@ pub const Table = struct {
         return null;
     }
 };
+
+/// The tables that a statement can name.
+pub const Catalog = struct {
+    tables: []Table,
+    /// The database of names without one.
+    current: ?*storage.Store = null,
+
+    /// `t` is in the current database, and `x.t` in the database x.
+    pub fn find(c: Catalog, name: []const u8) ?usize {
+        for (c.tables, 0..) |t, i| if (t.store == c.current and std.ascii.eqlIgnoreCase(t.name, name)) return i;
+        const point = std.mem.indexOfScalar(u8, name, '.') orelse return null;
+        for (c.tables, 0..) |t, i| if (std.ascii.eqlIgnoreCase(databaseName(t.store), name[0..point]) and std.ascii.eqlIgnoreCase(t.name, name[point + 1 ..])) return i;
+        return null;
+    }
+};
+
+/// Tables that are only in memory belong to a database too.
+pub fn databaseName(store: ?*const storage.Store) []const u8 {
+    return if (store) |s| s.name else "memory";
+}
 
 pub fn bitWords(n: usize) usize {
     return (n + 63) / 64;

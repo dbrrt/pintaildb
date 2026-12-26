@@ -195,6 +195,13 @@ pub const Statement = union(enum) {
     change: struct { name: []const u8, where: ?*const Expr, columns: []const []const u8 = &.{}, values: []const *const Expr = &.{} },
     explain: *const Select,
     show_tables,
+    show_databases,
+    /// Opens a database file, or makes one. Without a name, it gets the one of the file.
+    attach: struct { path: []const u8, name: ?[]const u8, read_only: bool, if_missing: bool },
+    detach: struct { name: []const u8, if_exists: bool },
+    /// Names without a database mean this one from now on.
+    use: []const u8,
+    checkpoint,
     describe: []const u8,
     copy: struct { name: []const u8, path: []const u8, header: bool, delimiter: u8 },
     create_table_as: struct { name: []const u8, select: *const Select, exists: IfExists },
@@ -267,17 +274,29 @@ pub const Parser = struct {
             try p.delete()
         else if (try p.accept("truncate")) truncate: {
             _ = try p.accept("table");
-            break :truncate .{ .change = .{ .name = try p.identifier(), .where = null } };
+            break :truncate .{ .change = .{ .name = try p.tableName(), .where = null } };
         } else if (try p.accept("update"))
             try p.update()
         else if (try p.accept("explain")) explain: {
             if (!try p.accept("analyze")) return p.diag.fail("EXPLAIN needs ANALYZE: the plan is made while the query runs", .{});
             break :explain .{ .explain = try p.select() };
         } else if (try p.accept("show")) show: {
+            if (try p.accept("databases")) break :show .show_databases;
             try p.expect("tables");
             break :show .show_tables;
         } else if (try p.accept("describe"))
-            .{ .describe = try p.identifier() }
+            .{ .describe = try p.tableName() }
+        else if (try p.accept("attach"))
+            try p.attach()
+        else if (try p.accept("detach")) detach: {
+            _ = try p.accept("database");
+            const if_exists = try p.accept("if");
+            if (if_exists) try p.expect("exists");
+            break :detach .{ .detach = .{ .name = try p.identifier(), .if_exists = if_exists } };
+        } else if (try p.accept("use"))
+            .{ .use = try p.identifier() }
+        else if (try p.accept("checkpoint"))
+            .checkpoint
         else if (p.at("select") or p.at("with") or p.at("values") or p.at("("))
             .{ .select = try p.select() }
         else
@@ -299,7 +318,7 @@ pub const Parser = struct {
             if (exists == .replace) return p.diag.fail("OR REPLACE and IF NOT EXISTS exclude each other", .{});
             exists = .keep;
         }
-        const name = try p.identifier();
+        const name = try p.tableName();
         if (try p.accept("as")) return .{ .create_table_as = .{ .name = name, .select = try p.select(), .exists = exists } };
         try p.expect("(");
         var columns: std.ArrayList(ColumnDef) = .empty;
@@ -322,17 +341,17 @@ pub const Parser = struct {
         try p.expect("table");
         const if_exists = try p.accept("if");
         if (if_exists) try p.expect("exists");
-        return .{ .drop_table = .{ .name = try p.identifier(), .if_exists = if_exists } };
+        return .{ .drop_table = .{ .name = try p.tableName(), .if_exists = if_exists } };
     }
 
     fn delete(p: *Parser) Error!Statement {
         try p.expect("from");
-        const name = try p.identifier();
+        const name = try p.tableName();
         return .{ .change = .{ .name = name, .where = if (try p.accept("where")) try p.expr() else null } };
     }
 
     fn update(p: *Parser) Error!Statement {
-        const name = try p.identifier();
+        const name = try p.tableName();
         try p.expect("set");
         var columns: std.ArrayList([]const u8) = .empty;
         var values: std.ArrayList(*const Expr) = .empty;
@@ -347,7 +366,7 @@ pub const Parser = struct {
 
     fn insert(p: *Parser) Error!Statement {
         try p.expect("into");
-        const name = try p.identifier();
+        const name = try p.tableName();
         const columns = try p.columnNames();
         return .{ .insert = .{ .name = name, .columns = columns, .select = try p.select() } };
     }
@@ -393,7 +412,7 @@ pub const Parser = struct {
         if (try p.accept("(")) {
             query = try p.select();
             try p.expect(")");
-        } else name = try p.identifier();
+        } else name = try p.tableName();
         const to = try p.accept("to");
         if (!to) {
             if (query != null) return p.unexpected("TO");
@@ -425,7 +444,7 @@ pub const Parser = struct {
         }
         if (!to) return .{ .copy = .{ .name = name, .path = path, .header = header, .delimiter = delimiter } };
         return .{ .copy_to = .{
-            .select = query orelse try p.all(.{ .table = .{ .name = name, .alias = name, .columns = &.{} } }),
+            .select = query orelse try p.all(.{ .table = .{ .name = name, .alias = "", .columns = &.{} } }),
             .path = path,
             .header = header,
             .delimiter = delimiter,
@@ -767,8 +786,10 @@ pub const Parser = struct {
             const is = std.ascii.eqlIgnoreCase;
             if (p.at("(") and (is(name, "read_csv") or is(name, "read_csv_auto"))) return p.readCsv(name, item);
             if (p.at("(") and (is(name, "range") or is(name, "generate_series"))) return p.series(name, item);
-            const as = try p.alias() orelse name;
-            item.* = .{ .table = .{ .name = name, .alias = as, .columns = try p.columnNames() } };
+            const full = try p.restOfName(name);
+            // Without an alias, columns are found by the last part.
+            const as = try p.alias() orelse if (full.ptr == name.ptr) name else if (std.mem.indexOfScalar(u8, full, '.')) |i| full[i + 1 ..] else full;
+            item.* = .{ .table = .{ .name = full, .alias = as, .columns = try p.columnNames() } };
         }
         return item;
     }
@@ -1261,6 +1282,44 @@ pub const Parser = struct {
         if (p.token.tag != .word or (isReserved(text) and !function)) return p.unexpected("a name");
         try p.advance();
         return text;
+    }
+
+    /// `t`, `database.t`, `main.t` or `database.main.t`: each database has one schema, called main.
+    fn tableName(p: *Parser) Error![]const u8 {
+        return p.restOfName(try p.identifier());
+    }
+
+    fn restOfName(p: *Parser, first: []const u8) Error![]const u8 {
+        if (!try p.accept(".")) return first;
+        const second = try p.identifier();
+        const is = std.ascii.eqlIgnoreCase;
+        if (!try p.accept(".")) return if (is(first, "main")) second else p.qualified(first, second);
+        if (!is(second, "main")) return p.diag.fail("there is no schema {s}: main is the only one", .{second});
+        return p.qualified(first, try p.identifier());
+    }
+
+    fn qualified(p: *Parser, database: []const u8, name: []const u8) Error![]const u8 {
+        return std.mem.concat(p.arena, u8, &.{ database, ".", name });
+    }
+
+    /// ATTACH 'path' AS name (READ_ONLY)
+    fn attach(p: *Parser) Error!Statement {
+        _ = try p.accept("database");
+        const if_missing = try p.accept("if");
+        if (if_missing) {
+            try p.expect("not");
+            try p.expect("exists");
+        }
+        const path = try p.string();
+        const name = if (try p.accept("as")) try p.identifier() else null;
+        var read_only = false;
+        if (try p.accept("(")) {
+            try p.expect("read_only");
+            read_only = !try p.accept("false");
+            if (read_only) _ = try p.accept("true");
+            try p.expect(")");
+        }
+        return .{ .attach = .{ .path = path, .name = name, .read_only = read_only, .if_missing = if_missing } };
     }
 
     fn unsigned(p: *Parser) Error!usize {

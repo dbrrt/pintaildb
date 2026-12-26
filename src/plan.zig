@@ -66,7 +66,7 @@ pub const Engine = struct {
     arena: Allocator,
     pool: *Pool,
     diag: *sql.Diagnostic,
-    tables: []Table,
+    catalog: table.Catalog,
     /// Strings that repeat, and the same strings with codes that do not.
     twins: std.AutoHashMapUnmanaged(*const Strings, *const Strings) = .empty,
     /// While a step of WITH RECURSIVE runs, `arena` ends with the step, and this one does not.
@@ -105,7 +105,7 @@ pub const Engine = struct {
     }
 
     pub fn select(e: *Engine, q: *const sql.Select) Error!*const Table {
-        return e.query(try rewrite(e.arena, e.tables, q), null, null);
+        return e.query(try rewrite(e.arena, e.catalog, q), null, null);
     }
 
     /// A result of strings that did not come from tables.
@@ -218,7 +218,7 @@ pub const Engine = struct {
     /// Runs a query and gives its columns the types and names of a table. A type of null keeps what
     /// the query has.
     pub fn selectAs(e: *Engine, q: *const sql.Select, columns: []const table.Column) Error!*const Table {
-        const t = try e.query(try rewrite(e.arena, e.tables, q), null, null);
+        const t = try e.query(try rewrite(e.arena, e.catalog, q), null, null);
         if (t.columns.len != columns.len) return e.diag.fail("the table needs {d} columns, but there are {d}", .{ columns.len, t.columns.len });
         const types = try e.arena.alloc(Type, columns.len);
         const names = try e.arena.alloc([]const u8, columns.len);
@@ -476,7 +476,7 @@ pub const Engine = struct {
             if (s.used) |used| used.* = true;
             return s.table orelse e.diag.fail("{s} can only read itself on the right side of UNION, without ORDER BY or LIMIT", .{name});
         };
-        for (e.tables) |*t| if (std.ascii.eqlIgnoreCase(t.name, name)) return e.viewOf(t);
+        if (e.catalog.find(name)) |i| return e.viewOf(&e.catalog.tables[i]);
         return e.diag.fail("there is no table {s}", .{name});
     }
 
@@ -484,13 +484,31 @@ pub const Engine = struct {
     fn viewOf(e: *Engine, t: *Table) Error!*const Table {
         const view = try e.arena.create(Table);
         view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
-        for (view.columns, t.columns) |*c, *base| if (c.type.kind == .varchar) {
-            const strings = try e.arena.create(Strings);
-            strings.* = if (base.texts) |all| .{ .items = all, .repeats = &base.equal } else .{ .items = base.dictionary.keys(), .lookup = &base.dictionary };
-            c.strings = strings;
-        };
-        for (view.columns) |*c| c.type.bits = 64;
+        for (view.columns, t.columns) |*c, *base| {
+            c.type.bits = 64;
+            if (base.saved.from != null) c.base = base else if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
+        }
         return view;
+    }
+
+    fn stringsOf(e: *Engine, base: *table.Column) Error!*const Strings {
+        const strings = try e.arena.create(Strings);
+        strings.* = if (base.texts) |all| .{ .items = all, .repeats = &base.equal } else .{ .items = base.dictionary.keys(), .lookup = &base.dictionary };
+        return strings;
+    }
+
+    /// Reads a column of a view from the database file, unless that was done before.
+    fn fetch(e: *Engine, c: *table.Column, rows: usize) Error!void {
+        const base = c.base orelse return;
+        if (base.saved.from) |store| {
+            const since = e.start();
+            try store.load(base, rows, e.pool, e.diag);
+            e.note(since, "read {d} rows of the column {s} from {s}", .{ rows, base.name, store.path });
+        }
+        c.values = base.values;
+        c.valid = base.valid;
+        if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
+        c.base = null;
     }
 };
 
@@ -1077,6 +1095,7 @@ const Block = struct {
     fn columnNode(b: *Block, relation: usize, column: usize) Error!NodeIndex {
         const r = &b.relations.items[relation];
         const c = &r.table.columns[column];
+        try b.e.fetch(c, r.table.rows);
         return b.add(.{
             .type = c.type,
             .op = .{ .column = .{ .relation = @intCast(relation), .index = @intCast(column) } },

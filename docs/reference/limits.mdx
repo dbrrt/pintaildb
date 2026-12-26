@@ -18,10 +18,10 @@ Each of these gives an error.
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
 | Changing data | `UPDATE ... FROM`, `DELETE ... USING`, `RETURNING`, `ALTER TABLE`, transactions |
 | Types | `TIMESTAMPTZ`, `TIME`, `INTERVAL` as a column, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
-| Files | Parquet, JSON, options of `read_csv` other than `header`, `delim`, `sep` and `all_varchar`, several files at once, and storing a database on disk |
+| Files | Parquet, JSON, options of `read_csv` other than `header`, `delim`, `sep` and `all_varchar`, several files at once |
 | Plans | `EXPLAIN` without `ANALYZE`, because the plan is made while the query runs |
 
-Tables have to fit in memory, and so do the groups and join tables of a query.
+The columns that a query reads have to fit in memory, and so do its groups and join tables. A database file is not compressed yet, and only one process can open it for writing. The parts of a name are not split at points inside of quotes, so the name of a new table cannot contain a point.
 
 ## Different from DuckDB
 
@@ -42,6 +42,8 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | Intervals above 100,000 years, and adding intervals to dates further away than that | An error | Works up to year 294246 |
 | A sum or product that needs more than 64 bits | An error | Uses up to 128 bits for `DECIMAL` and for sums |
 | Arithmetic on small integers, such as `INTEGER * INTEGER` | Computes with 64 bits | An error if the result does not fit the type |
+| `avg` of decimals | Rounded once: the average of equal numbers is that number | The last digit can differ, for example if the query also has a `sum` of the same column |
+| `FULL JOIN` of subqueries that group, with `WHERE x.n1 > 5` on the left side | Only rows that fulfil the condition | In one query that we found, also rows where `n1` is `NULL` |
 | Names of columns without `AS` | The text you wrote | A normalized form, such as `count_star()` |
 
 If you find another difference, please [open an issue](https://github.com/dbrrt/pintaildb/issues).

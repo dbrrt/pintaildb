@@ -22,10 +22,10 @@ const From = sql.From;
 const Select = sql.Select;
 
 /// The query itself, or a changed copy of it.
-pub fn rewrite(arena: Allocator, tables: []const table.Table, q: *const Select) Error!*const Select {
+pub fn rewrite(arena: Allocator, catalog: table.Catalog, q: *const Select) Error!*const Select {
     var copier: Copier = .{ .arena = arena };
     const copy = try copier.select(q);
-    var r: Rewriter = .{ .arena = arena, .tables = tables };
+    var r: Rewriter = .{ .arena = arena, .catalog = catalog };
     // The copies, in the order they were made. Few queries have more than some dozens.
     for (copier.derived.items, 0..) |a, i| for (copier.derived.items[i + 1 ..]) |b| if (a != b and sql.alike(a, b)) {
         try r.twins.put(arena, a, {});
@@ -122,7 +122,7 @@ fn classOf(kind: table.Kind) Class {
 
 const Rewriter = struct {
     arena: Allocator,
-    tables: []const table.Table,
+    catalog: table.Catalog,
     /// Subqueries that say the same as another. They run once, so they must stay the same.
     twins: std.AutoHashMapUnmanaged(*const Select, void) = .empty,
 
@@ -251,11 +251,12 @@ const Rewriter = struct {
                 var s = scope;
                 while (s) |cte| : (s = cte.outer) if (std.ascii.eqlIgnoreCase(cte.with.name, t.name))
                     break :leaf .{ .alias = t.alias, .names = try r.renamed(cte.names, t.columns), .renamed = t.columns.len > 0, .what = .{ .cte = cte } };
-                for (r.tables) |*base| if (std.ascii.eqlIgnoreCase(base.name, t.name)) {
+                if (r.catalog.find(t.name)) |i| {
+                    const base = &r.catalog.tables[i];
                     const names = try r.arena.alloc([]const u8, base.columns.len);
                     for (names, base.columns) |*to, c| to.* = c.name;
                     break :leaf .{ .alias = t.alias, .names = try r.renamed(names, t.columns), .renamed = t.columns.len > 0, .what = .{ .base = base } };
-                };
+                }
                 break :leaf .{ .alias = t.alias, .names = null, .what = .other };
             },
             .query => |x| .{ .alias = x.alias, .names = try r.renamed(try r.namesOf(x.select, scope), x.columns), .what = .{ .query = @constCast(item) } },
@@ -458,7 +459,9 @@ const Rewriter = struct {
                 }
                 const keys = try arena.create(Select);
                 const table_ = try arena.create(From);
-                table_.* = .{ .table = .{ .name = small.what.base.name, .alias = small.alias, .columns = &.{} } };
+                const base = small.what.base;
+                const name = if (base.store == r.catalog.current) base.name else try std.fmt.allocPrint(arena, "{s}.{s}", .{ table.databaseName(base.store), base.name });
+                table_.* = .{ .table = .{ .name = name, .alias = small.alias, .columns = &.{} } };
                 keys.* = .{
                     .items = try arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = way[1], .name = "", .named = false } }}),
                     .from = try arena.dupe(*const From, &.{table_}),

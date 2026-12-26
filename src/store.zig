@@ -1,0 +1,1148 @@
+//! A database in one file.
+//!
+//! The file consists of blocks. The first two hold the same header, which says where the catalog
+//! is. The catalog lists the tables, and for each column its segments: the values of up to
+//! `group_rows` rows, or some of its strings. Nothing that the header leads to is ever overwritten.
+//! A statement writes what it changed to free blocks, then a new catalog, and then the headers, one
+//! after the other. So if it is interrupted, the file still has all of the old or all of the new
+//! content. What is free is not written down: it is what the catalog does not use.
+//!
+//! Whatever leads to a piece of the file also has its checksum. Even so, nothing here trusts what
+//! it reads, since a file can come from anywhere.
+const std = @import("std");
+const builtin = @import("builtin");
+const sql = @import("sql.zig");
+const table = @import("table.zig");
+const Pool = @import("pool.zig").Pool;
+const Allocator = std.mem.Allocator;
+const Column = table.Column;
+const Table = table.Table;
+const Diagnostic = sql.Diagnostic;
+const Error = sql.Error;
+
+const magic = "pintail\n";
+/// Goes up with every change of the format.
+const version = 1;
+const block_size = 4096;
+/// A multiple of 64, so that a segment starts with a whole word of `valid`.
+const group_rows = 1 << 17;
+/// A segment of strings ends when it has this many strings, or bytes.
+const text_count = 1 << 16;
+const text_bytes = 1 << 20;
+const max_rows = std.math.maxInt(u32) - 1;
+
+/// The values of a group of rows.
+pub const Segment = struct {
+    /// 0 if the file does not have the current values.
+    rows: u32 = 0,
+    /// Bytes for each value. 0 if all are `min`.
+    width: u8 = 0,
+    /// Whether one bit for each row follows the values.
+    nulls: bool = false,
+    min: i64 = 0,
+    max: i64 = 0,
+    block: u64 = 0,
+    hash: u64 = 0,
+
+    fn size(s: Segment) u64 {
+        return @as(u64, s.rows) * s.width + if (s.nulls) table.bitWords(s.rows) * 8 else 0;
+    }
+};
+
+/// Some strings: where each of them ends, as 32 bits, and then all of the text.
+pub const TextSegment = struct {
+    count: u32,
+    bytes: u32,
+    block: u64 = 0,
+    hash: u64 = 0,
+
+    fn size(s: TextSegment) u64 {
+        return @as(u64, s.count) * 4 + s.bytes;
+    }
+
+    fn isFull(s: TextSegment) bool {
+        return s.count >= text_count or s.bytes >= text_bytes;
+    }
+};
+
+/// What the file has of a column.
+pub const Saved = struct {
+    /// Set while the values are only in the file.
+    from: ?*Store = null,
+    segments: std.ArrayList(Segment) = .empty,
+    texts: std.ArrayList(TextSegment) = .empty,
+    /// Whether the strings may repeat, for a column that is not loaded.
+    plain: bool = false,
+
+    pub fn deinit(s: *Saved, gpa: Allocator) void {
+        s.segments.deinit(gpa);
+        s.texts.deinit(gpa);
+    }
+
+    /// The value of this row is another one now.
+    pub fn touch(s: *Saved, row: usize) void {
+        if (row / group_rows < s.segments.items.len) s.segments.items[row / group_rows].rows = 0;
+    }
+
+    /// All values from this row on are others now.
+    pub fn touchFrom(s: *Saved, row: usize) void {
+        s.segments.shrinkRetainingCapacity(@min(s.segments.items.len, row / group_rows));
+    }
+};
+
+const Extent = struct {
+    block: u64,
+    count: u64,
+
+    fn before(_: void, a: Extent, b: Extent) bool {
+        return a.block < b.block;
+    }
+};
+
+const Header = struct {
+    generation: u64,
+    block: u64,
+    size: u64,
+    hash: u64,
+
+    fn write(h: Header, to: *[block_size]u8) void {
+        @memset(to, 0);
+        @memcpy(to[0..8], magic);
+        std.mem.writeInt(u32, to[8..12], version, .little);
+        std.mem.writeInt(u32, to[12..16], block_size, .little);
+        inline for (.{ h.generation, h.block, h.size, h.hash }, 0..) |v, i| std.mem.writeInt(u64, to[16 + i * 8 ..][0..8], v, .little);
+        std.mem.writeInt(u64, to[48..56], std.hash.Wyhash.hash(0, to[0..48]), .little);
+    }
+
+    fn read(from: *const [block_size]u8) error{ Damaged, Version }!Header {
+        if (!std.mem.eql(u8, from[0..8], magic)) return error.Damaged;
+        if (std.mem.readInt(u64, from[48..56], .little) != std.hash.Wyhash.hash(0, from[0..48])) return error.Damaged;
+        if (std.mem.readInt(u32, from[8..12], .little) != version or std.mem.readInt(u32, from[12..16], .little) != block_size) return error.Version;
+        var h: Header = undefined;
+        inline for (.{ "generation", "block", "size", "hash" }, 0..) |name, i| @field(h, name) = std.mem.readInt(u64, from[16 + i * 8 ..][0..8], .little);
+        return h;
+    }
+};
+
+pub const Store = struct {
+    gpa: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    /// What SQL calls the database, and where it is. Both are on `gpa`.
+    name: []const u8,
+    path: []const u8,
+    read_only: bool,
+    generation: u64 = 0,
+    /// The catalog that the header leads to.
+    catalog: []u8 = &.{},
+    catalog_block: u64 = 0,
+    /// Free blocks before `end`, in order. All after it are free too.
+    free: []Extent = &.{},
+    end: u64 = 2,
+    lock: std.atomic.Mutex = .unlocked,
+    /// Set if nobody knows which content the file has now.
+    broken: bool = false,
+    /// For tests: writing fails after this many times.
+    writes_left: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+
+    pub fn open(gpa: Allocator, io: std.Io, diag: *Diagnostic, name: []const u8, path: []const u8, read_only: bool) Error!*Store {
+        if (builtin.cpu.arch.endian() != .little) return diag.fail("database files are not supported on this processor yet", .{});
+        const s = try gpa.create(Store);
+        errdefer gpa.destroy(s);
+        const own_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(own_name);
+        const own_path = try gpa.dupe(u8, path);
+        errdefer gpa.free(own_path);
+        const dir = std.Io.Dir.cwd();
+        const opened = if (read_only)
+            dir.openFile(io, path, .{ .lock = .shared, .lock_nonblocking = true })
+        else
+            dir.createFile(io, path, .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
+        const file = opened catch |e| return if (e == error.WouldBlock)
+            diag.fail("the database {s} is in use", .{path})
+        else
+            diag.fail("cannot open {s}: {s}", .{ path, @errorName(e) });
+        s.* = .{ .gpa = gpa, .io = io, .file = file, .name = own_name, .path = own_path, .read_only = read_only };
+        errdefer {
+            file.close(io);
+            gpa.free(s.catalog);
+        }
+        const size = file.length(io) catch |e| return diag.fail("cannot read {s}: {s}", .{ path, @errorName(e) });
+        var newest: ?Header = null;
+        var other_version = false;
+        var blank = true;
+        for (0..2) |i| {
+            var block: [block_size]u8 = undefined;
+            const n = file.readPositionalAll(io, &block, i * block_size) catch |e| return diag.fail("cannot read {s}: {s}", .{ path, @errorName(e) });
+            if (n < block_size) {
+                blank = blank and std.mem.allEqual(u8, block[0..n], 0);
+                continue;
+            }
+            const h = Header.read(&block) catch |e| {
+                blank = blank and std.mem.allEqual(u8, &block, 0);
+                other_version = other_version or e == error.Version;
+                continue;
+            };
+            blank = false;
+            if (newest == null or h.generation > newest.?.generation) newest = h;
+        }
+        // Also if the file was left while it was made.
+        if (blank and size <= 3 * block_size and !read_only) {
+            s.create() catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                return diag.fail("cannot write {s}: {s}", .{ path, @errorName(e) });
+            };
+            return s;
+        }
+        const h = newest orelse return if (other_version)
+            diag.fail("{s} was written by another version of pintaildb, with a format that this one does not know", .{path})
+        else
+            diag.fail("{s} is not a pintaildb database, or its beginning is damaged", .{path});
+        const blocks = size / block_size;
+        if (h.block < 2 or h.block > blocks or h.size > size - h.block * block_size) return s.damaged(diag);
+        s.generation = h.generation;
+        s.catalog = try gpa.alloc(u8, @intCast(h.size));
+        s.catalog_block = h.block;
+        s.read(h.block * block_size, s.catalog) catch return s.damaged(diag);
+        if (hashOf(h.block, s.catalog) != h.hash) return s.damaged(diag);
+        return s;
+    }
+
+    pub fn close(s: *Store) void {
+        const gpa = s.gpa;
+        s.file.close(s.io);
+        gpa.free(s.catalog);
+        gpa.free(s.free);
+        gpa.free(s.name);
+        gpa.free(s.path);
+        gpa.destroy(s);
+    }
+
+    fn damaged(s: *const Store, diag: *Diagnostic) error{Sql} {
+        return diag.fail("the database {s} is damaged", .{s.path});
+    }
+
+    /// Makes an empty database out of an empty file.
+    fn create(s: *Store) !void {
+        errdefer s.file.setLength(s.io, 0) catch {};
+        s.catalog = try s.gpa.dupe(u8, &@as([4]u8, @splat(0)));
+        s.catalog_block = 2;
+        s.end = 3;
+        try s.write(2 * block_size, s.catalog);
+        try s.sync();
+        try s.writeHeaders();
+        // The name of the file has to last too. Not every system can do this, and some only for a
+        // folder that was opened to be listed.
+        const dir = std.Io.Dir.cwd().openDir(s.io, std.fs.path.dirname(s.path) orelse ".", .{ .iterate = true }) catch return;
+        defer dir.close(s.io);
+        const file: std.Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+        file.sync(s.io) catch {};
+    }
+
+    /// Makes the new content count. The second header is there in case that the first one is lost.
+    fn writeHeaders(s: *Store) !void {
+        var block: [block_size]u8 align(8) = undefined;
+        const h: Header = .{ .generation = s.generation + 1, .block = s.catalog_block, .size = s.catalog.len, .hash = hashOf(s.catalog_block, s.catalog) };
+        h.write(&block);
+        for (0..2) |i| {
+            try s.write(i * block_size, &block);
+            try s.sync();
+        }
+        s.generation += 1;
+    }
+
+    fn write(s: *Store, offset: u64, bytes: []const u8) !void {
+        if (builtin.is_test) try s.countWrite();
+        try s.file.writePositionalAll(s.io, bytes, offset);
+    }
+
+    fn sync(s: *Store) !void {
+        if (builtin.is_test) try s.countWrite();
+        try s.file.sync(s.io);
+    }
+
+    fn countWrite(s: *Store) !void {
+        const left = s.writes_left.load(.monotonic);
+        if (left == 0) return error.InputOutput;
+        s.writes_left.store(left - 1, .monotonic);
+    }
+
+    fn read(s: *Store, offset: u64, to: []u8) error{ReadFailed}!void {
+        const n = s.file.readPositionalAll(s.io, to, offset) catch return error.ReadFailed;
+        if (n != to.len) return error.ReadFailed;
+    }
+
+    /// Finds free blocks, for one or more threads.
+    fn allocate(s: *Store, bytes: u64) u64 {
+        const count = blocksFor(bytes);
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        for (s.free) |*f| if (f.count >= count) {
+            defer {
+                f.block += count;
+                f.count -= count;
+            }
+            return f.block;
+        };
+        defer s.end += count;
+        return s.end;
+    }
+
+    /// The tables of the file. Their values are read when somebody needs them.
+    pub fn tables(s: *Store, diag: *Diagnostic) Error![]Table {
+        const gpa = s.gpa;
+        var list: std.ArrayList(Table) = .empty;
+        errdefer {
+            for (list.items) |*t| t.deinit(gpa);
+            list.deinit(gpa);
+        }
+        s.decode(&list) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else s.damaged(diag);
+        s.findFree(list.items) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else s.damaged(diag);
+        const size = s.file.length(s.io) catch return s.damaged(diag);
+        if (s.end > blocksFor(size)) return s.damaged(diag);
+        return list.toOwnedSlice(gpa);
+    }
+
+    /// Notes which blocks no table uses.
+    fn findFree(s: *Store, all: []const Table) error{ OutOfMemory, Damaged }!void {
+        const gpa = s.gpa;
+        var used: std.ArrayList(Extent) = .empty;
+        defer used.deinit(gpa);
+        try used.append(gpa, .{ .block = 0, .count = 2 });
+        try used.append(gpa, .{ .block = s.catalog_block, .count = blocksFor(s.catalog.len) });
+        for (all) |t| if (t.store == s) for (t.columns) |c| {
+            for (c.saved.segments.items) |x| if (x.size() > 0) try used.append(gpa, .{ .block = x.block, .count = blocksFor(x.size()) });
+            for (c.saved.texts.items) |x| try used.append(gpa, .{ .block = x.block, .count = blocksFor(x.size()) });
+        };
+        std.mem.sortUnstable(Extent, used.items, {}, Extent.before);
+        var free: std.ArrayList(Extent) = .empty;
+        defer free.deinit(gpa);
+        var end: u64 = 0;
+        for (used.items) |u| {
+            if (u.block < end) return error.Damaged;
+            if (u.block > end) try free.append(gpa, .{ .block = end, .count = u.block - end });
+            end = std.math.add(u64, u.block, u.count) catch return error.Damaged;
+        }
+        // Later, positions in bytes must fit too.
+        if (end > std.math.maxInt(u64) / block_size / 2) return error.Damaged;
+        const owned = try free.toOwnedSlice(gpa);
+        gpa.free(s.free);
+        s.free = owned;
+        s.end = end;
+    }
+
+    /// Writes what changed in the tables. If this fails, the file is as before, and the tables have
+    /// to be read again.
+    pub fn commit(s: *Store, all: []Table, pool: *Pool, diag: *Diagnostic) Error!void {
+        const gpa = s.gpa;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var jobs: std.ArrayList(Saver.Job) = .empty;
+        for (all) |*t| if (t.store == s) for (t.columns) |*c| {
+            if (c.saved.from == null) try findChanges(gpa, arena, t, c, &jobs);
+        };
+        var next: std.atomic.Value(usize) = .init(0);
+        const savers = try arena.alloc(Saver, @max(1, @min(jobs.items.len, pool.size())));
+        @memset(savers, .{ .store = s, .jobs = jobs.items, .next = &next });
+        defer for (savers) |*x| {
+            x.buffer.deinit(gpa);
+            x.clean.deinit(gpa);
+        };
+        pool.parallel(Saver, savers, Saver.run);
+        for (savers) |x| if (x.err) |e| return s.failed(diag, e);
+
+        const bytes = try s.encode(all);
+        const block = s.allocate(bytes.len);
+        {
+            errdefer gpa.free(bytes);
+            s.write(block * block_size, bytes) catch |e| return s.failed(diag, e);
+            s.sync() catch |e| return s.failed(diag, e);
+        }
+        const old = s.catalog;
+        const old_block = s.catalog_block;
+        s.catalog = bytes;
+        s.catalog_block = block;
+        s.writeHeaders() catch |e| {
+            // One header can be there already, or not.
+            s.broken = true;
+            s.catalog = old;
+            s.catalog_block = old_block;
+            gpa.free(bytes);
+            return s.failed(diag, e);
+        };
+        gpa.free(old);
+        // Without memory for the list, no block is used again until the next time.
+        s.findFree(all) catch {
+            gpa.free(s.free);
+            s.free = &.{};
+        };
+        const size = s.file.length(s.io) catch return;
+        if (size > s.end * block_size) s.file.setLength(s.io, s.end * block_size) catch {};
+    }
+
+    fn failed(s: *Store, diag: *Diagnostic, e: anyerror) Error {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.OutOfRange => diag.fail("a date is too far away to be stored", .{}),
+            error.TooLong => diag.fail("a string of 4 GB or more cannot be stored", .{}),
+            else => diag.fail("cannot write {s}: {s}", .{ s.path, @errorName(e) }),
+        };
+    }
+
+    fn encode(s: *Store, all: []const Table) Allocator.Error![]u8 {
+        const gpa = s.gpa;
+        var out: Out = .{ .gpa = gpa };
+        errdefer out.bytes.deinit(gpa);
+        var count: u32 = 0;
+        for (all) |t| count += @intFromBool(t.store == s);
+        try out.int(u32, count);
+        for (all) |t| if (t.store == s) {
+            try out.text(t.name);
+            try out.int(u32, @intCast(t.rows));
+            try out.int(u32, @intCast(t.columns.len));
+            for (t.columns) |c| {
+                try out.text(c.name);
+                const plain = if (c.saved.from == null) c.texts != null else c.saved.plain;
+                for ([_]u8{ kindCode(c.type.kind), c.type.scale, c.type.precision, c.type.bits, @intFromBool(c.not_null), @intFromBool(plain) }) |x| try out.int(u8, x);
+                // One for each group of rows, so their number is known.
+                for (c.saved.segments.items) |x| {
+                    try out.int(u8, x.width | @as(u8, if (x.nulls) 0x80 else 0));
+                    try out.int(i64, x.min);
+                    if (x.width > 0) try out.int(i64, x.max);
+                    if (x.size() == 0) continue;
+                    try out.int(u64, x.block);
+                    try out.int(u64, x.hash);
+                }
+                try out.int(u32, @intCast(c.saved.texts.items.len));
+                for (c.saved.texts.items) |x| {
+                    try out.int(u32, x.count);
+                    try out.int(u32, x.bytes);
+                    try out.int(u64, x.block);
+                    try out.int(u64, x.hash);
+                }
+            }
+        };
+        return out.bytes.toOwnedSlice(gpa);
+    }
+
+    fn decode(s: *Store, list: *std.ArrayList(Table)) error{ OutOfMemory, Damaged }!void {
+        const gpa = s.gpa;
+        var in: In = .{ .bytes = s.catalog };
+        for (0..try in.int(u32)) |_| {
+            const name = try in.text();
+            for (list.items) |t| if (std.ascii.eqlIgnoreCase(t.name, name)) return error.Damaged;
+            const rows = try in.int(u32);
+            const count = try in.int(u32);
+            // Every column takes more than one byte.
+            if (rows > max_rows or count > in.bytes.len or count == 0) return error.Damaged;
+            try list.ensureUnusedCapacity(gpa, 1);
+            const own_name = try gpa.dupe(u8, name);
+            const columns = gpa.alloc(Column, count) catch |e| {
+                gpa.free(own_name);
+                return e;
+            };
+            @memset(columns, .{ .name = "", .type = .{ .kind = .bigint } });
+            // From here on, the list owns the table.
+            list.appendAssumeCapacity(.{ .name = own_name, .columns = columns, .rows = rows, .store = s });
+            for (columns, 0..) |*c, i| {
+                const column_name = try in.text();
+                for (columns[0..i]) |other| if (std.ascii.eqlIgnoreCase(other.name, column_name)) return error.Damaged;
+                c.name = try gpa.dupe(u8, column_name);
+                try s.decodeColumn(&in, c, rows);
+            }
+        }
+        if (in.bytes.len > 0) return error.Damaged;
+    }
+
+    fn decodeColumn(s: *Store, in: *In, c: *Column, rows: u32) error{ OutOfMemory, Damaged }!void {
+        const gpa = s.gpa;
+        c.type = .{ .kind = kindOf(try in.int(u8)) orelse return error.Damaged };
+        c.type.scale = try in.int(u8);
+        c.type.precision = try in.int(u8);
+        c.type.bits = try in.int(u8);
+        switch (c.type.kind) {
+            .bigint => switch (c.type.bits) {
+                8, 16, 32, 64 => if (c.type.scale != 0) return error.Damaged,
+                else => return error.Damaged,
+            },
+            .decimal => if (c.type.bits != 64 or c.type.precision < 1 or c.type.precision > 18 or c.type.scale > c.type.precision) return error.Damaged,
+            else => if (c.type.bits != 64 or c.type.scale != 0) return error.Damaged,
+        }
+        c.not_null = try in.flag();
+        c.saved.plain = try in.flag();
+        c.saved.from = s;
+        var min: i64 = std.math.maxInt(i64);
+        var max: i64 = std.math.minInt(i64);
+        for (0..groupsOf(rows)) |i| {
+            const first = try in.int(u8);
+            var x: Segment = .{ .rows = rowsIn(rows, i), .width = first & 0x7f, .nulls = first & 0x80 != 0, .min = try in.int(i64) };
+            switch (x.width) {
+                0 => x.max = x.min,
+                1, 2, 4, 8 => {
+                    x.max = try in.int(i64);
+                    if (x.width != widthOf(x.min, x.max)) return error.Damaged;
+                },
+                else => return error.Damaged,
+            }
+            if (x.min > x.max or !isAllowed(c.type, x.min, x.max)) return error.Damaged;
+            if (x.size() > 0) {
+                x.block = try in.int(u64);
+                x.hash = try in.int(u64);
+            }
+            min = @min(min, x.min);
+            max = @max(max, x.max);
+            try c.saved.segments.append(gpa, x);
+        }
+        if (rows > 0) {
+            c.min = min;
+            c.max = max;
+        }
+        const count = try in.int(u32);
+        var strings: u64 = 0;
+        for (0..count) |_| {
+            const x: TextSegment = .{ .count = try in.int(u32), .bytes = try in.int(u32), .block = try in.int(u64), .hash = try in.int(u64) };
+            if (x.count == 0) return error.Damaged;
+            strings += x.count;
+            try c.saved.texts.append(gpa, x);
+        }
+        if (c.type.kind != .varchar) {
+            if (count > 0) return error.Damaged;
+        } else if (strings > std.math.maxInt(i32) or (rows > 0 and (c.min < 0 or c.max >= @max(strings, 1)))) return error.Damaged;
+    }
+
+    /// Reads the values of a column. If this fails, the column stays as it was.
+    pub fn load(s: *Store, c: *Column, rows: usize, pool: *Pool, diag: *Diagnostic) Error!void {
+        const gpa = s.gpa;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const segments = c.saved.segments.items;
+        const texts = c.saved.texts.items;
+
+        const values: table.Values = try .alloc(gpa, rows, c.min, c.max);
+        errdefer values.free(gpa);
+        const nulls = for (segments) |x| {
+            if (x.nulls) break true;
+        } else false;
+        const valid: ?[]u64 = if (nulls) try gpa.alloc(u64, table.bitWords(rows)) else null;
+        errdefer if (valid) |v| gpa.free(v);
+        var count: usize = 0;
+        for (texts) |x| count += x.count;
+        const all = try gpa.alloc([]const u8, count);
+        errdefer gpa.free(all);
+        var heap: table.Heap = .{};
+        errdefer heap.deinit(gpa);
+        try heap.pieces.ensureTotalCapacity(gpa, texts.len);
+
+        const jobs = try arena.alloc(Loader.Job, segments.len + texts.len);
+        for (jobs[0..segments.len], segments, 0..) |*j, x, i| j.* = .{ .values = .{ .segment = x, .first = i * group_rows } };
+        var at: usize = 0;
+        for (jobs[segments.len..], texts) |*j, x| {
+            const piece = try gpa.alloc(u8, x.bytes);
+            heap.pieces.appendAssumeCapacity(piece);
+            j.* = .{ .texts = .{ .segment = x, .piece = piece, .to = all[at..][0..x.count] } };
+            at += x.count;
+        }
+        var next: std.atomic.Value(usize) = .init(0);
+        const loaders = try arena.alloc(Loader, @max(1, @min(jobs.len, pool.size())));
+        @memset(loaders, .{ .store = s, .jobs = jobs, .next = &next, .values = values, .valid = valid });
+        defer for (loaders) |*x| x.buffer.deinit(gpa);
+        pool.parallel(Loader, loaders, Loader.run);
+        for (loaders) |x| if (x.err) |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => diag.fail("the database {s} is damaged: the column {s} cannot be read", .{ s.path, c.name }),
+        };
+
+        // Without any strings, no row can have one.
+        if (c.type.kind == .varchar and count == 0) for (0..rows) |i| if (valid == null or table.getBit(valid.?, i))
+            return diag.fail("the database {s} is damaged: the column {s} has no strings", .{ s.path, c.name });
+        if (c.type.kind == .varchar and !c.saved.plain) {
+            var dictionary: table.Dictionary = .empty;
+            errdefer table.freeDictionary(&dictionary, gpa);
+            try dictionary.ensureTotalCapacity(gpa, count);
+            for (all) |text| {
+                const own = try gpa.dupe(u8, text);
+                const entry = dictionary.getOrPutAssumeCapacity(own);
+                if (!entry.found_existing) continue;
+                gpa.free(own);
+                return diag.fail("the database {s} is damaged: the column {s} has a string twice", .{ s.path, c.name });
+            }
+            c.dictionary = dictionary;
+            gpa.free(all);
+            heap.deinit(gpa);
+        } else if (c.type.kind == .varchar) {
+            c.texts = all;
+            c.heap = heap;
+        } else gpa.free(all);
+        c.values = values;
+        c.valid = valid;
+        c.saved.from = null;
+    }
+};
+
+/// Finds the parts of a column that the file does not have.
+fn findChanges(gpa: Allocator, arena: Allocator, t: *const Table, c: *Column, jobs: *std.ArrayList(Saver.Job)) Allocator.Error!void {
+    const segments = &c.saved.segments;
+    const groups = groupsOf(t.rows);
+    if (segments.items.len > groups) segments.shrinkRetainingCapacity(groups);
+    try segments.appendNTimes(gpa, .{}, groups - segments.items.len);
+    for (segments.items, 0..) |x, i| if (x.rows != rowsIn(t.rows, i)) try jobs.append(arena, .{ .values = .{ .column = c, .index = i, .rows = rowsIn(t.rows, i) } });
+    if (c.type.kind != .varchar) return;
+    // Strings are only ever added at the end.
+    const all = c.allTexts();
+    const texts = &c.saved.texts;
+    var at: usize = 0;
+    for (texts.items) |x| at += x.count;
+    if (at == all.len) return;
+    if (texts.items.len > 0 and !texts.items[texts.items.len - 1].isFull()) at -= texts.pop().?.count;
+    while (at < all.len) {
+        const first = at;
+        var bytes: u64 = 0;
+        while (at < all.len and at - first < text_count and bytes < text_bytes) : (at += 1) {
+            // The next one can be large. It then gets a segment of its own.
+            if (at > first and bytes + all[at].len > std.math.maxInt(u32)) break;
+            bytes += all[at].len;
+        }
+        try jobs.append(arena, .{ .texts = .{ .column = c, .index = texts.items.len, .items = all[first..at], .bytes = bytes } });
+        try texts.append(gpa, .{ .count = @intCast(at - first), .bytes = std.math.lossyCast(u32, bytes) });
+    }
+}
+
+/// Writes segments, each thread some.
+const Saver = struct {
+    store: *Store,
+    jobs: []const Job,
+    next: *std.atomic.Value(usize),
+    buffer: std.ArrayList(u64) = .empty,
+    clean: std.ArrayList(i64) = .empty,
+    err: ?anyerror = null,
+
+    const Job = union(enum) {
+        values: struct { column: *Column, index: usize, rows: u32 },
+        texts: struct { column: *Column, index: usize, items: []const []const u8, bytes: u64 },
+    };
+
+    fn run(w: *Saver) void {
+        while (true) {
+            const i = w.next.fetchAdd(1, .monotonic);
+            if (i >= w.jobs.len) return;
+            const result = switch (w.jobs[i]) {
+                .values => |j| w.saveValues(j.column, j.index, j.rows),
+                .texts => |j| w.saveTexts(&j.column.saved.texts.items[j.index], j.items, j.bytes),
+            };
+            result catch |e| {
+                w.err = e;
+                // The others need not go on.
+                w.next.store(w.jobs.len, .monotonic);
+                return;
+            };
+        }
+    }
+
+    fn room(w: *Saver, bytes: u64) Allocator.Error![]u8 {
+        w.buffer.clearRetainingCapacity();
+        const words = try w.buffer.addManyAsSlice(w.store.gpa, @intCast((bytes + 7) / 8));
+        return std.mem.sliceAsBytes(words)[0..@intCast(bytes)];
+    }
+
+    fn put(w: *Saver, bytes: []const u8) !struct { u64, u64 } {
+        const block = w.store.allocate(bytes.len);
+        try w.store.write(block * block_size, bytes);
+        return .{ block, hashOf(block, bytes) };
+    }
+
+    fn saveValues(w: *Saver, c: *Column, index: usize, rows: u32) !void {
+        const first = index * group_rows;
+        var x: Segment = .{ .rows = rows };
+        switch (c.values) {
+            inline else => |items| {
+                const min, const max = std.mem.minMax(std.meta.Elem(@TypeOf(items)), items[first..][0..rows]);
+                x.min = min;
+                x.max = max;
+            },
+        }
+        const valid: ?[]const u64 = if (c.valid) |v| v[first / 64 ..][0..table.bitWords(rows)] else null;
+        if (valid) |v| x.nulls = for (v, 0..) |word, i| {
+            const here = rows - i * 64;
+            if (word | (if (here < 64) ~@as(u64, 0) << @intCast(here) else 0) != std.math.maxInt(u64)) break true;
+        } else false;
+        var values = c.values;
+        var start = first;
+        if (!isAllowed(c.type, x.min, x.max)) {
+            // What is behind a NULL can be anything.
+            if (!x.nulls) return error.OutOfRange;
+            try w.clean.resize(w.store.gpa, rows);
+            const out = w.clean.items;
+            x.min = std.math.maxInt(i64);
+            x.max = std.math.minInt(i64);
+            switch (c.values) {
+                inline else => |items| for (out, items[first..][0..rows], 0..) |*o, v, i| {
+                    o.* = v;
+                    if (!table.getBit(valid.?, i)) continue;
+                    x.min = @min(x.min, v);
+                    x.max = @max(x.max, v);
+                },
+            }
+            if (x.min > x.max) {
+                x.min = 0;
+                x.max = 0;
+            }
+            if (!isAllowed(c.type, x.min, x.max)) return error.OutOfRange;
+            for (out, 0..) |*o, i| if (!table.getBit(valid.?, i)) {
+                o.* = x.min;
+            };
+            values = .{ .w64 = out };
+            start = 0;
+        }
+        x.width = widthOf(x.min, x.max);
+        if (x.size() > 0) {
+            const bytes = try w.room(x.size());
+            const size = @as(usize, rows) * x.width;
+            inline for (.{ i8, i16, i32, i64 }) |T| if (x.width == @sizeOf(T)) {
+                const out: []T = @alignCast(std.mem.bytesAsSlice(T, bytes[0..size]));
+                switch (values) {
+                    inline else => |items| for (out, items[start..][0..rows]) |*o, v| {
+                        o.* = @intCast(v);
+                    },
+                }
+            };
+            if (x.nulls) @memcpy(bytes[size..], std.mem.sliceAsBytes(valid.?));
+            x.block, x.hash = try w.put(bytes);
+        }
+        c.saved.segments.items[index] = x;
+    }
+
+    fn saveTexts(w: *Saver, to: *TextSegment, items: []const []const u8, size: u64) !void {
+        if (size > std.math.maxInt(u32)) return error.TooLong;
+        const bytes = try w.room(to.size());
+        var end: u32 = 0;
+        for (items, 0..) |text, i| {
+            @memcpy(bytes[items.len * 4 + end ..][0..text.len], text);
+            end += @intCast(text.len);
+            std.mem.writeInt(u32, bytes[i * 4 ..][0..4], end, .little);
+        }
+        to.block, to.hash = try w.put(bytes);
+    }
+};
+
+/// Reads segments, each thread some.
+const Loader = struct {
+    store: *Store,
+    jobs: []const Job,
+    next: *std.atomic.Value(usize),
+    values: table.Values,
+    valid: ?[]u64,
+    buffer: std.ArrayList(u64) = .empty,
+    err: ?anyerror = null,
+
+    const Job = union(enum) {
+        values: struct { segment: Segment, first: usize },
+        texts: struct { segment: TextSegment, piece: []u8, to: [][]const u8 },
+    };
+
+    fn run(w: *Loader) void {
+        while (true) {
+            const i = w.next.fetchAdd(1, .monotonic);
+            if (i >= w.jobs.len) return;
+            const result = switch (w.jobs[i]) {
+                .values => |j| w.loadValues(j.segment, j.first),
+                .texts => |j| w.loadTexts(j.segment, j.piece, j.to),
+            };
+            result catch |e| {
+                w.err = e;
+                w.next.store(w.jobs.len, .monotonic);
+                return;
+            };
+        }
+    }
+
+    fn get(w: *Loader, block: u64, size: u64, hash: u64) ![]u8 {
+        w.buffer.clearRetainingCapacity();
+        const words = try w.buffer.addManyAsSlice(w.store.gpa, @intCast((size + 7) / 8));
+        const bytes = std.mem.sliceAsBytes(words)[0..@intCast(size)];
+        try w.store.read(block * block_size, bytes);
+        if (hashOf(block, bytes) != hash) return error.Damaged;
+        return bytes;
+    }
+
+    fn loadValues(w: *Loader, x: Segment, first: usize) !void {
+        const bytes: []const u8 = if (x.size() > 0) try w.get(x.block, x.size(), x.hash) else &.{};
+        const size = @as(usize, x.rows) * x.width;
+        switch (w.values) {
+            inline else => |all| {
+                const out = all[first..][0..x.rows];
+                if (x.width == 0) @memset(out, @intCast(x.min));
+                inline for (.{ i8, i16, i32, i64 }) |T| if (x.width == @sizeOf(T)) {
+                    const items: []const T = @alignCast(std.mem.bytesAsSlice(T, bytes[0..size]));
+                    const min, const max = std.mem.minMax(T, items);
+                    // Others rely on it.
+                    if (min < x.min or max > x.max) return error.Damaged;
+                    for (out, items) |*o, v| o.* = @intCast(v);
+                };
+            },
+        }
+        const valid = w.valid orelse return;
+        const words = valid[first / 64 ..][0..table.bitWords(x.rows)];
+        if (x.nulls) @memcpy(std.mem.sliceAsBytes(words), bytes[size..]) else @memset(words, std.math.maxInt(u64));
+    }
+
+    fn loadTexts(w: *Loader, x: TextSegment, piece: []u8, to: [][]const u8) !void {
+        const bytes = try w.get(x.block, x.size(), x.hash);
+        const ends = bytes[0 .. to.len * 4];
+        @memcpy(piece, bytes[ends.len..]);
+        var start: u32 = 0;
+        for (to, 0..) |*text, i| {
+            const end = std.mem.readInt(u32, ends[i * 4 ..][0..4], .little);
+            if (end < start or end > piece.len) return error.Damaged;
+            text.* = piece[start..end];
+            start = end;
+        }
+        if (start != piece.len) return error.Damaged;
+    }
+};
+
+/// With the place, so that something else that was written there by mistake is noticed.
+fn hashOf(block: u64, bytes: []const u8) u64 {
+    return std.hash.Wyhash.hash(block, bytes);
+}
+
+fn blocksFor(bytes: u64) u64 {
+    return bytes / block_size + @intFromBool(bytes % block_size != 0);
+}
+
+fn groupsOf(rows: usize) usize {
+    return (rows + group_rows - 1) / group_rows;
+}
+
+fn rowsIn(rows: usize, group: usize) u32 {
+    return @intCast(@min(rows - group * group_rows, group_rows));
+}
+
+fn widthOf(min: i64, max: i64) u8 {
+    if (min == max) return 0;
+    inline for (.{ i8, i16, i32 }) |T| if (min >= std.math.minInt(T) and max <= std.math.maxInt(T)) return @sizeOf(T);
+    return 8;
+}
+
+/// Whether the rest of the program can deal with such values.
+fn isAllowed(t: table.Type, min: i64, max: i64) bool {
+    return switch (t.kind) {
+        .bigint, .decimal => min >= t.range()[0] and max <= t.range()[1],
+        .boolean => min >= 0 and max <= 1,
+        // More than a timestamp can have.
+        .date => min >= -200_000_000 and max <= 200_000_000,
+        .varchar => min >= 0,
+        .timestamp, .double => true,
+    };
+}
+
+/// These numbers are in files, and must not change.
+fn kindCode(kind: table.Kind) u8 {
+    return switch (kind) {
+        .bigint => 1,
+        .decimal => 2,
+        .date => 3,
+        .timestamp => 4,
+        .varchar => 5,
+        .boolean => 6,
+        .double => 7,
+    };
+}
+
+fn kindOf(code: u8) ?table.Kind {
+    for (std.enums.values(table.Kind)) |k| if (kindCode(k) == code) return k;
+    return null;
+}
+
+const Out = struct {
+    gpa: Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn int(o: *Out, comptime T: type, v: T) Allocator.Error!void {
+        std.mem.writeInt(T, try o.bytes.addManyAsArray(o.gpa, @sizeOf(T)), v, .little);
+    }
+
+    fn text(o: *Out, t: []const u8) Allocator.Error!void {
+        try o.int(u32, @intCast(t.len));
+        try o.bytes.appendSlice(o.gpa, t);
+    }
+};
+
+const In = struct {
+    bytes: []const u8,
+
+    fn take(in: *In, n: usize) error{Damaged}![]const u8 {
+        if (n > in.bytes.len) return error.Damaged;
+        defer in.bytes = in.bytes[n..];
+        return in.bytes[0..n];
+    }
+
+    fn int(in: *In, comptime T: type) error{Damaged}!T {
+        return std.mem.readInt(T, (try in.take(@sizeOf(T)))[0..@sizeOf(T)], .little);
+    }
+
+    fn text(in: *In) error{Damaged}![]const u8 {
+        return in.take(try in.int(u32));
+    }
+
+    fn flag(in: *In) error{Damaged}!bool {
+        const v = try in.int(u8);
+        return if (v > 1) error.Damaged else v == 1;
+    }
+};
+
+const testing = std.testing;
+const Database = @import("root.zig").Database;
+
+/// Runs statements, and gives all that they return as CSV.
+fn runAll(db: *Database, text: []const u8, out: *std.Io.Writer) !void {
+    var arena: std.heap.ArenaAllocator = .init(db.gpa);
+    defer arena.deinit();
+    var parser = try db.parser(arena.allocator(), text);
+    while (try parser.next()) |statement| if (try db.execute(arena.allocator(), statement)) |r| try r.writeCsv(out);
+}
+
+/// A folder for a test, and what the test does with the file in it.
+const Place = struct {
+    dir: testing.TmpDir,
+    buffer: [100]u8 = undefined,
+
+    fn path(p: *Place) []const u8 {
+        return std.fmt.bufPrint(&p.buffer, ".zig-cache/tmp/{s}/x.db", .{p.dir.sub_path}) catch unreachable;
+    }
+
+    /// Opens the file, runs statements on it, and closes it. The caller owns the result.
+    fn run(p: *Place, gpa: Allocator, threads: usize, text: []const u8) ![]u8 {
+        var db: Database = .{ .gpa = gpa, .io = testing.io, .threads = threads };
+        defer db.deinit();
+        try db.attach(p.path(), null, false);
+        try db.use("x");
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try runAll(&db, text, &out.writer);
+        return out.toOwnedSlice();
+    }
+
+    fn expectSame(p: *Place, change: []const u8, query: []const u8) !void {
+        // What the statements leave in memory must be what the file has later.
+        const both = try std.mem.concat(testing.allocator, u8, &.{ change, ";", query });
+        defer testing.allocator.free(both);
+        const before = try p.run(testing.allocator, 3, both);
+        defer testing.allocator.free(before);
+        for ([_]usize{ 1, 4 }) |threads| {
+            const after = try p.run(testing.allocator, threads, query);
+            defer testing.allocator.free(after);
+            try testing.expectEqualStrings(before, after);
+        }
+        try testing.expect(before.len > 20);
+    }
+};
+
+test "a database has the same content after it was closed" {
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    const query =
+        "SELECT * FROM t ORDER BY id LIMIT 5; SELECT * FROM t ORDER BY id DESC LIMIT 5;" ++
+        "SELECT count(*), sum(id), sum(small), count(s), min(s), max(s), sum(length(s)), count(DISTINCT s), min(d), max(d), sum(x), count(b), sum(m), count(f), min(w) FROM t;" ++
+        "SELECT f, count(*), sum(id) FROM t GROUP BY f ORDER BY f; SELECT * FROM e; SHOW TABLES; DESCRIBE t";
+    try p.expectSame("CREATE TABLE e (a BIGINT NOT NULL, s VARCHAR);" ++
+        "CREATE TABLE t AS SELECT range AS id, CAST(range % 100 AS TINYINT) AS small, CASE WHEN range % 7 > 0 THEN 'text ' || CAST(range AS VARCHAR) END AS s," ++
+        "DATE '2000-01-01' + CAST(range % 5000 AS INTEGER) AS d, CAST(range AS DOUBLE) / 8 AS x, CASE WHEN range > 200000 THEN range % 2 = 0 END AS b," ++
+        "CAST(range AS DECIMAL(15,2)) AS m, CASE WHEN range % 3 > 0 THEN CASE WHEN range % 2 = 0 THEN 'few' ELSE '' END END AS f, range * 5000000000 AS w FROM range(300000)", query);
+    try p.expectSame("INSERT INTO t (id, s, f) VALUES (300000, 'new', 'other'), (300001, NULL, NULL)", query);
+    try p.expectSame("UPDATE t SET s = 'changed', small = NULL WHERE id BETWEEN 131070 AND 131075", query);
+    try p.expectSame("DELETE FROM t WHERE id % 1000 = 999 AND id > 150000", query);
+    try p.expectSame("INSERT INTO t SELECT id + 1000000, small, s, d, x, b, m, f, w FROM t WHERE id > 100000", query);
+    try p.expectSame("DELETE FROM t WHERE id > 5; INSERT INTO e VALUES (1, NULL)", query);
+    try p.expectSame("CREATE OR REPLACE TABLE t AS SELECT id + 1 AS id, small, s, d, x, b, m, f, w FROM t; DROP TABLE e; CREATE TABLE e (a INTEGER)", query);
+    // The space of what is gone is used again.
+    const file = try p.dir.dir.openFile(testing.io, "x.db", .{});
+    defer file.close(testing.io);
+    try testing.expect(try file.length(testing.io) < 60 * block_size);
+}
+
+test "a statement that is interrupted at any write has done all or nothing" {
+    const query = "SELECT * FROM t ORDER BY a; SHOW TABLES";
+    const changes = [_][]const u8{
+        "INSERT INTO t VALUES (3, 'three'), (4, NULL)",
+        "UPDATE t SET s = 'x' WHERE a = 1",
+        "DELETE FROM t WHERE a = 2",
+        "CREATE OR REPLACE TABLE t AS SELECT a + 1 AS a, s FROM t",
+        "CREATE TABLE u (a BIGINT)",
+    };
+    for (changes) |change| {
+        var stopped = true;
+        var writes: usize = 0;
+        while (stopped) : (writes += 1) {
+            var p: Place = .{ .dir = testing.tmpDir(.{}) };
+            defer p.dir.cleanup();
+            const old = try p.run(testing.allocator, 1, "CREATE TABLE t (a BIGINT, s VARCHAR); INSERT INTO t VALUES (1, 'one'), (2, 'two');" ++ query);
+            defer testing.allocator.free(old);
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            {
+                var db: Database = .{ .gpa = testing.allocator, .io = testing.io };
+                defer db.deinit();
+                try db.attach(p.path(), null, false);
+                try db.use("x");
+                db.stores.items[0].writes_left.store(writes, .monotonic);
+                stopped = if (runAll(&db, change, &out.writer)) false else |e| failed: {
+                    try testing.expectEqual(error.Sql, e);
+                    break :failed true;
+                };
+                try runAll(&db, query, &out.writer);
+                // The program goes on with the old content, or the new one after a success.
+                try testing.expectEqual(stopped, std.mem.eql(u8, old, out.written()));
+                if (stopped and !db.stores.items[0].broken) {
+                    db.stores.items[0].writes_left.store(1000, .monotonic);
+                    try runAll(&db, "CREATE TABLE later (a BIGINT); DROP TABLE later", &out.writer);
+                }
+                if (db.stores.items[0].broken) try testing.expectError(error.Sql, runAll(&db, change, &out.writer));
+            }
+            const after = try p.run(testing.allocator, 1, query);
+            defer testing.allocator.free(after);
+            if (!stopped) try testing.expectEqualStrings(out.written(), after);
+            if (std.mem.eql(u8, old, after)) continue;
+            // Then it is what the change would have made.
+            var fresh: Place = .{ .dir = testing.tmpDir(.{}) };
+            defer fresh.dir.cleanup();
+            const both = try std.mem.concat(testing.allocator, u8, &.{ "CREATE TABLE t (a BIGINT, s VARCHAR); INSERT INTO t VALUES (1, 'one'), (2, 'two');", change, ";", query });
+            defer testing.allocator.free(both);
+            const wanted = try fresh.run(testing.allocator, 1, both);
+            defer testing.allocator.free(wanted);
+            try testing.expectEqualStrings(wanted, after);
+        }
+        try testing.expect(writes > 6);
+    }
+}
+
+const small_tables = "CREATE TABLE t AS SELECT range AS a, 'text ' || CAST(range AS VARCHAR) AS s, CASE WHEN range % 3 > 0 THEN DATE '2020-01-01' + CAST(range AS INTEGER) END AS d FROM range(50);" ++
+    "CREATE TABLE u (b BOOLEAN, m DECIMAL(9,2), x DOUBLE, i SMALLINT, k VARCHAR); INSERT INTO u VALUES (true, 1.5, 0.1, 7, 'a'), (false, NULL, NULL, -300, 'b'), (NULL, 2, 3, NULL, 'a');";
+const small_query = "SELECT * FROM t; SELECT * FROM u; SELECT k, count(*), min(i), sum(m) FROM u GROUP BY k ORDER BY k; SELECT year(d), max(s) FROM t WHERE d > DATE '2020-01-05' GROUP BY ALL";
+
+test "a flipped byte in a database is noticed, or changes nothing" {
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    const wanted = try p.run(testing.allocator, 1, small_tables ++ small_query);
+    defer testing.allocator.free(wanted);
+    const bytes = try p.dir.dir.readFileAlloc(testing.io, "x.db", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var noticed: usize = 0;
+    for (0..bytes.len) |i| {
+        // Most of the file is empty space behind small pieces.
+        if (bytes[i] == 0 and i % 41 != 0) continue;
+        bytes[i] ^= 0x41;
+        defer bytes[i] ^= 0x41;
+        try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = bytes });
+        if (p.run(testing.allocator, 1, small_query)) |got| {
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(wanted, got);
+        } else |e| {
+            try testing.expectEqual(error.Sql, e);
+            noticed += 1;
+        }
+    }
+    try testing.expect(noticed > 500);
+}
+
+test "a damaged catalog with the right checksums does not crash" {
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    testing.allocator.free(try p.run(testing.allocator, 1, small_tables));
+    const bytes = try p.dir.dir.readFileAlloc(testing.io, "x.db", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var h = try Header.read(bytes[0..block_size]);
+    const start: usize = @intCast(h.block * block_size);
+    const catalog = bytes[start..][0..@intCast(h.size)];
+    var random: std.Random.DefaultPrng = .init(5);
+    const r = random.random();
+    const original = try testing.allocator.dupe(u8, bytes);
+    defer testing.allocator.free(original);
+    for (0..3000) |round| {
+        @memcpy(bytes, original);
+        if (round < catalog.len * 2) {
+            catalog[round / 2] = if (round % 2 == 0) catalog[round / 2] +% 1 else 0xff;
+        } else for (0..r.intRangeAtMost(usize, 1, 3)) |_| {
+            catalog[r.uintLessThan(usize, catalog.len)] = if (r.boolean()) r.int(u8) else r.uintAtMost(u8, 8);
+        }
+        // A table with billions of equal rows is allowed, but takes too long here.
+        h.hash = hashOf(h.block, catalog);
+        for (0..2) |i| h.write(bytes[i * block_size ..][0..block_size]);
+        try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = bytes });
+        var failing: LimitedAllocator = .{ .backing = testing.allocator };
+        if (p.run(failing.allocator(), 1, small_query)) |got| testing.allocator.free(got) else |e| switch (e) {
+            error.Sql, error.OutOfMemory => {},
+            else => return e,
+        }
+    }
+}
+
+/// Refuses large blocks.
+const LimitedAllocator = struct {
+    backing: Allocator,
+
+    fn allocator(l: *LimitedAllocator) Allocator {
+        return .{ .ptr = l, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn of(p: *anyopaque) Allocator {
+        return @as(*LimitedAllocator, @ptrCast(@alignCast(p))).backing;
+    }
+
+    fn alloc(p: *anyopaque, len: usize, a: std.mem.Alignment, ret: usize) ?[*]u8 {
+        return if (len > 1 << 24) null else of(p).rawAlloc(len, a, ret);
+    }
+
+    fn resize(p: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ret: usize) bool {
+        return len <= 1 << 24 and of(p).rawResize(m, a, len, ret);
+    }
+
+    fn remap(p: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        return if (len > 1 << 24) null else of(p).rawRemap(m, a, len, ret);
+    }
+
+    fn free(p: *anyopaque, m: []u8, a: std.mem.Alignment, ret: usize) void {
+        of(p).rawFree(m, a, ret);
+    }
+};
+
+test "running out of memory leaves a database as it was" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: Allocator) !void {
+            var p: Place = .{ .dir = testing.tmpDir(.{}) };
+            defer p.dir.cleanup();
+            errdefer |e| if (e == error.OutOfMemory) {
+                // Whatever is there can be read.
+                testing.allocator.free(p.run(testing.allocator, 1, "SHOW TABLES") catch @panic("the file is damaged"));
+            };
+            testing.allocator.free(try p.run(gpa, 1, "CREATE TABLE t (a BIGINT, s VARCHAR); INSERT INTO t VALUES (1, 'one'), (2, NULL)"));
+            testing.allocator.free(try p.run(gpa, 1, "UPDATE t SET s = 'two' WHERE a = 2; SELECT * FROM t"));
+        }
+    }.f, .{});
+}
+
+test "what cannot be opened is refused" {
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    var db: Database = .{ .gpa = testing.allocator, .io = testing.io };
+    defer db.deinit();
+    try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = "SELECT 1" });
+    try testing.expectError(error.Sql, db.attach(p.path(), null, false));
+    try testing.expect(std.mem.endsWith(u8, db.diag.message, "is not a pintaildb database, or its beginning is damaged"));
+    var block: [2 * block_size]u8 = @splat(0);
+    for (0..2) |i| {
+        const to = block[i * block_size ..][0..block_size];
+        (Header{ .generation = 1, .block = 2, .size = 4, .hash = 0 }).write(to);
+        to[8] = version + 1;
+        std.mem.writeInt(u64, to[48..56], std.hash.Wyhash.hash(0, to[0..48]), .little);
+    }
+    try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = &block });
+    try testing.expectError(error.Sql, db.attach(p.path(), null, false));
+    try testing.expect(std.mem.indexOf(u8, db.diag.message, "another version") != null);
+    try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = "" });
+    try db.attach(p.path(), null, false);
+    try testing.expectError(error.Sql, db.attach(p.path(), "y", false));
+    try testing.expect(std.mem.endsWith(u8, db.diag.message, "is in use"));
+    try testing.expectError(error.Sql, db.attach("nothing/there.db", null, true));
+}

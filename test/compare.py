@@ -586,12 +586,17 @@ def main():
     p.add_argument("--binary", default=str(ROOT / "zig-out/bin/pintaildb"))
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--refused", action="store_true", help="show what is refused")
+    p.add_argument("--stored", action="store_true", help="read the tables from a database file")
     a = p.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         load = make_data(pathlib.Path(folder), a.seed)
         con = duckdb.connect()
         con.execute(load)
         maker = Maker(a.seed)
+        if a.stored:
+            stored = f"{folder}/stored.db"
+            subprocess.run([a.binary, "--database", stored, "-c", load], check=True)
+            load = f"ATTACH '{stored}' AS stored (READ_ONLY); USE stored; "
         jobs, too_large = [], 0
         for query in FIXED + [maker.select() for _ in range(a.random)] + [maker.nested() for _ in range(a.random)]:
             # Random joins can multiply rows without end.

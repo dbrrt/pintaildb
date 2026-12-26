@@ -1433,11 +1433,12 @@ const Output = struct {
                         inline fn of(c: @This(), row: [*]const u64) ?i64 {
                             if (row[c.count] == 0) return null;
                             const sum: f64 = switch (same) {
-                                .sum64 => @as(f64, @floatFromInt(@as(i64, @bitCast(row[c.at])))) / c.unit,
-                                .sum128 => @as(f64, @floatFromInt(sum128(@constCast(row), c.at).*)) / c.unit,
+                                .sum64 => @floatFromInt(@as(i64, @bitCast(row[c.at]))),
+                                .sum128 => @floatFromInt(sum128(@constCast(row), c.at).*),
                                 else => @bitCast(row[c.at]),
                             };
-                            return @bitCast(sum / @as(f64, @floatFromInt(row[c.count])) + 0.0);
+                            const n: f64 = @floatFromInt(row[c.count]);
+                            return @bitCast(sum / (if (same == .sum_double) n else c.unit * n) + 0.0);
                         }
                     }{ .at = state.at, .count = count, .unit = unit }),
                     else => unreachable,
@@ -1522,12 +1523,13 @@ const Output = struct {
             else => .{ .integer = @as(i64, @bitCast(row[state.at])) },
         };
         if (a.func != .avg) return value;
-        const sum = switch (value) {
-            .integer => |v| @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(table.pow10(a.scale))),
-            .double => |v| v,
+        const n: f64 = @floatFromInt(count);
+        return .{ .double = switch (value) {
+            // One division, so that the average of equal numbers is that number.
+            .integer => |v| @as(f64, @floatFromInt(v)) / (@as(f64, @floatFromInt(table.pow10(a.scale))) * n),
+            .double => |v| v / n,
             .null => unreachable,
-        };
-        return .{ .double = sum / @as(f64, @floatFromInt(count)) };
+        } };
     }
 
     fn before(o: *const Output, a: [*]const u64, b: [*]const u64) bool {

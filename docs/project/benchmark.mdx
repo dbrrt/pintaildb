@@ -14,6 +14,21 @@ pintaildb 1ec4a38 against DuckDB 2.0.1, on TPC-H data (scale factor 1, 6 million
 
 pintaildb is not yet faster on all 99 queries of TPC-DS. In a provisional run of 7e1069b on a laptop in use (scale factor 1, 8 threads), it was clearly faster in 84 of them, 12 were too close to call, and it was slower in 3: Q95 (1.64 times the time of DuckDB), Q97 (1.39) and Q64 (1.14). In the geometric mean it took 0.46 of the time of DuckDB. To run it yourself: `uv run bench/run.py --suite tpcds`.
 
+## Database files
+
+TPC-H at scale factor 1 in a file, on the same laptop in use, 8 threads, with files that the system had in memory. Medians in milliseconds. To run it yourself: `uv run bench/store.py`.
+
+| Measured | pintaildb | DuckDB | pintaildb / DuckDB |
+| --- | ---: | ---: | ---: |
+| Load the CSV into a file | 1986 | 12290 | 0.16 |
+| Open, and count the rows of a table | 2.9 | 20.7 | 0.14 |
+| Open, and find one order | 27.6 | 27.0 | 1.02 |
+| Open, and all 22 queries | 456 | 815 | 0.56 |
+| One of 50 small commits | 1.77 | 1.90 | 0.93 |
+| Size, MB | 651 | 293 | 2.23 |
+
+pintaildb does not compress its files yet, so they are more than twice as large.
+
 ## All 22 TPC-H queries
 
 The queries are unchanged and use all 8 tables.
@@ -95,7 +110,7 @@ The queries are unchanged and use all 8 tables.
 - Both programs load the same CSV files, for the six queries only 9 of the 16 `lineitem` columns, and run the same SQL. The script stops if any result differs.
 - A time covers parsing, planning, running and handing over the result. Memory is the peak of the whole script.
 - The two programs take turns, so that a busy moment does not hit only one of them.
-- Everything is in memory. The numbers say nothing about storage on disk, which pintaildb does not have yet, or about data that does not fit in memory.
+- Everything is in memory. The numbers say nothing about data that does not fit there.
 - TPC-H is one benchmark, with short strings and evenly spread data. Other data and queries can give other results.
 
 ## Run it yourself

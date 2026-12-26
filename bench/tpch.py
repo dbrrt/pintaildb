@@ -9,7 +9,7 @@ DuckDB.
 
 Rows that ORDER BY leaves in any order are compared in any order.
 """
-import argparse, concurrent.futures, csv, io, math, pathlib, subprocess, sys
+import argparse, concurrent.futures, csv, io, math, pathlib, subprocess, sys, tempfile
 import duckdb
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -77,6 +77,7 @@ def main():
     p.add_argument("--threads", type=int, nargs="+", default=[1, 8])
     p.add_argument("--jobs", type=int, default=4, help="queries to check at the same time")
     p.add_argument("--only", nargs="*")
+    p.add_argument("--stored", action="store_true", help="read the tables from a database file")
     p.add_argument("--generate", action="store_true", help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.generate:
@@ -85,6 +86,10 @@ def main():
     load = (data / "load.sql").read_text()
     con = duckdb.connect()
     con.execute(load)
+    folder = tempfile.TemporaryDirectory()
+    stored = f"{folder.name}/stored.db"
+    if a.stored:
+        subprocess.run([a.binary, "--database", stored, data / "load.sql"], check=True)
     jobs = []
     tables = [t for t, in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()]
     for name, query in queries(a.suite).items():
@@ -93,6 +98,9 @@ def main():
         expected = con.execute(query).fetchall()
         used = "".join(s + ";\n" for s in load.split(";\n") if s and any(f" {t} " in s and t in query for t in tables))
         script = data / f"{name}.sql"
+        if a.stored:
+            script = pathlib.Path(folder.name) / f"{name}.sql"
+            used = f"ATTACH '{stored}' AS stored (READ_ONLY); USE stored;\n"
         script.write_text(used + query + ";")
         jobs += [(name, threads, script, expected) for threads in a.threads]
 

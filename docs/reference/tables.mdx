@@ -1,7 +1,7 @@
 ---
 title: Create and load tables
 sidebarTitle: Tables and CSV
-description: CREATE TABLE, COPY, INSERT, UPDATE and DELETE.
+description: CREATE TABLE, COPY, INSERT, UPDATE, DELETE and database files.
 icon: table
 ---
 
@@ -77,3 +77,23 @@ COPY (SELECT city, sum(sold) AS sold FROM sales GROUP BY city) TO 'cities.csv' (
 ```
 
 This writes a header, unless you say `HEADER false`. `NULL` becomes an empty field, and an empty string becomes `""`. The file appears when it is complete, and replaces one of the same name.
+
+## Database files
+
+Tables are in memory, unless you create them in a database file:
+
+```sql
+ATTACH 'shop.db';
+CREATE TABLE shop.sales AS SELECT * FROM 'sales.csv';
+SELECT count(*) FROM shop.sales;
+```
+
+`ATTACH` makes the file if there is none. The database is called like the file, or as you say with `ATTACH 'shop.db' AS s`. After `USE shop`, names without a database mean this one, and `memory.sales` is a table in memory. `SHOW DATABASES` lists what is open, and `DETACH shop` closes it. The command line does the first two steps with `--database shop.db`.
+
+A statement has written everything to disk when it ends. If it fails, or if the computer stops in the middle, the file has nothing of it. There are no transactions over several statements yet. Many small changes are slow for this reason: put many rows in one `INSERT`, or load them with `COPY`.
+
+Opening a file reads only the list of its tables. Columns are read when a query needs them, and then stay in memory.
+
+One process can have a file open for writing. Several can read it, with `ATTACH 'shop.db' (READ_ONLY)`.
+
+The file format is young. It has a version number, and a file of another version is refused.

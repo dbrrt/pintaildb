@@ -12,6 +12,7 @@ pintaildb [options] -c "<sql>"
 | Option | What it does |
 | --- | --- |
 | `-c "<sql>"` | Runs this text in place of a file |
+| `--database F` | Opens the [database file](/reference/tables#database-files) F, or makes it, and uses it for all names |
 | `--threads N` | Threads for loading and for queries. The default is all |
 | `--repeat N` | Runs every `SELECT` N times and prints the last result |
 | `--profile` | Prints the steps of every `SELECT` to stderr, with their rows and milliseconds |

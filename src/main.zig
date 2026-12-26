@@ -5,6 +5,7 @@ const usage =
     \\usage: pintaildb [options] <file.sql>
     \\       pintaildb [options] -c "<sql>"
     \\
+    \\  --database F  open the database file F, or make it, and use it
     \\  --threads N   threads for a query (default: all)
     \\  --repeat N    run every SELECT N times and print the last result
     \\  --profile     print the steps of every SELECT, with rows and milliseconds, to stderr
@@ -19,6 +20,7 @@ pub fn main(init: std.process.Init) !u8 {
     var timer = false;
     var profile = false;
     var text: ?[]const u8 = null;
+    var path: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -32,6 +34,9 @@ pub fn main(init: std.process.Init) !u8 {
             const n = std.fmt.parseInt(usize, args[i], 10) catch 0;
             if (n == 0) return fail("{s} needs a number above 0", .{arg});
             if (arg[2] == 't') threads = n else repeat = n;
+        } else if (more and std.mem.eql(u8, arg, "--database")) {
+            i += 1;
+            path = args[i];
         } else if (more and std.mem.eql(u8, arg, "-c")) {
             i += 1;
             text = args[i];
@@ -46,12 +51,18 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     var db: pintaildb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = threads, .profile = profile };
     defer db.deinit();
+    if (path) |p| open(&db, p) catch |e| return fail("{s}", .{if (e == error.Sql) db.diag.message else @errorName(e)});
     script(&db, init.io, text.?, repeat, timer, &stdout.interface) catch |e| {
         try stdout.interface.flush();
         return fail("{s}", .{if (e == error.Sql) db.diag.message else @errorName(e)});
     };
     try stdout.interface.flush();
     return 0;
+}
+
+fn open(db: *pintaildb.Database, path: []const u8) !void {
+    try db.attach(path, null, false);
+    try db.use(db.stores.items[0].name);
 }
 
 fn script(db: *pintaildb.Database, io: std.Io, text: []const u8, repeat: usize, timer: bool, out: *std.Io.Writer) !void {

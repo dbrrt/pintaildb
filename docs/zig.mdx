@@ -64,6 +64,8 @@ fn run(db: *pintaildb.Database, arena: std.mem.Allocator, out: *std.Io.Writer) !
 | Name | What it does |
 | --- | --- |
 | `Database` | Holds the tables. Set `gpa`, `io` and `threads`, which is 1 by default |
+| `db.attach(path, name, read_only)` | Opens a database file, or makes it. Without a name, it is called like the file |
+| `db.use(name)` | Names without a database mean this one from now on |
 | `db.allocator()` | Your `gpa`, but large blocks are used again. An arena on it makes repeated queries faster |
 | `db.parser(arena, text)` | Starts reading SQL text |
 | `parser.next()` | The next statement, or `null` at the end |
@@ -71,7 +73,7 @@ fn run(db: *pintaildb.Database, arena: std.mem.Allocator, out: *std.Io.Writer) !
 | `result.writeCsv(writer)` | Writes the column names and the rows as CSV |
 | `result.table` | The same data as columns in memory. [How values are stored](/project/internals#values) says how to read them |
 | `db.diag.message` | What went wrong, after `error.Sql` |
-| `db.deinit()` | Frees the tables and ends the threads |
+| `db.deinit()` | Frees the tables, closes database files and ends the threads. All changes are in the files already |
 
 <Warning>
   A result is valid until you free its arena or change a table. Its strings can belong to a table and are not copied.
