@@ -514,6 +514,36 @@ pub fn getBit(bits: []const u64, i: usize) bool {
     return bits[i / 64] >> @intCast(i % 64) & 1 != 0;
 }
 
+/// Clears the bits from `at` on where `valid` has none, or all `n` of them.
+pub fn clearBits(bits: []u64, at: usize, n: usize, valid: ?[]const u64) void {
+    var i: usize = 0;
+    while (i < n) : (i += 64) {
+        var missing: u64 = if (valid) |v| ~v[i / 64] else std.math.maxInt(u64);
+        if (n - i < 64) missing &= (@as(u64, 1) << @intCast(n - i)) - 1;
+        if (missing == 0) continue;
+        const shift: u6 = @intCast(at % 64);
+        bits[(at + i) / 64] &= ~(missing << shift);
+        if (shift > 0 and missing >> @intCast(64 - @as(u7, shift)) != 0) bits[(at + i) / 64 + 1] &= ~(missing >> @intCast(64 - @as(u7, shift)));
+    }
+}
+
+test clearBits {
+    var random: std.Random.DefaultPrng = .init(1);
+    const r = random.random();
+    for (0..500) |_| {
+        var valid: [4]u64 = undefined;
+        for (&valid) |*v| v.* = r.int(u64) | r.int(u64);
+        const n = r.uintAtMost(usize, 256);
+        const at = r.uintAtMost(usize, 200);
+        var bits: [8]u64 = @splat(std.math.maxInt(u64));
+        clearBits(&bits, at, n, &valid);
+        for (0..512) |i| {
+            const inside = i >= at and i < at + n;
+            try std.testing.expectEqual(!inside or getBit(&valid, i - at), getBit(&bits, i));
+        }
+    }
+}
+
 pub fn clearBit(bits: []u64, i: usize) void {
     bits[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
 }

@@ -558,6 +558,21 @@ test "conditions and columns of subqueries" {
     try expectQuery("SELECT count(*) AS c FROM (SELECT n FROM t LIMIT 0) x WHERE n = 1", "c\n0\n");
 }
 
+test "text that is made from the codes of a column" {
+    try expectQuery("SELECT x.a FROM (SELECT concat('p', k) AS a FROM t) x ORDER BY a LIMIT 1", "a\npa\n");
+    try expectQuery("SELECT a, z FROM (SELECT concat('p', k) AS a, 0 AS z FROM t UNION ALL SELECT concat('q', k), 1 FROM t) x WHERE z = 1 ORDER BY a LIMIT 1", "a,z\nqa,1\n");
+}
+
+test "outer joins that lose their partners" {
+    const join = "SELECT x.n, y.n AS m FROM (SELECT n FROM t WHERE n < 3) x {s} JOIN (SELECT n FROM t WHERE n > 1) y ON x.n = y.n {s} ORDER BY 1, 2";
+    try expectQuery(std.fmt.comptimePrint(join, .{ "LEFT", "WHERE y.n > 0" }), "n,m\n2,2\n");
+    try expectQuery(std.fmt.comptimePrint(join, .{ "LEFT", "WHERE y.n IS NULL" }), "n,m\n1,NULL\n");
+    try expectQuery(std.fmt.comptimePrint(join, .{ "FULL", "WHERE x.n > 0" }), "n,m\n1,NULL\n2,2\n");
+    try expectQuery(std.fmt.comptimePrint(join, .{ "FULL", "WHERE y.n > 0" }), "n,m\n2,2\nNULL,3\n");
+    try expectQuery(std.fmt.comptimePrint(join, .{ "FULL", "WHERE x.n > 0 OR y.n > 0" }), "n,m\n1,NULL\n2,2\nNULL,3\n");
+    try expectQuery("SELECT x.n FROM (SELECT n FROM t) x LEFT JOIN (SELECT n FROM t WHERE n > 1) y ON x.n = y.n WHERE y.n IS NULL", "n\n1\n");
+}
+
 test "damaged rows change nothing" {
     var db: Database = .{ .gpa = testing.allocator, .io = testing.io };
     defer db.deinit();

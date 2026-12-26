@@ -139,7 +139,7 @@ pub const Engine = struct {
         const new = try e.arena.create(Table);
         new.* = .{ .name = "", .columns = &.{}, .rows = 0 };
         if (values.len == 0) return .{ .ids = ids, .new = new };
-        return .{ .ids = ids, .new = try e.convert(try b.collect(nodes, names), types, names, 0) };
+        return .{ .ids = ids, .new = try e.convert(try b.collect(nodes, names), types, names) };
     }
 
     fn readFile(e: *Engine, item: *const sql.From) Error!*const Table {
@@ -212,24 +212,19 @@ pub const Engine = struct {
             to.* = c.type;
             name.* = c.name;
         }
-        return e.convert(t, types, names, 0);
+        return e.convert(t, types, names);
     }
 
-    /// `first` is added to the codes of strings.
-    fn convert(e: *Engine, t: *const Table, types: []const Type, names: []const []const u8, first: usize) Error!*const Table {
+    /// Gives the columns other types and names.
+    fn convert(e: *Engine, t: *const Table, types: []const Type, names: []const []const u8) Error!*const Table {
         const same = for (t.columns, types) |c, to| {
-            if (!std.meta.eql(c.type, to) or (first > 0 and to.kind == .varchar)) break false;
+            if (!std.meta.eql(c.type, to)) break false;
         } else true;
         if (same) return e.rename(t, names);
         const b = try e.blockOf(t);
         const nodes = try e.arena.alloc(NodeIndex, types.len);
         for (nodes, types, t.columns, 0..) |*node, to, c, i| {
             node.* = if (allNull(c, t.rows)) try b.nullNode(to) else try b.cast(try b.columnNode(0, i), to);
-            const n = b.at(node.*);
-            if (first == 0 or n.type.kind != .varchar or n.op == .null) continue;
-            const codes = try e.arena.alloc(i32, n.strings.?.items.len);
-            for (codes, first..) |*code, k| code.* = @intCast(k);
-            node.* = try b.add(.{ .type = n.type, .op = .{ .map = .{ .arg = node.*, .codes = codes } }, .min = @intCast(first), .max = @intCast(first + codes.len - 1), .nullable = n.nullable, .strings = n.strings });
         }
         return b.collect(nodes, names);
     }
@@ -257,39 +252,17 @@ pub const Engine = struct {
             name.* = l.name;
             t.* = if (allNull(l, left.rows)) (if (allNull(r, right.rows) and left.rows > 0) l.type else r.type) else if (allNull(r, right.rows)) l.type else try e.common(l.type, r.type);
         }
-        const rows = left.rows + right.rows;
-        const a = try e.convert(left, types, names, 0);
-        const result = try arena.create(Table);
-        result.* = .{ .name = "", .columns = try arena.alloc(table.Column, types.len), .rows = rows };
-        for (result.columns, types, 0..) |*c, t, i| {
-            c.* = a.columns[i];
-            // The strings of the right side come after those of the left.
-            const first = if (t.kind == .varchar) c.strings.?.items.len else 0;
-            const one: Table = .{ .name = "", .columns = right.columns[i .. i + 1], .rows = right.rows };
-            const other = (try e.convert(&one, types[i .. i + 1], names[i .. i + 1], first)).columns[0];
-            if (t.kind == .varchar) {
-                const strings = try arena.create(Strings);
-                const equal = try arena.create(table.Equal);
-                equal.* = .unknown;
-                strings.* = .{ .items = try std.mem.concat(arena, []const u8, &.{ c.strings.?.items, other.strings.?.items }), .repeats = equal, .temporary = true };
-                c.strings = strings;
-            }
-            if (rows == 0) continue;
-            c.min = if (left.rows == 0) other.min else if (right.rows == 0) c.min else @min(c.min, other.min);
-            c.max = if (left.rows == 0) other.max else if (right.rows == 0) c.max else @max(c.max, other.max);
-            const values: table.Values = try .alloc(arena, rows, c.min, c.max);
-            if (left.rows > 0) values.copyFrom(0, c.values);
-            if (right.rows > 0) values.copyFrom(left.rows, other.values);
-            const nullable = (left.rows > 0 and c.valid != null) or (right.rows > 0 and other.valid != null);
-            if (nullable) {
-                const bits = try arena.alloc(u64, table.bitWords(rows));
-                @memset(bits, std.math.maxInt(u64));
-                if (left.rows > 0) if (c.valid) |v| for (0..left.rows) |k| if (!table.getBit(v, k)) table.clearBit(bits, k);
-                if (right.rows > 0) if (other.valid) |v| for (0..right.rows) |k| if (!table.getBit(v, k)) table.clearBit(bits, left.rows + k);
-                c.valid = bits;
-            } else c.valid = null;
-            c.values = values;
+        const parts = [2]*const Table{ try e.convert(left, types, names), try e.convert(right, types, names) };
+        const columns = try arena.alloc([]const ?table.Column, types.len);
+        for (columns, 0..) |*c, i| {
+            const both = try arena.alloc(?table.Column, 2);
+            for (both, parts) |*to, part| to.* = part.columns[i];
+            c.* = both;
         }
+        const since = e.start();
+        const result = try stack(e, &parts, columns, false);
+        for (result.columns, names) |*c, name| c.name = name;
+        e.note(since, "{d} and {d} rows below each other", .{ left.rows, right.rows });
         return result;
     }
 
@@ -458,7 +431,7 @@ pub const Engine = struct {
         e.twins = .empty;
         const t = try e.query(q, scope, null);
         if (t.columns.len != types.len) return e.diag.fail("both sides need the same number of columns", .{});
-        return e.convert(t, types, names, 0);
+        return e.convert(t, types, names);
     }
 
     fn rename(e: *Engine, t: *const Table, names: []const []const u8) Error!*const Table {
@@ -3015,7 +2988,7 @@ const Block = struct {
             name.* = "";
             to.* = if (b.at(outer).type.kind == .double and isNumber(column.type)) .{ .kind = .double } else column.type;
         }
-        t = try distinct(b.e, try b.e.convert(t, types, no_names, 0));
+        t = try distinct(b.e, try b.e.convert(t, types, no_names));
 
         const last = outers.len - 1;
         const absent_known = in == null or t.columns[last].valid == null;
@@ -3530,6 +3503,23 @@ const Block = struct {
         return set;
     }
 
+    /// `a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL` keeps the rows of `a` that find nothing, if
+    /// nobody reads `b`.
+    fn keepUnmatched(b: *Block, c: usize, needs: Set, children: []const usize) void {
+        const child = &b.relations.items[c];
+        if (child.kind != .left or child.children.items.len > 0 or needs & single(c) != 0) return;
+        for (children) |other| if (other != c and b.joinUses(other) & single(c) != 0) return;
+        var found: ?usize = null;
+        for (b.conjuncts.items, 0..) |x, i| {
+            if (b.uses(x) & single(c) == 0) continue;
+            const n = b.at(x);
+            if (found != null or n.op != .is_null or std.mem.indexOfScalar(NodeIndex, child.inner_keys.items, n.op.is_null) == null) return;
+            found = i;
+        }
+        _ = b.conjuncts.orderedRemove(found orelse return);
+        child.kind = .anti;
+    }
+
     const Joined = struct { child: usize, table: *const run.JoinTable, share: f64 };
 
     /// A key that must be in a join table, or the row would find no partner later anyway.
@@ -3678,6 +3668,7 @@ const Block = struct {
         // The others are scanned as always, to be joined with these rows.
         const source = if (root == 0) b.settled else null;
         const source_rows = if (source) |t| t.rows else r.table.rows;
+        if (r.kind == .inner) for (r.children.items) |c| b.keepUnmatched(c, needs, r.children.items);
         const joins = try arena.alloc(Joined, r.children.items.len);
         // Small ones first. What they keep can make the large ones smaller.
         std.mem.sort(usize, r.children.items, b, struct {
@@ -3875,16 +3866,37 @@ const Block = struct {
         for (infos, nodes, names) |*info, node, name| info.* = .{ .name = name, .type = b.at(node).type, .strings = b.at(node).strings };
 
         // Columns of one table without conditions are there already.
-        if (b.settled == null and b.relations.items.len == 1 and b.conjuncts.items.len == 0) view: {
+        if (b.settled == null and b.relations.items.len == 1 and b.conjuncts.items.len == 0) {
             const t = b.relations.items[0].table;
-            const columns = try arena.alloc(table.Column, nodes.len);
-            for (columns, nodes, names) |*c, node, name| {
-                if (b.at(node).op != .column) break :view;
-                c.* = t.columns[b.at(node).op.column.index];
-                c.name = name;
-            }
             const view = try arena.create(Table);
-            view.* = .{ .name = "", .columns = columns, .rows = t.rows };
+            view.* = .{ .name = "", .columns = try arena.alloc(table.Column, nodes.len), .rows = t.rows };
+            var rest: std.ArrayList(NodeIndex) = .empty;
+            var places: std.ArrayList(usize) = .empty;
+            for (view.columns, nodes, infos, 0..) |*c, node, info, i| switch (b.at(node).op) {
+                .column => |x| {
+                    c.* = t.columns[x.index];
+                    c.name = info.name;
+                    // The same codes can stand for other text, after a function.
+                    c.strings = info.strings;
+                },
+                .constant => |v| {
+                    c.* = .{ .name = info.name, .type = info.type, .strings = info.strings, .min = v, .max = v };
+                    c.values = try .alloc(arena, t.rows, v, v);
+                    switch (c.values) {
+                        inline else => |items| @memset(items, @intCast(v)),
+                    }
+                },
+                else => {
+                    try rest.append(arena, node);
+                    try places.append(arena, i);
+                },
+            };
+            if (rest.items.len == 0) return view;
+            const own = try arena.alloc(run.ColumnInfo, rest.items.len);
+            for (own, places.items) |*to, i| to.* = infos[i];
+            const workers = try b.runTree(try b.arrange(), .{ .collect = rest.items }, single(0), &.{});
+            defer run.free(workers);
+            for ((try b.tableOf(workers, own)).columns, places.items) |c, i| view.columns[i] = c;
             return view;
         }
         var needs: Set = 0;
@@ -4613,7 +4625,7 @@ fn groupSets(e: *Engine, block: *Block, g: *Grouping) Error!*const Table {
         const last = if (nodes.len > 0) try b.collect(nodes, names) else t;
         for (columns[keys..], 0..) |c, k| c[i] = last.columns[k];
     }
-    return stack(e, parts, columns);
+    return stack(e, parts, columns, true);
 }
 
 fn itemOf(arena: Allocator, items: *std.ArrayList(Grouping.Item), item: Grouping.Item) Allocator.Error!usize {
@@ -4622,60 +4634,59 @@ fn itemOf(arena: Allocator, items: *std.ArrayList(Grouping.Item), item: Grouping
     return items.items.len - 1;
 }
 
-/// Puts tables below each other, and adds a column with the number of the table. `columns` has for
+/// Puts tables below each other, and may add a column with the number of the table. `columns` has for
 /// each column its values in every table, or null if all of them are NULL.
-fn stack(e: *Engine, parts: []const *const Table, columns: []const []const ?table.Column) Error!*const Table {
+fn stack(e: *Engine, parts: []const *const Table, columns: []const []const ?table.Column, numbered: bool) Error!*Table {
     const arena = e.arena;
     const result = try arena.create(Table);
     var rows: usize = 0;
     for (parts) |p| rows += p.rows;
     if (rows >= vector.absent) return error.OutOfMemory;
-    result.* = .{ .name = "", .columns = try arena.alloc(table.Column, columns.len + 1), .rows = rows };
-    const numbers = &result.columns[columns.len];
-    numbers.* = .{ .name = "", .type = .{ .kind = .bigint }, .max = @intCast(parts.len -| 1) };
-    numbers.values = try .alloc(arena, rows, 0, numbers.max);
-    switch (numbers.values) {
-        inline else => |items| {
-            var start: usize = 0;
-            for (parts, 0..) |p, i| {
-                @memset(items[start..][0..p.rows], @intCast(i));
-                start += p.rows;
-            }
-        },
+    result.* = .{ .name = "", .columns = try arena.alloc(table.Column, columns.len + @intFromBool(numbered)), .rows = rows };
+    if (numbered) {
+        const numbers = &result.columns[columns.len];
+        numbers.* = .{ .name = "", .type = .{ .kind = .bigint }, .max = @intCast(parts.len -| 1) };
+        numbers.values = try .alloc(arena, rows, 0, numbers.max);
+        switch (numbers.values) {
+            inline else => |items| {
+                var start: usize = 0;
+                for (parts, 0..) |p, i| {
+                    @memset(items[start..][0..p.rows], @intCast(i));
+                    start += p.rows;
+                }
+            },
+        }
     }
+    // One column of some rows of one table.
     const Job = struct {
-        parts: []const *const Table,
-        from: []const ?table.Column,
-        to: *table.Column,
-        /// What is added to the codes of strings of each part.
-        offsets: []const i64,
-        valid: ?[]u64,
+        from: ?table.Column,
+        to: *const table.Column,
+        /// What is added to the codes of strings.
+        offset: i64,
+        first: usize,
+        start: usize,
+        n: usize,
+
+        const size = 1 << 17;
 
         fn work(j: *@This()) void {
             switch (j.to.values) {
                 inline else => |items| {
-                    var start: usize = 0;
-                    for (j.parts, j.from, j.offsets) |p, from, offset| {
-                        const own = items[start..][0..p.rows];
-                        if (p.rows > 0) if (from) |c| {
-                            switch (c.values) {
-                                inline else => |values| for (own, values[0..p.rows]) |*to, v| {
-                                    to.* = @intCast(v + offset);
-                                },
-                            }
-                            if (c.valid) |bits| for (0..p.rows) |i| if (!table.getBit(bits, i)) table.clearBit(j.valid.?, start + i);
-                        } else {
-                            @memset(own, @intCast(j.to.min));
-                            for (start..start + p.rows) |i| table.clearBit(j.valid.?, i);
-                        };
-                        start += p.rows;
+                    const own = items[j.start..][0..j.n];
+                    const c = j.from orelse return @memset(own, @intCast(j.to.min));
+                    switch (c.values) {
+                        inline else => |values| {
+                            const source = values[j.first..][0..j.n];
+                            if (@TypeOf(values) == @TypeOf(items) and j.offset == 0) return @memcpy(own, source);
+                            for (own, source) |*to, v| to.* = @intCast(v + j.offset);
+                        },
                     }
                 },
             }
         }
     };
-    const jobs = try arena.alloc(Job, columns.len);
-    for (jobs, columns, result.columns[0..columns.len]) |*job, from, *to| {
+    var jobs: std.ArrayList(Job) = .empty;
+    for (columns, result.columns[0..columns.len]) |from, *to| {
         const offsets = try arena.alloc(i64, parts.len);
         @memset(offsets, 0);
         const first = for (from) |c| {
@@ -4689,7 +4700,7 @@ fn stack(e: *Engine, parts: []const *const Table, columns: []const []const ?tabl
             var texts: std.ArrayList([]const u8) = .empty;
             for (from, offsets) |c, *offset| {
                 offset.* = @intCast(texts.items.len);
-                if (c) |x| try texts.appendSlice(arena, x.strings.?.items);
+                if (c) |x| if (x.strings) |strings| try texts.appendSlice(arena, strings.items);
             }
             const equal = try arena.create(table.Equal);
             equal.* = .unknown;
@@ -4716,12 +4727,24 @@ fn stack(e: *Engine, parts: []const *const Table, columns: []const []const ?tabl
         if (nullable) {
             const bits = try arena.alloc(u64, table.bitWords(rows));
             @memset(bits, std.math.maxInt(u64));
+            var start: usize = 0;
+            for (from, parts) |c, p| {
+                if (c == null) {
+                    table.clearBits(bits, start, p.rows, null);
+                } else if (c.?.valid) |valid| table.clearBits(bits, start, p.rows, valid);
+                start += p.rows;
+            }
             to.valid = bits;
-            job.valid = bits;
-        } else job.valid = null;
-        job.* = .{ .parts = parts, .from = from, .to = to, .offsets = offsets, .valid = job.valid };
+        }
+        var start: usize = 0;
+        for (from, parts, offsets) |c, p, offset| {
+            var done: usize = 0;
+            while (done < p.rows) : (done += Job.size)
+                try jobs.append(arena, .{ .from = c, .to = to, .offset = offset, .first = done, .start = start + done, .n = @min(Job.size, p.rows - done) });
+            start += p.rows;
+        }
     }
-    e.pool.parallel(Job, jobs, Job.work);
+    e.pool.parallel(Job, jobs.items, Job.work);
     return result;
 }
 

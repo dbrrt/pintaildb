@@ -3,6 +3,7 @@
 //! - Conditions on the result of a subquery are copied into it. If WITH is read in several places,
 //!   it gets the conditions of all of them, joined by OR. The originals stay where they are.
 //! - Columns that nobody reads are dropped.
+//! - An outer join becomes a smaller one if a condition drops the rows without a partner anyway.
 //! - Where repeated rows do not matter, a joined table of which nothing is read becomes EXISTS.
 //!
 //! Only conditions that cannot fail, and that are not true for NULL, are copied. That makes it right
@@ -331,6 +332,7 @@ const Rewriter = struct {
         const arena = r.arena;
         const plain = isPlain(q);
         const once = plain and (once_outside or q.distinct);
+        try r.fewerOuterJoins(q, scope);
         if (once) try r.partnersToExists(q, scope);
 
         var equalities: std.ArrayList([2]*const Expr) = .empty;
@@ -458,6 +460,78 @@ const Rewriter = struct {
         var list: std.ArrayList(*const Expr) = .empty;
         try plan.conjunctsOf(r.arena, on, &list);
         for (list.items) |c| if (c.* == .binary and c.binary.op == .eq) try equalities.append(r.arena, .{ c.binary.left, c.binary.right });
+    }
+
+    /// `a LEFT JOIN b ON ... WHERE b.x = 1` is an inner join.
+    fn fewerOuterJoins(r: *Rewriter, q: *Select, scope: ?*Cte) Error!void {
+        const any = for (q.from) |item| {
+            if (item.* == .join) break true;
+        } else false;
+        if (!any) return;
+        const leaves = try r.leavesOf(q, scope) orelse return;
+        // Each new inner join has conditions that can change the next one.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var conditions: std.ArrayList(*const Expr) = .empty;
+            var others: std.ArrayList([2]*const Expr) = .empty;
+            if (q.where) |w| try plan.conjunctsOf(r.arena, w, &conditions);
+            for (q.from) |item| try r.joins(item, true, &conditions, &others);
+            var first: usize = 0;
+            for (q.from) |item| changed = shrink(@constCast(item), leaves, &first, conditions.items) or changed;
+        }
+    }
+
+    /// `first` is the position of the first table of `item`, and then of the one after it.
+    fn shrink(item: *From, leaves: []const Leaf, first: *usize, conditions: []const *const Expr) bool {
+        if (item.* != .join) {
+            first.* += 1;
+            return false;
+        }
+        const j = &item.join;
+        const start = first.*;
+        var changed = shrink(@constCast(j.left), leaves, first, conditions);
+        const middle = first.*;
+        changed = shrink(@constCast(j.right), leaves, first, conditions) or changed;
+        const before = j.kind;
+        const has_left = needsRow(leaves, start, middle, conditions);
+        const has_right = needsRow(leaves, middle, first.*, conditions);
+        j.kind = switch (j.kind) {
+            .inner => .inner,
+            .left => if (has_right) .inner else .left,
+            .right => if (has_left) .inner else .right,
+            .full => if (has_left and has_right) .inner else if (has_left) .left else if (has_right) .right else .full,
+        };
+        return changed or j.kind != before;
+    }
+
+    /// Whether some condition is never true if all columns of these tables are NULL.
+    fn needsRow(leaves: []const Leaf, start: usize, end: usize, conditions: []const *const Expr) bool {
+        for (conditions) |c| if (rejectsNull(leaves, start, end, c)) return true;
+        return false;
+    }
+
+    fn rejectsNull(leaves: []const Leaf, start: usize, end: usize, e: *const Expr) bool {
+        const Column = struct {
+            fn isIn(l: []const Leaf, from: usize, to: usize, x: *const Expr) bool {
+                if (x.* != .column) return false;
+                const place = resolve(l, x.column) orelse return false;
+                return place.leaf >= from and place.leaf < to;
+            }
+        };
+        return switch (e.*) {
+            .binary => |x| switch (x.op) {
+                .eq, .ne, .lt, .le, .gt, .ge => Column.isIn(leaves, start, end, x.left) or Column.isIn(leaves, start, end, x.right),
+                .@"and" => rejectsNull(leaves, start, end, x.left) or rejectsNull(leaves, start, end, x.right),
+                .@"or" => rejectsNull(leaves, start, end, x.left) and rejectsNull(leaves, start, end, x.right),
+                else => false,
+            },
+            .between => |x| Column.isIn(leaves, start, end, x.value),
+            .in_list => |x| Column.isIn(leaves, start, end, x.value),
+            .like => |x| Column.isIn(leaves, start, end, x.value),
+            .not => |x| x.* == .is_null and Column.isIn(leaves, start, end, x.is_null),
+            else => false,
+        };
     }
 
     /// `SELECT DISTINCT a.x FROM a, b WHERE a.k = b.k` only asks whether `b` has the key.
