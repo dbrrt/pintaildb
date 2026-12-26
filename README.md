@@ -33,35 +33,39 @@ Not yet: `NULL` in tables, `SELECT` without aggregates, joins, subqueries, quote
 
 ## Benchmark
 
-pintaildb against DuckDB 2.0.1, on 6 million rows of TPC-H `lineitem` (scale factor 1) in memory. Times are the median of 10 runs, with the fastest and slowest in brackets. For the last column, above 1x means pintaildb is faster.
+pintaildb 0d6f393 against DuckDB 2.0.1, on 6 million rows of TPC-H `lineitem` (scale factor 1) in memory. Lower is better. "Won" means that the whole 95% confidence interval is below 1, "open" that it is above.
 
-| Query | Threads | pintaildb, ms | DuckDB, ms | Speed against DuckDB |
-| --- | ---: | ---: | ---: | ---: |
-| TPC-H Q1: 8 aggregates, 4 groups | 1 | 468.3 (339.1 to 614.4) | 346.3 (243.9 to 684.9) | 0.74x |
-| TPC-H Q1: 8 aggregates, 4 groups | 8 | 94.9 (83.4 to 297.5) | 166.6 (143.3 to 235.3) | 1.75x |
-| TPC-H Q6: selective filter, 1 sum | 1 | 74.4 (44.0 to 106.8) | 58.3 (34.5 to 85.7) | 0.78x |
-| TPC-H Q6: selective filter, 1 sum | 8 | 17.3 (10.1 to 31.4) | 15.2 (11.4 to 39.6) | 0.88x |
-| Full scan: count, sum, min, max | 1 | 23.8 (20.4 to 29.7) | 24.2 (12.1 to 31.7) | 1.02x |
-| Full scan: count, sum, min, max | 8 | 7.5 (5.3 to 9.6) | 8.0 (5.6 to 16.3) | 1.07x |
-| Group by l_partkey | 1 | 1179.2 (704.0 to 1690.2) | 351.9 (239.1 to 601.8) | 0.30x |
-| Group by l_partkey | 8 | 916.1 (697.4 to 1234.0) | 308.4 (226.6 to 400.9) | 0.34x |
-| Group by l_orderkey | 1 | 3101.9 (1966.7 to 4370.7) | 292.8 (248.8 to 613.4) | 0.09x |
-| Group by l_orderkey | 8 | 2978.6 (2336.3 to 3308.5) | 99.1 (82.9 to 161.3) | 0.03x |
-| Load the CSV | 1 | 3863.3 (3858.7 to 3867.9) | 8182.4 (7230.9 to 9134.0) | 2.12x |
-| Load the CSV | 8 | 4359.8 (3928.7 to 4790.8) | 1728.0 (1620.2 to 1835.9) | 0.40x |
-
-pintaildb is ahead on Q1 with 8 threads, and far behind when a query makes many groups. Building the groups is slow, and with `ORDER BY ... LIMIT 10` it sorts all of them on one thread to return ten. It also reads CSV on one thread only.
+| Measured | Threads | pintaildb, ms | DuckDB, ms | pintaildb / DuckDB (95% interval) | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| TPC-H Q1: 8 aggregates, 4 groups | 1 | 77.0 | 231.9 | 0.33 (0.25 to 0.35) | won |
+| TPC-H Q1: 8 aggregates, 4 groups | 8 | 32.4 | 96.9 | 0.33 (0.31 to 0.38) | won |
+| TPC-H Q6: selective filter, 1 sum | 1 | 4.6 | 24.4 | 0.19 (0.16 to 0.20) | won |
+| TPC-H Q6: selective filter, 1 sum | 8 | 4.6 | 13.3 | 0.35 (0.34 to 0.36) | won |
+| Full scan: count, sum, min, max | 1 | 1.1 | 10.0 | 0.11 (0.09 to 0.13) | won |
+| Full scan: count, sum, min, max | 8 | 3.7 | 6.3 | 0.59 (0.51 to 0.63) | won |
+| Group by l_partkey | 1 | 39.3 | 171.5 | 0.23 (0.22 to 0.28) | won |
+| Group by l_partkey | 8 | 44.2 | 179.9 | 0.25 (0.23 to 0.28) | won |
+| Group by l_orderkey | 1 | 126.2 | 200.2 | 0.63 (0.56 to 0.70) | won |
+| Group by l_orderkey | 8 | 76.6 | 78.0 | 0.98 (0.88 to 1.17) | tie |
+| Group by l_partkey, l_shipdate | 1 | 367.0 | 771.1 | 0.48 (0.38 to 0.56) | won |
+| Group by l_partkey, l_shipdate | 8 | 228.4 | 286.7 | 0.80 (0.75 to 0.85) | won |
+| Load the CSV | 1 | 1003.9 | 2916.2 | 0.34 (0.28 to 0.37) | won |
+| Load the CSV | 8 | 463.6 | 1256.9 | 0.37 (0.34 to 0.43) | won |
+| Peak memory, MB | 1 | 373.5 | 1183.5 | 0.32 (0.27 to 0.33) | won |
+| Peak memory, MB | 8 | 399.2 | 983.5 | 0.41 (0.32 to 0.41) | won |
 
 How to read these numbers:
 
-- They were measured on 2026-12-26 on a laptop (Intel Core Ultra 7 165H, Linux) that was busy with other programs. The spread is wide, so treat anything between about 0.7x and 1.4x as a tie.
+- They are provisional. They were measured on 2026-12-26 on a laptop (Intel Core Ultra 7 165H, Linux) that was busy with other programs.
 - DuckDB does more work: it handles `NULL`, for example, which pintaildb does not support yet. Some of the lead may go when pintaildb catches up.
-- Both programs load the same CSV file and run the same SQL, and the script stops if any result differs. The CSV holds 9 of the 16 `lineitem` columns, and loading it was timed twice only.
+- These are six queries on one table. They say nothing about joins, storage on disk or anything else that pintaildb cannot do yet.
+- Both programs load the same CSV file, with 9 of the 16 `lineitem` columns, and run the same SQL. The script stops if any result differs. Memory is the peak of the whole script.
 
 To run it yourself, with [uv](https://docs.astral.sh/uv/) installed:
 
 ```sh
-uv run bench/run.py
+uv run bench/run.py                              # against DuckDB
+uv run bench/run.py --against path/to/pintaildb  # against another build
 ```
 
 ## Development
