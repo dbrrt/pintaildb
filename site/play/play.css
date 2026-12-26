@@ -1,0 +1,17 @@
+.play { padding: 2.5rem 0 3rem; }
+.play h1 { font-size: clamp(1.8rem, 4vw, 2.6rem); }
+.play .lead { margin-top: .8rem; }
+.status { margin-top: 1rem; color: var(--muted); }
+.samples { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1.2rem; }
+.play textarea {
+  display: block; width: 100%; min-height: 9rem; margin-top: 1rem; padding: 1rem 1.1rem;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--ink);
+  font: 14px/1.5 "Commit Mono", ui-monospace, monospace; resize: vertical;
+}
+.play .actions { justify-content: flex-start; }
+.play .actions button.button { cursor: pointer; font: inherit; }
+.out { margin-top: 1.2rem; overflow-x: auto; }
+.out table { margin-top: 0; }
+.out .fail { color: #9a2f2f; }
+@media (prefers-color-scheme: dark) { .out .fail { color: #f0a0a0; } }
+.play .time { margin-top: .6rem; color: var(--muted); font-size: 13px; }

@@ -6,7 +6,7 @@ icon: waves
 
 The engine stays pure Zig. DuckDB may run on the website, in tests and in benchmarks. It is not linked into scaupdb, and it is not needed to build or run the program.
 
-The browser shell uses DuckDB-Wasm 2.0.1, the same DuckDB version the benchmarks pin. GitHub Pages cannot send the headers that threads need, so the first shell uses the single-thread `base` bundle. Later waves can add threads only if the host can isolate the page.
+The browser shell uses DuckDB-Wasm 1.32.0, the current stable Wasm package. The native benchmarks still pin DuckDB 2.0.1. GitHub Pages cannot send the headers that threads need, so the first shell uses the single-thread bundle. Later waves can add threads only if the host can isolate the page.
 
 A wave is done when its exit check passes. Waves that change the engine also rerun the benchmark.
 
@@ -20,7 +20,7 @@ A wave is done when its exit check passes. Waves that change the engine also rer
 ## DuckDB in the browser
 
 5. Serve `site/play/`. Exit: `/play/` returns the shell page.
-6. Load DuckDB-Wasm 2.0.1 from a pinned jsDelivr bundle. Exit: the page reports that DuckDB is ready.
+6. Load DuckDB-Wasm 1.32.0 from a pinned jsDelivr bundle. Exit: the page reports that DuckDB is ready.
 7. Run `SELECT 42 AS answer`. Exit: the result is 42.
 8. Draw the result as a table. Exit: column names and cells are visible.
 9. Show a SQL error in the page. Exit: `SELECT * FROM missing` names the error.

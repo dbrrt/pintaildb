@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Playground — scaupdb</title>
+<meta name="description" content="Run DuckDB in the browser. The scaupdb engine stays out of this page until a later wave.">
+<link rel="canonical" href="https://dbrrt.github.io/scaupdb/play/">
+<link rel="icon" href="../logo.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="play.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="wrap topbar">
+    <a class="brand" href="../"><img src="../logo.svg" alt="" width="28" height="28">scaupdb</a>
+    <nav aria-label="Main">
+      <a href="../">Home</a>
+      <a href="../docs/">Docs</a>
+      <a href="./" aria-current="page">Playground</a>
+      <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="wrap play">
+  <h1>DuckDB in the browser</h1>
+  <p class="lead">This shell runs DuckDB-Wasm 1.32.0 in the page. Queries and files stay on this machine. scaupdb is not in this shell yet.</p>
+  <p id="status" class="status" role="status">Loading DuckDB…</p>
+  <p class="samples" aria-label="Sample queries">
+    <button type="button" data-sql="SELECT 42 AS answer">Answer</button>
+    <button type="button" data-sql="SELECT city, sum(sold * price) AS revenue FROM sales GROUP BY city ORDER BY revenue DESC">Sales</button>
+    <button type="button" data-sql="SELECT * FROM missing">Bad query</button>
+  </p>
+  <label class="sr-only" for="sql">SQL</label>
+  <textarea id="sql" spellcheck="false">SELECT 42 AS answer</textarea>
+  <p class="actions">
+    <button type="button" class="button" id="run">Run</button>
+    <button type="button" id="retry" hidden>Retry</button>
+  </p>
+  <div id="out" class="out" aria-live="polite"></div>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <p>scaupdb 0.0.1</p>
+    <nav aria-label="Footer">
+      <a href="../docs/project/waves/">Browser waves</a>
+      <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
+    </nav>
+  </div>
+</footer>
+<script type="module" src="play.js"></script>
+</body>
+</html>
