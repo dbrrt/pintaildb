@@ -1414,6 +1414,7 @@ test {
     _ = @import("sort.zig");
     _ = @import("rewrite.zig");
     _ = @import("store.zig");
+    _ = @import("symbol.zig");
     _ = @import("pack.zig");
     _ = @import("codec.zig");
     _ = @import("boxed.zig");

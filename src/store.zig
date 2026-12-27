@@ -15,6 +15,7 @@ const sql = @import("sql.zig");
 const table = @import("table.zig");
 const Pool = @import("pool.zig").Pool;
 const packing = @import("pack.zig");
+const symbol = @import("symbol.zig");
 const Allocator = std.mem.Allocator;
 const Column = table.Column;
 const Table = table.Table;
@@ -23,8 +24,9 @@ const Error = sql.Error;
 
 const magic = "scaupdb\n";
 /// Goes up with every change of the format.
-const version = 4;
-/// The oldest one that can still be read. It has no types with a form.
+const version = 5;
+/// The oldest one that can still be read. It has no types with a form. Up to 4, strings are not
+/// compressed.
 const oldest = 2;
 const block_size = 4096;
 /// A multiple of 64, so that a segment starts with a whole word of `valid`.
@@ -32,6 +34,8 @@ pub const group_rows = 1 << 17;
 /// A segment of strings ends when it has this many strings, or bytes.
 const text_count = 1 << 16;
 const text_bytes = 1 << 20;
+/// Less text than this stays as it is.
+const least_compressed = 4096;
 const max_rows = std.math.maxInt(u32) - 1;
 
 /// The values of a group of rows.
@@ -57,12 +61,14 @@ pub const Segment = struct {
 pub const TextSegment = struct {
     count: u32,
     bytes: u32,
+    /// What the text takes in the file. If that is less than `bytes`, it is compressed.
+    stored: u32 = 0,
     lengths: u32 = 0,
     block: u64 = 0,
     hash: u64 = 0,
 
     fn size(s: TextSegment) u64 {
-        return @as(u64, s.lengths) + s.bytes;
+        return @as(u64, s.lengths) + s.stored;
     }
 
     fn isFull(s: TextSegment) bool {
@@ -370,8 +376,7 @@ pub const Store = struct {
         const savers = try arena.alloc(Saver, @max(1, @min(jobs.items.len, pool.size())));
         @memset(savers, .{ .store = s, .jobs = jobs.items, .next = &next });
         defer for (savers) |*x| {
-            x.buffer.deinit(gpa);
-            x.clean.deinit(gpa);
+            x.deinit();
         };
         pool.parallel(Saver, savers, Saver.run);
         for (savers) |x| if (x.err) |e| return s.failed(diag, e);
@@ -447,6 +452,7 @@ pub const Store = struct {
                 for (c.saved.texts.items) |x| {
                     try out.int(u32, x.count);
                     try out.int(u32, x.bytes);
+                    try out.int(u32, x.stored);
                     try out.int(u32, x.lengths);
                     try out.int(u64, x.block);
                     try out.int(u64, x.hash);
@@ -521,8 +527,12 @@ pub const Store = struct {
         const count = try in.int(u32);
         var strings: u64 = 0;
         for (0..count) |_| {
-            const x: TextSegment = .{ .count = try in.int(u32), .bytes = try in.int(u32), .lengths = try in.int(u32), .block = try in.int(u64), .hash = try in.int(u64) };
-            if (x.count == 0) return error.Damaged;
+            var x: TextSegment = .{ .count = try in.int(u32), .bytes = try in.int(u32) };
+            x.stored = if (s.version < 5) x.bytes else try in.int(u32);
+            x.lengths = try in.int(u32);
+            x.block = try in.int(u64);
+            x.hash = try in.int(u64);
+            if (x.count == 0 or x.stored > x.bytes or x.bytes > symbol.limit(x.stored)) return error.Damaged;
             strings += x.count;
             try c.saved.texts.append(gpa, x);
         }
@@ -662,7 +672,17 @@ const Saver = struct {
     next: *std.atomic.Value(usize),
     buffer: std.ArrayList(u64) = .empty,
     clean: std.ArrayList(i64) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    encoder: ?*symbol.Encoder = null,
     err: ?anyerror = null,
+
+    fn deinit(w: *Saver) void {
+        const gpa = w.store.gpa;
+        w.buffer.deinit(gpa);
+        w.clean.deinit(gpa);
+        w.text.deinit(gpa);
+        if (w.encoder) |e| gpa.destroy(e);
+    }
 
     const Job = union(enum) {
         values: struct { column: *Column, index: usize, rows: u32 },
@@ -747,12 +767,20 @@ const Saver = struct {
         for (w.clean.items, items) |*n, text| n.* = @intCast(text.len);
         const bytes = try w.room(packing.limit(items.len) + size);
         to.lengths = @intCast(packing.pack(i64, w.clean.items, bytes));
-        var at: usize = to.lengths;
-        for (items) |text| {
-            @memcpy(bytes[at..][0..text.len], text);
-            at += text.len;
+        const gpa = w.store.gpa;
+        w.text.clearRetainingCapacity();
+        try w.text.ensureTotalCapacity(gpa, @intCast(size));
+        for (items) |text| w.text.appendSliceAssumeCapacity(text);
+        const all = w.text.items;
+        const out = bytes[to.lengths..][0..all.len];
+        to.stored = @intCast(all.len);
+        // It has to save enough to be worth the time.
+        if (all.len >= least_compressed) {
+            if (w.encoder == null) w.encoder = try gpa.create(symbol.Encoder);
+            if (try w.encoder.?.compress(gpa, all, out[0 .. all.len - all.len / 8])) |n| to.stored = @intCast(n);
         }
-        to.block, to.hash = try w.put(bytes[0..at]);
+        if (to.stored == all.len) @memcpy(out, all);
+        to.block, to.hash = try w.put(bytes[0..@intCast(to.size())]);
     }
 };
 
@@ -817,7 +845,8 @@ const Loader = struct {
 
     fn loadTexts(w: *Loader, x: TextSegment, piece: []u8, to: [][]const u8) !void {
         const bytes = try w.get(x.block, x.size(), x.hash);
-        @memcpy(piece, bytes[x.lengths..]);
+        const text_ = bytes[x.lengths..];
+        if (x.stored < x.bytes) try symbol.decompress(text_, piece) else @memcpy(piece, text_);
         try w.lengths.resize(w.store.gpa, to.len);
         try packing.unpack(i64, bytes[0..x.lengths], w.lengths.items);
         var start: usize = 0;
@@ -1261,6 +1290,9 @@ test "running out of memory leaves a database as it was" {
             };
             testing.allocator.free(try p.run(gpa, 1, "CREATE TABLE t (a BIGINT, s VARCHAR); INSERT INTO t VALUES (1, 'one'), (2, NULL)"));
             testing.allocator.free(try p.run(gpa, 1, "UPDATE t SET s = 'two' WHERE a = 2; SELECT * FROM t"));
+            // This one is compressed.
+            testing.allocator.free(try p.run(gpa, 1, "INSERT INTO t VALUES (3, repeat('carefully ', 500))"));
+            testing.allocator.free(try p.run(gpa, 1, "SELECT count(s) FROM t"));
         }
     }.f, .{});
 }

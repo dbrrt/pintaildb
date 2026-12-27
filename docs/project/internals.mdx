@@ -22,6 +22,7 @@ flowchart LR
 | `src/run.zig` | Pipelines: scans, joins, groups and sorting |
 | `src/table.zig` | Columns in memory, and the parsing of decimals and dates |
 | `src/store.zig` | Database files |
+| `src/symbol.zig` | Compression of the strings in them |
 | `src/pack.zig` | Integers in as few bits as possible, for those files |
 | `src/csv.zig` | The CSV loader |
 | `src/parquet.zig` | The Parquet reader |
@@ -61,6 +62,8 @@ The standard library can decompress zstd and gzip too, but needs a large buffer 
 A file consists of blocks of 4 KiB. The first two hold the same header, which leads to the catalog: the tables, their columns, and where the segments of each column are. A segment has the values of up to 131,072 rows, or some strings. If all values are equal, the catalog has the value and there is no segment.
 
 Values are packed in blocks of 1024. A block has its smallest value and the distance of each value from it, all with the same number of bits. If the distances from one value to the next need fewer bits, as in a sorted column, the block has those instead. The value behind a `NULL` is that of the row before, which takes no space.
+
+Strings are compressed about 1 MB at a time. Up to 255 pieces of 1 to 8 bytes that are frequent there get a code of one byte, as in FSST. The text of TPC-H shrinks to about 30%, and reading it is as fast as before, but writing takes longer. Strings that would hardly get smaller stay as they are. Files from before that can still be read.
 
 The catalog has the range of each segment. If a condition compares a column with a constant, a query starts at the first segment that can fulfil it, and ends at the last. In a table sorted by date, a query for one year reads only that year. Once such queries have read as much of a column as it has, it is read as a whole, and stays in memory.
 
