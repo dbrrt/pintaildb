@@ -223,8 +223,8 @@ const run = struct {
 
     fn pack(c: *Context, a: []const Value) Error!Value {
         var out: std.ArrayList(u8) = .empty;
+        // Its type says where it ends.
         for (a, c.to.parts.?.types) |v, t| try boxed.append(c.arena, &out, t, cellOf(v));
-        try boxed.finish(c.arena, &out);
         return .{ .text = out.items };
     }
 
@@ -242,7 +242,6 @@ const run = struct {
             var one: std.ArrayList(u8) = .empty;
             try boxed.append(c.arena, &one, types[0], key);
             try boxed.append(c.arena, &one, types[1], value);
-            try boxed.finish(c.arena, &one);
             try boxed.append(c.arena, &out, entry, .{ .bytes = one.items });
         }
         try boxed.finish(c.arena, &out);

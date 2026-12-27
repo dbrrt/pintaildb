@@ -1032,6 +1032,8 @@ test "conditions and columns of subqueries" {
 }
 
 test "lists, structs and maps" {
+    // However they were made, equal ones have the same bytes.
+    try expectQuery("SELECT {'a': 1}::STRUCT(a DOUBLE) = {'a': 1.0::DOUBLE} AS a, '{''a'': 1}'::STRUCT(a BIGINT) = {'a': 1} AS b, MAP {'x': 1} = '{x=1}'::MAP(VARCHAR, BIGINT) AS c, [{'a': 1}] = ['{''a'': 1}'::STRUCT(a BIGINT)] AS d", "a,b,c,d\ntrue,true,true,true\n");
     try expectQuery("SELECT k, list(n ORDER BY n) AS l, list(n ORDER BY n)[1] AS f FROM t GROUP BY k ORDER BY k", "k,l,f\na,\"[1, 3]\",1\nb,[2],2\n");
     try expectQuery("SELECT {'a': 1, 'b': [1, NULL]}.b[1] AS a, MAP {'x': 2}['x'] AS b, [1, 2, 3][2:] AS c, 2 IN [1, 2] AS d", "a,b,c,d\n1,2,\"[2, 3]\",true\n");
     try expectQuery("SELECT unnest([1, 2]) AS a, unnest(['x']) AS b ORDER BY a", "a,b\n1,x\n2,NULL\n");
