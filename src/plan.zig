@@ -19,6 +19,7 @@ const functions = @import("function.zig");
 const unicode = @import("unicode.zig");
 const aggregation = @import("aggregate.zig");
 const regex = @import("regex.zig");
+const define = @import("define.zig");
 const Error = sql.Error;
 const Expr = sql.Expr;
 const Node = vector.Node;
@@ -88,6 +89,8 @@ pub const Engine = struct {
     keep: ?Allocator = null,
     /// Set if every step should print its time.
     profile: ?std.Io = null,
+    /// Sequences that a query can move on, and views that it can list.
+    definitions: ?*define.Definitions = null,
     /// Microseconds since 1970, once something asked for it.
     now: ?i64 = null,
     /// Results of subqueries in FROM, for others that say the same.
@@ -146,18 +149,40 @@ pub const Engine = struct {
         return result;
     }
 
-    /// Finds the rows of a table that a statement changes, and the new values of some columns.
-    /// Without `ids`, these are all rows.
-    pub fn changes(e: *Engine, name: []const u8, where: ?*const Expr, values: []const *const Expr, columns: []const table.Column) Error!struct { ids: ?[]const u32, new: *const Table } {
+    /// What a statement that changes a table reads.
+    pub const Source = union(enum) {
+        from: *const sql.From,
+        table: struct { name: []const u8, table: *const Table },
+    };
+
+    pub const Changes = struct {
+        /// For each source the numbers of its rows, or null for all in their order.
+        ids: ?[]const []const u32,
+        new: *const Table,
+    };
+
+    /// Finds the rows that fulfil a condition, and computes values for them.
+    pub fn changes(e: *Engine, sources: []const Source, where: ?*const Expr, values: []const *const Expr, columns: []const table.Column) Error!Changes {
         const b = try e.arena.create(Block);
         b.* = .{ .e = e, .names = null };
-        _ = try b.addRelation(.{ .name = name, .table = try e.lookup(name, null), .kind = .inner });
+        for (sources) |s| switch (s) {
+            .from => |x| try b.addFrom(x),
+            .table => |x| _ = try b.addRelation(.{ .name = x.name, .table = x.table, .kind = .inner }),
+        };
+        // Conditions with subqueries add relations after these.
+        const own = b.relations.items.len;
         if (where) |w| {
             if (hasAggregate(w)) return e.diag.fail("an aggregate is not allowed in WHERE", .{});
             try b.addWhere(w);
         }
         try b.settle(true);
-        const ids: ?[]const u32 = if (b.settled) |t| (if (t.rows == 0) &.{} else t.ids[0]) else null;
+        const none = try e.arena.alloc([]const u32, own);
+        @memset(none, &.{});
+        const ids: ?[]const []const u32 = if (b.settled) |t| (if (t.rows == 0) none else ids: {
+            const all = try e.arena.alloc([]const u32, own);
+            for (all, 0..) |*to, i| to.* = t.ids[i][0..t.rows];
+            break :ids all;
+        }) else null;
         const nodes = try e.arena.alloc(NodeIndex, values.len);
         const names = try e.arena.alloc([]const u8, values.len);
         const types = try e.arena.alloc(Type, values.len);
@@ -171,6 +196,158 @@ pub const Engine = struct {
         new.* = .{ .name = "", .columns = &.{}, .rows = 0 };
         if (values.len == 0) return .{ .ids = ids, .new = new };
         return .{ .ids = ids, .new = try e.convert(try b.collect(nodes, names), types, names) };
+    }
+
+    /// Whether a row makes a condition false. NULL does not.
+    pub fn breaks(e: *Engine, name: []const u8, t: *const Table, text: []const u8) Error!bool {
+        if (t.rows == 0) return false;
+        const wanted = try sql.parseExpr(e.arena, e.diag, null, text);
+        const found = try e.changes(&.{.{ .table = .{ .name = name, .table = t } }}, try e.node_(.{ .not = wanted }), &.{}, &.{});
+        return if (found.ids) |ids| ids[0].len > 0 else true;
+    }
+
+    /// The rows with these numbers.
+    pub fn rowsAt(e: *Engine, t: *const Table, ids: []const u32) Error!*const Table {
+        const all = try e.gather(t, ids, false);
+        const result = try e.arena.create(Table);
+        result.* = .{ .name = t.name, .columns = all.columns[0..t.columns.len], .rows = ids.len };
+        return result;
+    }
+
+    /// For each row, whether an equal one comes before it. A row with NULL equals none.
+    pub fn repeated(e: *Engine, t: *const Table) Error![]const bool {
+        const result = try e.arena.alloc(bool, t.rows);
+        if (t.rows == 0) return result;
+        const numbers = try e.numbered(t);
+        for (result, numbers.columns[t.columns.len].values.w64, 0..) |*to, n, i| {
+            to.* = n > 1 and for (numbers.columns[0..t.columns.len]) |c| {
+                if (c.valid) |v| if (!table.getBit(v, i)) break false;
+            } else true;
+        }
+        return result;
+    }
+
+    pub fn joined(e: *Engine, left: *const Table, right: *const Table) Error!*const Table {
+        return e.concat(left, right);
+    }
+
+    /// What RETURNING gives for some rows. It owns its text, because the table can change now.
+    pub fn returning(e: *Engine, name: []const u8, t: *const Table, items: []const sql.SelectItem) Error!*const Table {
+        const b = try e.blockOf(t);
+        b.relations.items[0].name = name;
+        const q = try e.arena.create(sql.Select);
+        q.* = .{ .items = items };
+        for (items) |*item| if (item.has(hasAggregate)) return e.diag.fail("an aggregate is not allowed in RETURNING", .{});
+        const result = try e.query(q, null, b);
+        for (@constCast(result.columns)) |*c| {
+            if (c.type.kind != .varchar) continue;
+            const own = try e.arena.alloc([]const u8, result.rows);
+            const codes = try e.arena.alloc(i64, result.rows);
+            for (own, codes, 0..) |*to, *code, i| {
+                const there = c.valid == null or table.getBit(c.valid.?, i);
+                to.* = if (there) try e.arena.dupe(u8, Found.textAt(c.*, i)) else "";
+                code.* = @intCast(i);
+            }
+            c.values = .{ .w64 = codes };
+            c.min = 0;
+            c.max = @intCast(result.rows -| 1);
+            c.strings = try newStrings(e.arena, own);
+        }
+        return result;
+    }
+
+    /// Gives a result the types and names of columns.
+    pub fn fit(e: *Engine, t: *const Table, columns: []const table.Column) Error!*const Table {
+        if (t.columns.len != columns.len) return e.diag.fail("the table needs {d} columns, but there are {d}", .{ columns.len, t.columns.len });
+        const types = try e.arena.alloc(Type, columns.len);
+        const names = try e.arena.alloc([]const u8, columns.len);
+        for (types, names, columns) |*to, *name, c| {
+            to.* = c.type;
+            name.* = c.name;
+        }
+        return e.convert(t, types, names);
+    }
+
+    /// All rows of a table that is in memory.
+    pub fn whole(e: *Engine, t: *Table) Error!*const Table {
+        return e.viewOf(t);
+    }
+
+    /// A stored table, for `changes`.
+    pub fn stored(e: *Engine, name: []const u8) Error!*const Table {
+        return e.lookup(name, null);
+    }
+
+    fn system(e: *Engine, what: sql.System) Error!*const Table {
+        const arena = e.arena;
+        var rows: std.ArrayList([]const []const u8) = .empty;
+        const print = std.fmt.allocPrint;
+        // NULL is written as this, which no name can be.
+        const missing: []const u8 = "\x00";
+        const names: []const []const u8 = switch (what.what) {
+            .tables => &.{ "table_catalog", "table_schema", "table_name", "table_type" },
+            .columns => &.{ "table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type" },
+            .duckdb_tables => &.{ "database_name", "schema_name", "table_name", "temporary", "has_primary_key", "estimated_size", "column_count" },
+            .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
+            .views => &.{ "view_name", "sql" },
+        };
+        const only = if (what.what == .table_info) e.catalog.find(what.name) orelse return e.diag.fail("there is no table {s}", .{what.name}) else null;
+        for (e.catalog.tables, 0..) |*t, i| {
+            if (only != null and only.? != i) continue;
+            const point = std.mem.indexOfScalar(u8, t.name, '.');
+            const database = if (t.temporary) "temp" else table.databaseName(t.store);
+            const schema = if (point) |x| t.name[0..x] else "main";
+            const name = if (point) |x| t.name[x + 1 ..] else t.name;
+            const primary: ?table.Rules.Key = for (t.rules.keys) |k| {
+                if (k.primary) break k;
+            } else null;
+            switch (what.what) {
+                .tables => try rows.append(arena, try arena.dupe([]const u8, &.{ database, schema, name, if (t.temporary) "LOCAL TEMPORARY" else "BASE TABLE" })),
+                .duckdb_tables => try rows.append(arena, try arena.dupe([]const u8, &.{ database, schema, name, if (t.temporary) "true" else "false", if (primary != null) "true" else "false", try print(arena, "{d}", .{t.rows}), try print(arena, "{d}", .{t.columns.len}) })),
+                .columns, .table_info => for (t.columns, 0..) |c, k| {
+                    const default = t.rules.defaultOf(c.name) orelse missing;
+                    const kind = try c.type.name(arena);
+                    const key = if (primary) |p| for (p.columns) |x| {
+                        if (std.ascii.eqlIgnoreCase(x, c.name)) break true;
+                    } else false else false;
+                    try rows.append(arena, if (what.what == .columns)
+                        try arena.dupe([]const u8, &.{ database, schema, name, c.name, try print(arena, "{d}", .{k + 1}), default, if (c.not_null) "NO" else "YES", kind })
+                    else
+                        try arena.dupe([]const u8, &.{ try print(arena, "{d}", .{k}), c.name, kind, if (c.not_null) "true" else "false", default, if (key) "true" else "false" }));
+                },
+                .views => {},
+            }
+        }
+        if (e.definitions) |d| for (d.list.items) |x| if (x.kind == .view) switch (what.what) {
+            .tables => try rows.append(arena, try arena.dupe([]const u8, &.{ "memory", "main", x.name, "VIEW" })),
+            .views => try rows.append(arena, try arena.dupe([]const u8, &.{ x.name, x.text })),
+            else => {},
+        };
+        const result = try e.texts(names, rows.items);
+        for (result.columns, 0..) |*c, k| {
+            var valid: ?[]u64 = null;
+            for (rows.items, 0..) |row, i| if (row[k].ptr == missing.ptr) {
+                if (valid == null) {
+                    valid = try arena.alloc(u64, table.bitWords(rows.items.len));
+                    @memset(valid.?, std.math.maxInt(u64));
+                }
+                table.clearBit(valid.?, i);
+            };
+            c.valid = valid;
+        }
+        return result;
+    }
+
+    /// The next values of a sequence, one for each row.
+    fn advance(e: *Engine, name: []const u8, values: []i64) Error!void {
+        const d = if (e.definitions) |d| d.find(.sequence, name) else null;
+        const s = d orelse return e.diag.fail("there is no sequence {s}", .{name});
+        for (values) |*v| {
+            v.* = s.next orelse return e.diag.fail("the sequence {s} has no more values", .{name});
+            s.last = v.*;
+            const next = std.math.add(i64, v.*, s.step) catch null;
+            s.next = if (next) |n| (if (if (s.step > 0) n <= s.end else n >= s.end) n else null) else null;
+        }
     }
 
     fn readFile(e: *Engine, item: *const sql.From) Error!*const Table {
@@ -291,15 +468,7 @@ pub const Engine = struct {
     /// Runs a query and gives its columns the types and names of a table. A type of null keeps what
     /// the query has.
     pub fn selectAs(e: *Engine, q: *const sql.Select, columns: []const table.Column) Error!*const Table {
-        const t = try e.query(try rewrite(e.arena, e.catalog, q), null, null);
-        if (t.columns.len != columns.len) return e.diag.fail("the table needs {d} columns, but there are {d}", .{ columns.len, t.columns.len });
-        const types = try e.arena.alloc(Type, columns.len);
-        const names = try e.arena.alloc([]const u8, columns.len);
-        for (types, names, columns) |*to, *name, c| {
-            to.* = c.type;
-            name.* = c.name;
-        }
-        return e.convert(t, types, names);
+        return e.fit(try e.query(try rewrite(e.arena, e.catalog, q), null, null), columns);
     }
 
     /// Gives the columns other types and names.
@@ -1145,7 +1314,7 @@ pub fn hasWindow(e: *const Expr) bool {
 /// it is better if the other conditions have dropped rows before.
 /// Whether a function may be computed for each row, and not in vectors or for each string.
 fn perRow(name: []const u8, args: []const *const Expr) bool {
-    for ([_][]const u8{ "concat", "concat_ws", "random", "to_days", "to_months", "to_years", "to_hours", "to_minutes", "to_seconds", "to_weeks" }) |known| if (std.ascii.eqlIgnoreCase(known, name)) return true;
+    for ([_][]const u8{ "concat", "concat_ws", "random", "nextval", "to_days", "to_months", "to_years", "to_hours", "to_minutes", "to_seconds", "to_weeks" }) |known| if (std.ascii.eqlIgnoreCase(known, name)) return true;
     var varying: usize = 0;
     for (args) |a| varying += @intFromBool(!isConstant(a));
     var text = false;
@@ -1384,6 +1553,7 @@ const Block = struct {
                 const t = try e.subquery(x.select, b.names);
                 _ = try b.addRelation(.{ .name = "", .table = if (x.what == .describe) try e.describe(t.columns) else try e.summarize(t), .kind = .inner });
             },
+            .system => |x| _ = try b.addRelation(.{ .name = "", .table = try e.system(x), .kind = .inner }),
             .pivot => |x| _ = try b.addRelation(.{ .name = "", .table = try e.pivot(x, b.names), .kind = .inner }),
             .join => |j| {
                 const first = b.relations.items.len;
@@ -2588,6 +2758,20 @@ const Block = struct {
         if (args.len == 0) if (try b.nowNamed(name)) |node| return node;
         if (name.ptr == sql.row_in.ptr) return b.fail("(a, b) IN (SELECT ...) is only supported as a condition of WHERE, without NOT, yet", .{});
         if (args.len == 0 and is(name, "random")) return b.randomNumbers();
+        if (name.ptr == sql.default_value.ptr) return b.fail("DEFAULT is only a value of its own, in the VALUES of INSERT", .{});
+        if (args.len == 1 and (is(name, "nextval") or is(name, "currval"))) {
+            const of = b.textOf(try b.value(args[0])) orelse return b.fail("{s} needs the name of a sequence", .{name});
+            if (is(name, "currval")) {
+                const d = if (b.e.definitions) |d| d.find(.sequence, of) else null;
+                const last = (d orelse return b.fail("there is no sequence {s}", .{of})).last;
+                return b.constantNode(.{ .kind = .bigint }, last orelse return b.fail("the sequence {s} has not given a value yet", .{of}));
+            }
+            const settled = try b.fixRows();
+            const values = try b.e.arena.alloc(i64, settled.rows);
+            try b.e.advance(of, values);
+            const min, const max = if (values.len > 0) std.mem.minMax(i64, values) else .{ 0, 0 };
+            return b.attachColumn(.{ .name = "", .type = .{ .kind = .bigint }, .values = .{ .w64 = values }, .min = min, .max = max });
+        }
         if (args.len == 2) {
             const operators = .{ .{ "add", .add }, .{ "subtract", .sub }, .{ "multiply", .mul }, .{ "divide", .int_div }, .{ "date_add", .add } };
             inline for (operators) |o| if (is(name, o[0])) return b.bindBinary(o[1], args[0], args[1]);
@@ -5056,7 +5240,7 @@ const References = struct {
 
     fn source(f: *References, from: *const sql.From) Error!void {
         switch (from.*) {
-            .table, .series, .file => {},
+            .table, .series, .file, .system => {},
             .query => |x| try f.query(x.select),
             .summary => |x| try f.query(x.select),
             .pivot => |x| try f.query(x.select),

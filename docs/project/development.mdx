@@ -18,6 +18,7 @@ Four scripts compare results with DuckDB. They need [uv](https://docs.astral.sh/
 uv run test/waves.py             # SQL features in small steps, with what is met and open
 uv run test/compare.py           # fixed and random queries over tables full of NULL
 uv run test/parquet.py           # random Parquet files, in all encodings that are supported
+uv run test/statements.py   # tables, keys, transactions, views and macros, against DuckDB
 uv run bench/tpch.py --sf 0.01   # all 22 TPC-H queries on 1 and 8 threads
 uv run bench/tpch.py --sf 0.01 --stored   # the same from a database file. compare.py has this too
 ```

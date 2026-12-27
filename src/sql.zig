@@ -1,6 +1,8 @@
 //! SQL text to syntax tree. Everything is allocated in the arena passed to `Parser`.
 const std = @import("std");
 const table = @import("table.zig");
+const define = @import("define.zig");
+const Definitions = define.Definitions;
 const window = @import("window.zig");
 const unicode = @import("unicode.zig");
 const aggregate = @import("aggregate.zig");
@@ -117,6 +119,11 @@ pub fn alike(a: *const Select, b: *const Select) bool {
     return a == b or compare(a.*, b.*, true);
 }
 
+/// Whether each call gives another value. The same call, in one place, has one value for each row.
+pub fn isVolatile(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "random") or std.ascii.eqlIgnoreCase(name, "nextval");
+}
+
 fn compare(a: anytype, b: @TypeOf(a), comptime deep: bool) bool {
     const T = @TypeOf(a);
     switch (@typeInfo(T)) {
@@ -135,6 +142,7 @@ fn compare(a: anytype, b: @TypeOf(a), comptime deep: bool) bool {
         },
         .@"union" => {
             if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            if (T == Expr and a == .call and isVolatile(a.call.name)) return false;
             switch (a) {
                 // The case of strings matters.
                 inline else => |x, tag| if (T == Expr and tag == .string)
@@ -223,6 +231,8 @@ pub const From = union(enum) {
     values: struct { rows: []const []const *const Expr, alias: []const u8, columns: []const []const u8 },
     /// `last` tells whether `end` belongs to it.
     series: struct { start: *const Expr, end: *const Expr, step: *const Expr, last: bool, name: []const u8, alias: []const u8, columns: []const []const u8 },
+    /// What the database says about itself.
+    system: System,
     set: struct { op: SetOp, all: bool, left: *const Select, right: *const Select, by_name: bool = false },
     /// What a query gives: its columns, or facts about their values.
     summary: struct { select: *const Select, what: enum { describe, summarize } },
@@ -274,13 +284,78 @@ pub const Select = struct {
 };
 /// What to do if a table exists already.
 pub const IfExists = enum { fail, keep, replace };
-pub const ColumnDef = struct { name: []const u8, type: table.Type, not_null: bool };
+pub const ColumnDef = struct { name: []const u8, type: table.Type, not_null: bool = false };
+pub const System = struct {
+    what: enum { tables, columns, duckdb_tables, table_info, views },
+    name: []const u8 = "",
+};
+
+pub const Insert = struct {
+    name: []const u8,
+    columns: []const []const u8 = &.{},
+    /// Null for one row of defaults.
+    select: ?*const Select,
+    /// Whether the columns of the query are found by their names.
+    by_name: bool = false,
+    conflict: ?Conflict = null,
+    returning: []const SelectItem = &.{},
+};
+
+/// What happens to a new row whose key is there already.
+pub const Conflict = struct {
+    /// The key that this is about, or none for any.
+    key: []const []const u8 = &.{},
+    action: enum { nothing, replace, update },
+    columns: []const []const u8 = &.{},
+    values: []const *const Expr = &.{},
+    where: ?*const Expr = null,
+};
+
+pub const Alteration = union(enum) {
+    add: struct { column: ColumnDef, default: ?[]const u8, if_missing: bool },
+    drop: struct { column: []const u8, if_exists: bool },
+    rename_column: struct { from: []const u8, to: []const u8 },
+    rename: []const u8,
+    type: struct { column: []const u8, type: table.Type, value: ?*const Expr },
+    not_null: struct { column: []const u8, value: bool },
+    /// Null takes the default away.
+    default: struct { column: []const u8, text: ?[]const u8 },
+};
+
+pub const Merge = struct {
+    name: []const u8,
+    alias: []const u8,
+    source: *const From,
+    on: *const Expr,
+    /// The first one that fits is what happens to a row.
+    clauses: []const Clause,
+
+    pub const Clause = struct {
+        matched: bool,
+        condition: ?*const Expr,
+        action: enum { nothing, delete, update, insert },
+        columns: []const []const u8 = &.{},
+        values: []const *const Expr = &.{},
+        /// INSERT * takes all columns of the source.
+        all: bool = false,
+    };
+};
+
 pub const Statement = union(enum) {
-    create_table: struct { name: []const u8, columns: []const ColumnDef, exists: IfExists },
+    create_table: struct { name: []const u8, columns: []const ColumnDef, exists: IfExists, rules: table.Rules = .{}, temporary: bool = false },
+    /// A view, a macro and so on.
+    define: struct { what: define.Definition, exists: IfExists },
+    forget: struct { kind: define.Kind, name: []const u8, if_exists: bool, cascade: bool = false },
+    set_variable: struct { name: []const u8, value: *const Expr },
+    begin,
+    commit,
+    rollback,
+    alter: struct { name: []const u8, if_exists: bool, what: Alteration },
+    merge: Merge,
     copy_to: struct { select: *const Select, path: []const u8, header: bool, delimiter: u8 },
     drop_table: struct { name: []const u8, if_exists: bool },
     /// DELETE, or UPDATE if there are columns to set.
-    change: struct { name: []const u8, where: ?*const Expr, columns: []const []const u8 = &.{}, values: []const *const Expr = &.{} },
+    change: struct { name: []const u8, where: ?*const Expr, columns: []const []const u8 = &.{}, values: []const *const Expr = &.{}, alias: ?[]const u8 = null, from: []const *const From = &.{}, returning: []const SelectItem = &.{} },
     explain: *const Select,
     show_tables,
     show_databases,
@@ -292,9 +367,9 @@ pub const Statement = union(enum) {
     checkpoint,
     describe: []const u8,
     copy: struct { name: []const u8, path: []const u8, header: bool, delimiter: u8 },
-    create_table_as: struct { name: []const u8, select: *const Select, exists: IfExists },
+    create_table_as: struct { name: []const u8, select: *const Select, exists: IfExists, columns: []const []const u8 = &.{}, temporary: bool = false },
     /// Without names, the columns are those of the table, in order.
-    insert: struct { name: []const u8, columns: []const []const u8, select: *const Select },
+    insert: Insert,
     set_threads: usize,
     select: *const Select,
 };
@@ -322,6 +397,18 @@ pub fn filtered(arena: Allocator, e: *const Expr, condition: *const Expr) Alloca
 /// A function that no query can name: whether EXISTS finds a row. It would have to be NULL where
 /// some value is, so it only stands for a condition of WHERE.
 pub const row_in = "\x00rows";
+
+/// Stands for DEFAULT among the values of INSERT.
+pub const default_value = "\x00default";
+
+/// Parses an expression that was kept as text.
+pub fn parseExpr(arena: Allocator, diag: *Diagnostic, definitions: ?*const Definitions, text: []const u8) Error!*const Expr {
+    var p: Parser = .{ .arena = arena, .source = text, .diag = diag, .definitions = definitions };
+    try p.advance();
+    const e = try p.expr();
+    if (p.token.tag != .end) return p.unexpected("the end of the expression");
+    return e;
+}
 
 pub const Error = error{Sql} || Allocator.Error;
 
@@ -500,6 +587,18 @@ pub const Parser = struct {
     diag: *Diagnostic,
     pos: usize = 0,
     token: Token = .{ .tag = .end, .text = "" },
+    /// Views and macros that queries can use.
+    definitions: ?*const Definitions = null,
+    /// What names stand for inside of a macro, and $1 inside of a prepared statement.
+    params: []const Param = &.{},
+    /// How many ? there were.
+    marks: usize = 0,
+    /// Set while a prepared statement is only checked, and has no values yet.
+    preparing: bool = false,
+    /// Whether DEFAULT is a value here.
+    defaults: bool = false,
+    /// Names from WITH, which hide views.
+    known: std.ArrayList([]const u8) = .empty,
     /// The columns of COLUMNS in the item of SELECT that is read.
     star: ?SelectItem.Star = null,
     /// Whether the operator that is combined matches columns by name.
@@ -519,6 +618,7 @@ pub const Parser = struct {
     named: std.ArrayList(Named) = .empty,
 
     const Named = struct { name: []const u8, over: *Over };
+    const Param = struct { name: []const u8, expr: *const Expr };
     const Lateral = struct { alias: []const u8, columns: []const []const u8, select: *const Select };
 
     pub fn init(arena: Allocator, source: []const u8, diag: *Diagnostic) Error!Parser {
@@ -535,8 +635,15 @@ pub const Parser = struct {
         p.operators = 0;
         p.combined = 0;
         p.depth = 0;
-        const statement: Statement = if (try p.accept("create"))
-            try p.createTable()
+        p.known.clearRetainingCapacity();
+        const statement_ = try p.statement();
+        if (p.token.tag != .end) try p.expect(";");
+        return statement_;
+    }
+
+    fn statement(p: *Parser) Error!Statement {
+        return if (try p.accept("create"))
+            try p.create()
         else if (try p.accept("copy"))
             try p.copy()
         else if (try p.accept("insert"))
@@ -577,62 +684,356 @@ pub const Parser = struct {
             .{ .use = try p.identifier() }
         else if (try p.accept("checkpoint"))
             .checkpoint
+        else if (try p.accept("begin") or try p.accept("start")) begin: {
+            _ = try p.accept("transaction");
+            break :begin .begin;
+        } else if (try p.accept("commit") or try p.accept("end")) commit: {
+            _ = try p.accept("transaction");
+            break :commit .commit;
+        } else if (try p.accept("rollback") or try p.accept("abort")) rollback: {
+            _ = try p.accept("transaction");
+            break :rollback .rollback;
+        } else if (try p.accept("alter"))
+            try p.alter()
+        else if (try p.accept("merge"))
+            try p.merge()
+        else if (try p.accept("prepare"))
+            try p.prepare()
+        else if (try p.accept("execute"))
+            try p.runPrepared()
+        else if (try p.accept("deallocate")) deallocate: {
+            _ = try p.accept("prepare");
+            break :deallocate .{ .forget = .{ .kind = .prepared, .name = try p.identifier(), .if_exists = false } };
+        } else if (try p.accept("pragma"))
+            .{ .select = try p.pragma() }
         else if (p.startsSelect() or p.at("("))
             .{ .select = try p.select() }
         else
             return p.unexpected("a statement");
-        if (p.token.tag != .end) try p.expect(";");
-        return statement;
     }
 
-    fn createTable(p: *Parser) Error!Statement {
+    fn create(p: *Parser) Error!Statement {
         var exists: IfExists = .fail;
         if (try p.accept("or")) {
             try p.expect("replace");
             exists = .replace;
         }
-        try p.expect("table");
+        const temporary = try p.accept("temp") or try p.accept("temporary");
+        const kind: ?define.Kind = if (try p.accept("table")) null else if (try p.accept("view")) .view else if (try p.accept("macro") or try p.accept("function")) .macro else if (try p.accept("sequence")) .sequence else if (try p.accept("schema")) .schema else return p.unexpected("TABLE, VIEW, MACRO, SEQUENCE or SCHEMA");
         if (try p.accept("if")) {
             try p.expect("not");
             try p.expect("exists");
             if (exists == .replace) return p.diag.fail("OR REPLACE and IF NOT EXISTS exclude each other", .{});
             exists = .keep;
         }
+        return if (kind) |k| .{ .define = .{ .what = try p.definition(k), .exists = exists } } else p.createTable(exists, temporary);
+    }
+
+    /// Where the current token starts.
+    fn here(p: *const Parser) usize {
+        return p.pos - p.token.text.len;
+    }
+
+    fn textSince(p: *const Parser, start: usize) []const u8 {
+        return std.mem.trimEnd(u8, p.source[start..p.here()], " \t\r\n");
+    }
+
+    fn definition(p: *Parser, kind: define.Kind) Error!define.Definition {
+        var result: define.Definition = .{ .kind = kind, .name = try p.tableName() };
+        switch (kind) {
+            .view => {
+                result.names = try p.columnNames();
+                try p.expect("as");
+                const start = p.here();
+                _ = try p.select();
+                result.text = p.textSince(start);
+            },
+            .macro => {
+                var names: std.ArrayList([]const u8) = .empty;
+                var defaults: std.ArrayList([]const u8) = .empty;
+                try p.expect("(");
+                while (!p.at(")")) {
+                    const name = try p.identifier();
+                    for (names.items) |n| if (std.ascii.eqlIgnoreCase(n, name)) return p.diag.fail("the parameter {s} is there twice", .{name});
+                    try names.append(p.arena, name);
+                    const start = if (try p.assigns()) p.here() else null;
+                    if (start != null) _ = try p.expr();
+                    try defaults.append(p.arena, if (start) |from| p.textSince(from) else "");
+                    if (!try p.accept(",")) break;
+                }
+                try p.expect(")");
+                try p.expect("as");
+                if (try p.accept("table")) result.kind = .table_macro;
+                const start = p.here();
+                // Whatever the parameters stand for, the text has to be right.
+                const params = try p.arena.alloc(Param, names.items.len);
+                for (params, names.items) |*to, name| to.* = .{ .name = name, .expr = try p.new(.{ .number = .{ .value = 1, .scale = 0 } }) };
+                const before = p.params;
+                p.params = params;
+                defer p.params = before;
+                if (result.kind == .macro) _ = try p.expr() else _ = try p.select();
+                result.text = p.textSince(start);
+                result.names = names.items;
+                result.defaults = defaults.items;
+            },
+            .sequence => {
+                result.next = null;
+                var first: ?i64 = null;
+                var least: ?i64 = null;
+                while (true) {
+                    if (try p.accept("start")) {
+                        _ = try p.accept("with");
+                        first = try p.wholeNumber();
+                    } else if (try p.accept("increment")) {
+                        _ = try p.accept("by");
+                        result.step = try p.wholeNumber();
+                        if (result.step == 0) return p.diag.fail("the increment must not be 0", .{});
+                        if (result.step < 0) result.end = std.math.minInt(i64);
+                    } else if (try p.accept("maxvalue")) {
+                        const v = try p.wholeNumber();
+                        if (result.step > 0) result.end = v else least = v;
+                    } else if (try p.accept("minvalue")) {
+                        const v = try p.wholeNumber();
+                        if (result.step < 0) result.end = v else least = v;
+                    } else if (try p.accept("no")) {
+                        try p.expect("cycle");
+                    } else break;
+                }
+                const start_at: i64 = first orelse least orelse if (result.step > 0) @as(i64, 1) else -1;
+                const low = least orelse start_at;
+                const wrong = if (result.step > 0) start_at < low or start_at > result.end else start_at > low or start_at < result.end;
+                if (wrong) return p.diag.fail("the start {d} lies outside of the limits of the sequence", .{start_at});
+                if (result.step < 0 and least == null and start_at > -1) return p.diag.fail("a sequence that counts down needs MAXVALUE for a start above -1", .{});
+                result.next = start_at;
+            },
+            .schema => if (std.mem.indexOfScalar(u8, result.name, '.') != null) return p.diag.fail("schemas of other databases are not supported yet", .{}),
+            else => unreachable,
+        }
+        return result;
+    }
+
+    fn assigns(p: *Parser) Error!bool {
+        if (!p.at(":") or !p.follows('=')) return try p.accept("=>");
+        try p.advance();
+        try p.advance();
+        return true;
+    }
+
+    fn wholeNumber(p: *Parser) Error!i64 {
+        const at_ = p.token.text;
+        return wholeOf(try p.sum()) orelse p.diag.failAt(at_, "a whole number is needed", .{});
+    }
+
+    fn createTable(p: *Parser, exists: IfExists, temporary: bool) Error!Statement {
         const name = try p.tableName();
-        if (try p.accept("as")) return .{ .create_table_as = .{ .name = name, .select = try p.select(), .exists = exists } };
+        if (try p.accept("as")) return p.createAs(name, exists, temporary, &.{});
+        // Names without types come before AS.
+        const before = p.*;
+        if (try p.accept("(")) {
+            if (p.token.tag == .word or p.token.tag == .quoted) {
+                try p.advance();
+                if (p.at(",") or p.at(")")) {
+                    p.* = before;
+                    const columns = try p.columnNames();
+                    try p.expect("as");
+                    return p.createAs(name, exists, temporary, columns);
+                }
+            }
+            p.* = before;
+        }
         try p.expect("(");
         var columns: std.ArrayList(ColumnDef) = .empty;
+        var defaults: std.ArrayList(table.Rules.Default) = .empty;
+        var checks: std.ArrayList([]const u8) = .empty;
+        var keys: std.ArrayList(table.Rules.Key) = .empty;
         while (true) {
-            const column = try p.identifier();
-            const t = try p.typeName();
-            var not_null = false;
-            if (try p.accept("not")) {
-                try p.expect("null");
-                not_null = true;
+            const named = try p.accept("constraint");
+            if (named) _ = try p.identifier();
+            if (named or p.at("check") or p.at("primary") or p.at("unique") or p.at("foreign")) {
+                if (try p.accept("check")) {
+                    try checks.append(p.arena, try p.conditionText());
+                } else if (try p.accept("primary")) {
+                    try p.expect("key");
+                    try keys.append(p.arena, .{ .columns = try p.columnNames(), .primary = true });
+                } else if (try p.accept("unique")) {
+                    try keys.append(p.arena, .{ .columns = try p.columnNames(), .primary = false });
+                } else return p.diag.failAt(p.token.text, "FOREIGN KEY is not supported yet", .{});
+                if (keys.items.len > 0 and keys.items[keys.items.len - 1].columns.len == 0) return p.unexpected("the columns of the key");
+            } else {
+                var column: ColumnDef = .{ .name = try p.identifier(), .type = try p.typeName() };
+                while (true) {
+                    if (try p.accept("not")) {
+                        try p.expect("null");
+                        column.not_null = true;
+                    } else if (try p.accept("null")) {} else if (try p.accept("default")) {
+                        try defaults.append(p.arena, .{ .column = column.name, .text = try p.defaultText() });
+                    } else if (try p.accept("check")) {
+                        try checks.append(p.arena, try p.conditionText());
+                    } else if (try p.accept("primary")) {
+                        try p.expect("key");
+                        try keys.append(p.arena, .{ .columns = try p.arena.dupe([]const u8, &.{column.name}), .primary = true });
+                    } else if (try p.accept("unique")) {
+                        try keys.append(p.arena, .{ .columns = try p.arena.dupe([]const u8, &.{column.name}), .primary = false });
+                    } else if (p.at("references")) {
+                        return p.diag.failAt(p.token.text, "REFERENCES is not supported yet", .{});
+                    } else if (p.at("generated") or p.at("as") or p.at("collate")) {
+                        return p.diag.failAt(p.token.text, "{s} is not supported yet", .{p.token.text});
+                    } else break;
+                }
+                try columns.append(p.arena, column);
             }
-            try columns.append(p.arena, .{ .name = column, .type = t, .not_null = not_null });
-            if (!try p.accept(",")) break;
+            if (!try p.accept(",") or p.at(")")) break;
         }
         try p.expect(")");
-        return .{ .create_table = .{ .name = name, .columns = columns.items, .exists = exists } };
+        if (columns.items.len == 0) return p.diag.fail("a table needs a column", .{});
+        var primaries: usize = 0;
+        for (keys.items) |k| {
+            primaries += @intFromBool(k.primary);
+            for (k.columns) |c| {
+                for (columns.items) |*own| {
+                    if (!std.ascii.eqlIgnoreCase(own.name, c)) continue;
+                    own.not_null = own.not_null or k.primary;
+                    break;
+                } else return p.diag.failAt(c, "there is no column {s} for the key", .{c});
+            }
+        }
+        if (primaries > 1) return p.diag.fail("a table has only one PRIMARY KEY", .{});
+        return .{ .create_table = .{ .name = name, .columns = columns.items, .exists = exists, .temporary = temporary, .rules = .{ .defaults = defaults.items, .checks = checks.items, .keys = keys.items } } };
+    }
+
+    /// The text of an expression in parentheses.
+    fn conditionText(p: *Parser) Error![]const u8 {
+        try p.expect("(");
+        const start = p.here();
+        _ = try p.expr();
+        const text = p.textSince(start);
+        try p.expect(")");
+        return text;
+    }
+
+    fn defaultText(p: *Parser) Error![]const u8 {
+        const start = p.here();
+        _ = try p.sum();
+        return p.textSince(start);
+    }
+
+    fn createAs(p: *Parser, name: []const u8, exists: IfExists, temporary: bool, columns: []const []const u8) Error!Statement {
+        var query: *const Select = try p.select();
+        if (try p.accept("with")) {
+            const no = try p.accept("no");
+            try p.expect("data");
+            if (no) {
+                const none = try p.all(.{ .query = .{ .select = query, .alias = "", .columns = &.{} } });
+                none.limit = 0;
+                query = none;
+            }
+        }
+        return .{ .create_table_as = .{ .name = name, .select = query, .exists = exists, .columns = columns, .temporary = temporary } };
     }
 
     fn drop(p: *Parser) Error!Statement {
+        const kinds = .{ .{ "view", .view }, .{ "macro", .macro }, .{ "function", .macro }, .{ "sequence", .sequence }, .{ "schema", .schema } };
+        const kind: ?define.Kind = inline for (kinds) |k| {
+            if (try p.accept(k[0])) break k[1];
+        } else table: {
+            try p.expect("table");
+            break :table null;
+        };
+        const table_macro = kind == .macro and try p.accept("table");
+        const if_exists = try p.accept("if");
+        if (if_exists) try p.expect("exists");
+        const name = try p.tableName();
+        const cascade = try p.accept("cascade");
+        if (!cascade) _ = try p.accept("restrict");
+        if (kind) |k| return .{ .forget = .{ .kind = if (table_macro) .table_macro else k, .name = name, .if_exists = if_exists, .cascade = cascade } };
+        return .{ .drop_table = .{ .name = name, .if_exists = if_exists } };
+    }
+
+    fn alter(p: *Parser) Error!Statement {
         try p.expect("table");
         const if_exists = try p.accept("if");
         if (if_exists) try p.expect("exists");
-        return .{ .drop_table = .{ .name = try p.tableName(), .if_exists = if_exists } };
+        const name = try p.tableName();
+        const what: Alteration = if (try p.accept("add")) add: {
+            _ = try p.accept("column");
+            const if_missing = try p.accept("if");
+            if (if_missing) {
+                try p.expect("not");
+                try p.expect("exists");
+            }
+            var column: ColumnDef = .{ .name = try p.identifier(), .type = try p.typeName() };
+            const default = if (try p.accept("default")) try p.defaultText() else null;
+            if (try p.accept("not")) {
+                try p.expect("null");
+                column.not_null = true;
+            }
+            break :add .{ .add = .{ .column = column, .default = default, .if_missing = if_missing } };
+        } else if (try p.accept("drop")) dropped: {
+            _ = try p.accept("column");
+            const missing_ok = try p.accept("if");
+            if (missing_ok) try p.expect("exists");
+            break :dropped .{ .drop = .{ .column = try p.identifier(), .if_exists = missing_ok } };
+        } else if (try p.accept("rename")) rename: {
+            if (try p.accept("to")) break :rename .{ .rename = try p.identifier() };
+            _ = try p.accept("column");
+            const from = try p.identifier();
+            try p.expect("to");
+            break :rename .{ .rename_column = .{ .from = from, .to = try p.identifier() } };
+        } else changed: {
+            try p.expect("alter");
+            _ = try p.accept("column");
+            const column = try p.identifier();
+            if (try p.accept("drop")) {
+                if (try p.accept("default")) break :changed .{ .default = .{ .column = column, .text = null } };
+                try p.expect("not");
+                try p.expect("null");
+                break :changed .{ .not_null = .{ .column = column, .value = false } };
+            }
+            if (try p.accept("set")) {
+                if (try p.accept("default")) break :changed .{ .default = .{ .column = column, .text = try p.defaultText() } };
+                if (try p.accept("not")) {
+                    try p.expect("null");
+                    break :changed .{ .not_null = .{ .column = column, .value = true } };
+                }
+                try p.expect("data");
+            }
+            try p.expect("type");
+            const to = try p.typeName();
+            break :changed .{ .type = .{ .column = column, .type = to, .value = if (try p.accept("using")) try p.expr() else null } };
+        };
+        return .{ .alter = .{ .name = name, .if_exists = if_exists, .what = what } };
+    }
+
+    /// RETURNING, which is not there most of the time.
+    fn returning(p: *Parser) Error![]const SelectItem {
+        var items: std.ArrayList(SelectItem) = .empty;
+        if (try p.accept("returning")) while (true) {
+            try items.append(p.arena, try p.selectItem());
+            if (!try p.accept(",")) break;
+        };
+        return items.items;
     }
 
     fn delete(p: *Parser) Error!Statement {
         try p.expect("from");
         const name = try p.tableName();
-        return .{ .change = .{ .name = name, .where = if (try p.accept("where")) try p.expr() else null } };
+        const as = if (p.at("using") or p.at("returning")) null else try p.alias();
+        var from: std.ArrayList(*const From) = .empty;
+        if (try p.accept("using")) try p.plainFrom(&from);
+        const where = if (try p.accept("where")) try p.expr() else null;
+        return .{ .change = .{ .name = name, .alias = as, .from = from.items, .where = where, .returning = try p.returning() } };
     }
 
-    fn update(p: *Parser) Error!Statement {
-        const name = try p.tableName();
-        try p.expect("set");
+    /// Tables without LATERAL and SEMI JOIN, which only a SELECT has a place for.
+    fn plainFrom(p: *Parser, from: *std.ArrayList(*const From)) Error!void {
+        const before = .{ p.conditions.items.len, p.laterals.items.len };
+        try p.fromList(from);
+        if (p.conditions.items.len > before[0] or p.laterals.items.len > before[1]) return p.diag.fail("LATERAL, SEMI JOIN and ANTI JOIN are not supported here", .{});
+    }
+
+    const Setting = struct { columns: []const []const u8, values: []const *const Expr };
+
+    fn settings(p: *Parser) Error!Setting {
         var columns: std.ArrayList([]const u8) = .empty;
         var values: std.ArrayList(*const Expr) = .empty;
         while (true) {
@@ -641,17 +1042,321 @@ pub const Parser = struct {
             try values.append(p.arena, try p.expr());
             if (!try p.accept(",")) break;
         }
-        return .{ .change = .{ .name = name, .columns = columns.items, .values = values.items, .where = if (try p.accept("where")) try p.expr() else null } };
+        return .{ .columns = columns.items, .values = values.items };
+    }
+
+    fn update(p: *Parser) Error!Statement {
+        const name = try p.tableName();
+        const as = if (p.at("set")) null else try p.alias();
+        try p.expect("set");
+        const given = try p.settings();
+        var from: std.ArrayList(*const From) = .empty;
+        if (try p.accept("from")) try p.plainFrom(&from);
+        const where = if (try p.accept("where")) try p.expr() else null;
+        return .{ .change = .{ .name = name, .alias = as, .from = from.items, .columns = given.columns, .values = given.values, .where = where, .returning = try p.returning() } };
     }
 
     fn insert(p: *Parser) Error!Statement {
+        var result: Insert = .{ .name = "", .select = null };
+        if (try p.accept("or")) {
+            const replace = try p.accept("replace");
+            if (!replace) try p.expect("ignore");
+            result.conflict = .{ .action = if (replace) .replace else .nothing };
+        }
+        try p.expect("into");
+        result.name = try p.tableName();
+        if (try p.accept("by")) {
+            result.by_name = !try p.accept("position");
+            if (result.by_name) try p.expect("name");
+        } else result.columns = try p.columnNames();
+        if (try p.accept("default")) {
+            try p.expect("values");
+        } else {
+            p.defaults = p.at("values");
+            defer p.defaults = false;
+            result.select = try p.select();
+        }
+        if (try p.accept("on")) {
+            try p.expect("conflict");
+            if (result.conflict != null) return p.diag.fail("OR and ON CONFLICT exclude each other", .{});
+            const key = try p.columnNames();
+            try p.expect("do");
+            if (try p.accept("nothing")) {
+                result.conflict = .{ .key = key, .action = .nothing };
+            } else {
+                try p.expect("update");
+                try p.expect("set");
+                const given = try p.settings();
+                result.conflict = .{ .key = key, .action = .update, .columns = given.columns, .values = given.values, .where = if (try p.accept("where")) try p.expr() else null };
+            }
+        }
+        result.returning = try p.returning();
+        return .{ .insert = result };
+    }
+
+    fn merge(p: *Parser) Error!Statement {
         try p.expect("into");
         const name = try p.tableName();
-        const columns = try p.columnNames();
-        return .{ .insert = .{ .name = name, .columns = columns, .select = try p.select() } };
+        var result: Merge = .{ .name = name, .alias = if (p.at("using")) name else try p.alias() orelse name, .source = undefined, .on = undefined, .clauses = &.{} };
+        try p.expect("using");
+        var from: std.ArrayList(*const From) = .empty;
+        const before = .{ p.conditions.items.len, p.laterals.items.len };
+        try from.append(p.arena, try p.fromItem());
+        if (p.conditions.items.len > before[0] or p.laterals.items.len > before[1]) return p.diag.fail("SEMI JOIN and ANTI JOIN are not supported here", .{});
+        result.source = from.items[0];
+        if (p.at("using")) return p.diag.fail("MERGE with USING for the columns is not supported yet", .{});
+        try p.expect("on");
+        result.on = try p.expr();
+        var clauses: std.ArrayList(Merge.Clause) = .empty;
+        while (try p.accept("when")) {
+            const matched = !try p.accept("not");
+            try p.expect("matched");
+            if (p.at("by")) return p.diag.failAt(p.token.text, "WHEN NOT MATCHED BY is not supported yet", .{});
+            const only = if (try p.accept("and")) try p.expr() else null;
+            try p.expect("then");
+            var clause: Merge.Clause = .{ .matched = matched, .condition = only, .action = .nothing };
+            if (try p.accept("do")) {
+                try p.expect("nothing");
+            } else if (matched) {
+                if (try p.accept("delete")) clause.action = .delete else {
+                    try p.expect("update");
+                    try p.expect("set");
+                    const given = try p.settings();
+                    clause.action = .update;
+                    clause.columns = given.columns;
+                    clause.values = given.values;
+                }
+            } else {
+                try p.expect("insert");
+                clause.action = .insert;
+                if (try p.accept("*")) clause.all = true else {
+                    clause.columns = try p.columnNames();
+                    try p.expect("values");
+                    try p.expect("(");
+                    var values: std.ArrayList(*const Expr) = .empty;
+                    while (true) {
+                        try values.append(p.arena, try p.expr());
+                        if (!try p.accept(",")) break;
+                    }
+                    try p.expect(")");
+                    clause.values = values.items;
+                }
+            }
+            try clauses.append(p.arena, clause);
+        }
+        if (clauses.items.len == 0) return p.unexpected("WHEN");
+        if (p.at("returning")) return p.diag.failAt(p.token.text, "RETURNING is not supported for MERGE yet", .{});
+        result.clauses = clauses.items;
+        return .{ .merge = result };
+    }
+
+    fn prepare(p: *Parser) Error!Statement {
+        const name = try p.identifier();
+        try p.expect("as");
+        if (p.at("prepare") or p.at("execute")) return p.unexpected("a statement");
+        const start = p.here();
+        p.preparing = true;
+        defer p.preparing = false;
+        p.marks = 0;
+        _ = try p.statement();
+        return .{ .define = .{ .what = .{ .kind = .prepared, .name = name, .text = p.textSince(start) }, .exists = .replace } };
+    }
+
+    /// The prepared statement, with the values in it.
+    fn runPrepared(p: *Parser) Error!Statement {
+        const name = try p.identifier();
+        const found = if (p.definitions) |d| d.find(.prepared, name) else null;
+        const what = found orelse return p.diag.failAt(name, "there is no prepared statement {s}", .{name});
+        var params: std.ArrayList(Param) = .empty;
+        if (try p.accept("(")) {
+            while (!p.at(")")) {
+                var param: Param = .{ .name = try std.fmt.allocPrint(p.arena, "{d}", .{params.items.len + 1}), .expr = undefined };
+                if (p.token.tag == .word) {
+                    const before = p.*;
+                    try p.advance();
+                    const named = p.token.tag == .symbol and try p.assigns();
+                    if (named) param.name = before.token.text else p.* = before;
+                }
+                param.expr = try p.expr();
+                try params.append(p.arena, param);
+                if (!try p.accept(",")) break;
+            }
+            try p.expect(")");
+        }
+        var inner = try p.within(what.text, params.items);
+        return inner.statement();
+    }
+
+    /// A parser for text that was written somewhere else.
+    fn within(p: *Parser, text: []const u8, params: []const Param) Error!Parser {
+        try p.grow(10);
+        var result: Parser = .{
+            .arena = p.arena,
+            .source = text,
+            .diag = p.diag,
+            .definitions = p.definitions,
+            .params = params,
+            .depth = p.depth,
+            .operators = p.operators,
+            .invented = p.invented,
+        };
+        try result.advance();
+        return result;
+    }
+
+    /// Ends what `within` has begun.
+    fn after(p: *Parser, inner: *const Parser) Error!void {
+        if (inner.token.tag != .end) return p.diag.fail("a view or macro has something after its end", .{});
+        p.operators = inner.operators;
+        p.invented = inner.invented;
+    }
+
+    /// Views and macros that use each other can double in size with each step.
+    fn grow(p: *Parser, by: usize) Error!void {
+        p.operators += by;
+        if (p.operators > max_operators) return p.diag.fail("the query has too many operators", .{});
+    }
+
+    /// What a parameter stands for. It is there again each time.
+    fn paramNamed(p: *Parser, name: []const u8) Error!?*const Expr {
+        for (p.params) |x| if (std.ascii.eqlIgnoreCase(x.name, name)) {
+            var size: usize = 0;
+            measure(*const Expr, x.expr, &size);
+            try p.grow(size);
+            return x.expr;
+        };
+        return null;
+    }
+
+    fn measure(comptime T: type, v: T, size: *usize) void {
+        if (size.* > max_operators) return;
+        if (T == *const Expr) size.* += 1;
+        switch (@typeInfo(T)) {
+            .pointer => |x| if (x.child == u8) {} else if (x.size == .one) measure(x.child, v.*, size) else for (v) |item| measure(x.child, item, size),
+            .optional => |o| if (v) |x| measure(o.child, x, size),
+            .@"struct" => |x| inline for (x.fields) |f| measure(f.type, @field(v, f.name), size),
+            .@"union" => switch (v) {
+                inline else => |x| measure(@TypeOf(x), x, size),
+            },
+            else => {},
+        }
+    }
+
+    /// ? or $1 or $name, after the first character.
+    fn mark(p: *Parser) Error!*const Expr {
+        const start = p.token.text;
+        var name: []const u8 = undefined;
+        if (try p.accept("?")) {
+            p.marks += 1;
+            name = try std.fmt.allocPrint(p.arena, "{d}", .{p.marks});
+        } else {
+            try p.expect("$");
+            if (p.token.tag != .number and p.token.tag != .word) return p.unexpected("the number or name of a value");
+            name = p.token.text;
+            try p.advance();
+        }
+        if (p.preparing) return p.new(.{ .number = .{ .value = 1, .scale = 0 } });
+        return try p.paramNamed(name) orelse p.diag.failAt(start, "there is no value for the parameter {s}", .{name});
+    }
+
+    /// The arguments of a macro.
+    fn arguments(p: *Parser, what: *const define.Definition) Error![]const Param {
+        const params = try p.arena.alloc(Param, what.names.len);
+        const given = try p.arena.alloc(bool, what.names.len);
+        @memset(given, false);
+        for (params, what.names) |*to, name| to.* = .{ .name = name, .expr = undefined };
+        try p.expect("(");
+        var n: usize = 0;
+        while (!p.at(")")) : (n += 1) {
+            var at_ = n;
+            if (p.token.tag == .word) {
+                const before = p.*;
+                try p.advance();
+                if (p.token.tag == .symbol and try p.assigns()) {
+                    at_ = for (what.names, 0..) |name, i| {
+                        if (std.ascii.eqlIgnoreCase(name, before.token.text)) break i;
+                    } else return p.diag.failAt(before.token.text, "the macro {s} has no parameter {s}", .{ what.name, before.token.text });
+                } else p.* = before;
+            }
+            if (at_ >= params.len or given[at_]) return p.diag.failAt(p.token.text, "the macro {s} takes {d} values", .{ what.name, params.len });
+            given[at_] = true;
+            params[at_].expr = try p.expr();
+            if (!try p.accept(",")) break;
+        }
+        try p.expect(")");
+        for (params, given, what.defaults) |*to, is_given, text| {
+            if (is_given) continue;
+            if (text.len == 0) return p.diag.fail("the macro {s} needs a value for {s}", .{ what.name, to.name });
+            var inner = try p.within(text, &.{});
+            to.expr = try inner.expr();
+            try p.after(&inner);
+        }
+        return params;
+    }
+
+    fn viewNamed(p: *Parser, name: []const u8, as: []const u8, columns: []const []const u8) Error!?*const From {
+        const d = p.definitions orelse return null;
+        for (p.known.items) |n| if (std.ascii.eqlIgnoreCase(n, name)) return null;
+        const what = d.find(.view, name) orelse return null;
+        var inner = try p.within(what.text, &.{});
+        const query = try inner.select();
+        try p.after(&inner);
+        const item = try p.arena.create(From);
+        item.* = .{ .query = .{ .select = query, .alias = as, .columns = if (columns.len > 0) columns else what.names } };
+        return item;
+    }
+
+    /// A table or a view.
+    fn named_(p: *Parser, name: []const u8) Error!From {
+        if (try p.viewNamed(name, name, &.{})) |view| return view.*;
+        return .{ .table = .{ .name = name, .alias = name, .columns = &.{} } };
+    }
+
+    /// What the database says about itself, with the types that the columns have.
+    fn systemTable(p: *Parser, what: System, as: []const u8) Error!*const From {
+        const Column = struct { []const u8, ?table.Type };
+        const whole: table.Type = .{ .kind = .bigint };
+        const int: table.Type = .{ .kind = .bigint, .bits = 32 };
+        const truth_: table.Type = .{ .kind = .boolean };
+        const columns: []const Column = switch (what.what) {
+            .tables => &.{ .{ "table_catalog", null }, .{ "table_schema", null }, .{ "table_name", null }, .{ "table_type", null } },
+            .columns => &.{ .{ "table_catalog", null }, .{ "table_schema", null }, .{ "table_name", null }, .{ "column_name", null }, .{ "ordinal_position", int }, .{ "column_default", null }, .{ "is_nullable", null }, .{ "data_type", null } },
+            .duckdb_tables => &.{ .{ "database_name", null }, .{ "schema_name", null }, .{ "table_name", null }, .{ "temporary", truth_ }, .{ "has_primary_key", truth_ }, .{ "estimated_size", whole }, .{ "column_count", whole } },
+            .table_info => &.{ .{ "cid", int }, .{ "name", null }, .{ "type", null }, .{ "notnull", truth_ }, .{ "dflt_value", null }, .{ "pk", truth_ } },
+            .views => &.{ .{ "view_name", null }, .{ "sql", null } },
+        };
+        const items = try p.arena.alloc(SelectItem, columns.len);
+        for (items, columns) |*item, c| {
+            const e = try p.new(.{ .column = .{ .name = c[0] } });
+            item.* = .{ .expr = .{ .expr = if (c[1]) |t| try p.new(.{ .cast = .{ .value = e, .type = t } }) else e, .name = c[0], .named = true } };
+        }
+        const query = try p.all(.{ .system = what });
+        query.items = items;
+        const item = try p.arena.create(From);
+        item.* = .{ .query = .{ .select = query, .alias = as, .columns = &.{} } };
+        return item;
+    }
+
+    fn pragma(p: *Parser) Error!*const Select {
+        const name = try p.identifier();
+        if (std.ascii.eqlIgnoreCase(name, "show_tables")) {
+            const query = try p.all((try p.systemTable(.{ .what = .duckdb_tables }, "")).*);
+            query.items = try p.arena.dupe(SelectItem, &.{.{ .expr = .{ .expr = try p.new(.{ .column = .{ .name = "table_name" } }), .name = "name", .named = true } }});
+            return query;
+        }
+        if (!std.ascii.eqlIgnoreCase(name, "table_info")) return p.diag.failAt(name, "PRAGMA {s} is not supported yet", .{name});
+        try p.expect("(");
+        const of = if (p.token.tag == .string) try p.string() else try p.tableName();
+        try p.expect(")");
+        return p.all((try p.systemTable(.{ .what = .table_info, .name = of }, "")).*);
     }
 
     fn set(p: *Parser) Error!Statement {
+        if (try p.accept("variable")) {
+            const name = try p.identifier();
+            if (!try p.accept("=")) try p.expect("to");
+            return .{ .set_variable = .{ .name = name, .value = try p.expr() } };
+        }
         if (!try p.accept("threads")) return p.unexpected("THREADS, the only setting that is supported");
         if (!try p.accept("=")) try p.expect("to");
         const n = try p.unsigned();
@@ -730,11 +1435,11 @@ pub const Parser = struct {
         if (format == .parquet) {
             if (to) return p.diag.fail("writing Parquet files is not supported yet", .{});
             if (given or delimiter != null) return p.diag.fail("HEADER and DELIMITER are for CSV files", .{});
-            return .{ .insert = .{ .name = name, .columns = &.{}, .select = try p.all(.{ .file = .{ .path = path, .format = .parquet, .alias = "", .columns = &.{} } }) } };
+            return .{ .insert = .{ .name = name, .select = try p.all(.{ .file = .{ .path = path, .format = .parquet, .alias = "", .columns = &.{} } }) } };
         }
         if (!to) return .{ .copy = .{ .name = name, .path = path, .header = header, .delimiter = delimiter orelse ',' } };
         return .{ .copy_to = .{
-            .select = query orelse try p.all(.{ .table = .{ .name = name, .alias = "", .columns = &.{} } }),
+            .select = query orelse try p.all(try p.named_(name)),
             .path = path,
             .header = header,
             .delimiter = delimiter orelse ',',
@@ -757,6 +1462,11 @@ pub const Parser = struct {
         try p.nest();
         defer p.depth -= 1;
         var with: std.ArrayList(With) = .empty;
+        const outer_names = p.known.items.len;
+        defer p.known.shrinkRetainingCapacity(outer_names);
+        // Only the rows of INSERT itself can have DEFAULT.
+        const defaults = p.defaults;
+        p.defaults = false;
         if (try p.accept("with")) {
             const recursive = try p.accept("recursive");
             while (true) {
@@ -766,13 +1476,17 @@ pub const Parser = struct {
                 // What is read once or never costs nothing more either way.
                 if (try p.accept("not")) try p.expect("materialized") else _ = try p.accept("materialized");
                 try p.expect("(");
+                if (recursive) try p.known.append(p.arena, name);
                 const query = try p.select();
                 try p.expect(")");
+                try p.known.append(p.arena, name);
                 try with.append(p.arena, .{ .name = name, .columns = columns, .select = query, .recursive = recursive });
                 if (!try p.accept(",")) break;
             }
         }
+        p.defaults = defaults;
         const result = try p.sets();
+        p.defaults = false;
         if (result.with.len > 0) return p.diag.fail("WITH inside of WITH needs parentheses around FROM", .{});
         result.with = with.items;
         result.order_by = try p.orderBy();
@@ -944,15 +1658,13 @@ pub const Parser = struct {
         }
         if (try p.accept("values")) return p.all(.{ .values = .{ .rows = try p.rows(), .alias = "", .columns = &.{} } });
         if (try p.accept("table")) {
-            const name = try p.tableName();
-            return p.all(.{ .table = .{ .name = name, .alias = name, .columns = &.{} } });
+            return p.all(try p.named_(try p.tableName()));
         }
         if (p.at("describe") or p.at("summarize")) {
             const describe = p.at("describe");
             try p.advance();
             const query = if (p.startsSelect() or p.at("(")) try p.select() else query: {
-                const name = try p.tableName();
-                break :query try p.all(.{ .table = .{ .name = name, .alias = name, .columns = &.{} } });
+                break :query try p.all(try p.named_(try p.tableName()));
             };
             return p.all(.{ .summary = .{ .select = query, .what = if (describe) .describe else .summarize } });
         }
@@ -1052,7 +1764,7 @@ pub const Parser = struct {
     /// Whether a comma before this was the last one.
     fn endsList(p: *const Parser) bool {
         if (p.token.tag == .end) return true;
-        for ([_][]const u8{ "from", "where", "group", "having", "qualify", "window", "order", "limit", "offset", "union", "except", "intersect", ")", ";" }) |word| if (p.at(word)) return true;
+        for ([_][]const u8{ "from", "where", "group", "having", "qualify", "window", "returning", "order", "limit", "offset", "union", "except", "intersect", ")", ";" }) |word| if (p.at(word)) return true;
         return false;
     }
 
@@ -1666,10 +2378,34 @@ pub const Parser = struct {
                 return item;
             }
             if (p.at("(") and (is(name, "range") or is(name, "generate_series"))) return p.series(name, item);
+            if (p.at("(") and is(name, "duckdb_tables") or p.at("(") and is(name, "duckdb_views")) {
+                try p.expect("(");
+                try p.expect(")");
+                return p.systemTable(.{ .what = if (is(name, "duckdb_tables")) .duckdb_tables else .views }, try p.alias() orelse name);
+            }
+            if (p.at("(") and is(name, "pragma_table_info")) {
+                try p.expect("(");
+                const of = try p.string();
+                try p.expect(")");
+                return p.systemTable(.{ .what = .table_info, .name = of }, try p.alias() orelse name);
+            }
+            if (p.at("(")) if (p.definitions) |d| if (d.find(.table_macro, name)) |what| {
+                var inner = try p.within(what.text, try p.arguments(what));
+                const query = try inner.select();
+                try p.after(&inner);
+                item.* = .{ .query = .{ .select = query, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
+                return item;
+            };
             const full = try p.restOfName(name);
+            if (is(full, "information_schema.tables") or is(full, "information_schema.columns")) {
+                const tables = is(full, "information_schema.tables");
+                return p.systemTable(.{ .what = if (tables) .tables else .columns }, try p.alias() orelse if (tables) "tables" else "columns");
+            }
             // Without an alias, columns are found by the last part.
             const as = try p.alias() orelse if (full.ptr == name.ptr) name else if (std.mem.indexOfScalar(u8, full, '.')) |i| full[i + 1 ..] else full;
-            item.* = .{ .table = .{ .name = full, .alias = as, .columns = try p.columnNames() } };
+            const columns = try p.columnNames();
+            if (try p.viewNamed(full, as, columns)) |view| return view;
+            item.* = .{ .table = .{ .name = full, .alias = as, .columns = columns } };
         }
         return item;
     }
@@ -2088,13 +2824,36 @@ pub const Parser = struct {
                 return p.new(.{ .number = .{ .value = parsed.value, .scale = parsed.scale } });
             },
             .string => return p.new(.{ .string = try p.string() }),
-            .quoted => return p.columnOf(try p.identifier()),
+            .quoted => {
+                const name = try p.identifier();
+                if (!p.at(".")) if (try p.paramNamed(name)) |e| return e;
+                return p.columnOf(name);
+            },
             .word => {
                 if (try p.accept("case")) return p.case();
                 if (try p.accept("null")) return p.new(.null);
                 if (try p.accept("true")) return p.new(.{ .boolean = true });
                 if (try p.accept("false")) return p.new(.{ .boolean = false });
                 const name = try p.identifier();
+                if (!p.at("(") and !p.at(".")) if (try p.paramNamed(name)) |e| return e;
+                if (p.defaults and !p.at("(") and !p.at(".") and std.ascii.eqlIgnoreCase(name, "default")) return p.callOf(default_value, &.{});
+                if (p.at("(") and std.ascii.eqlIgnoreCase(name, "getvariable")) {
+                    try p.expect("(");
+                    const of = try p.string();
+                    try p.expect(")");
+                    const found = if (p.definitions) |d| d.find(.variable, of) else null;
+                    const v = found orelse return p.new(.null);
+                    const text = if (v.missing) try p.new(.null) else try p.new(.{ .string = v.text });
+                    return p.new(.{ .cast = .{ .value = text, .type = v.type } });
+                }
+                if (p.at("(")) if (p.definitions) |d| if (d.find(.macro, name)) |what| {
+                    try p.nest();
+                    defer p.depth -= 1;
+                    var inner = try p.within(what.text, try p.arguments(what));
+                    const e = try inner.expr();
+                    try p.after(&inner);
+                    return e;
+                };
                 if (p.token.tag == .string and std.ascii.eqlIgnoreCase(name, "date")) return p.date(try p.string());
                 if (p.token.tag == .string and std.ascii.eqlIgnoreCase(name, "timestamp")) {
                     const text = try p.string();
@@ -2116,7 +2875,7 @@ pub const Parser = struct {
                 try p.expect(")");
                 return p.afterCall(name, e);
             },
-            else => return p.unexpected("an expression"),
+            else => if (p.at("?") or p.at("$")) return p.mark() else return p.unexpected("an expression"),
         }
     }
 
@@ -2421,10 +3180,10 @@ pub const Parser = struct {
 
     fn isReserved(text: []const u8) bool {
         const reserved = [_][]const u8{
-            "select",     "from",  "where", "group", "order", "by",    "limit", "offset", "having",  "and",     "or",   "as",    "between", "not",     "in",          "is",     "like",      "on",
-            "join",       "inner", "left",  "right", "full",  "cross", "using", "case",   "when",    "values",  "then", "else",  "end",     "null",    "union",       "except", "intersect", "with",
-            "distinct",   "asc",   "desc",  "nulls", "true",  "false", "for",   "window", "qualify", "natural", "asof", "outer", "pivot",   "unpivot", "tablesample", "into",   "semi",      "anti",
-            "positional",
+            "select",   "from",       "where", "group", "order", "by",    "limit", "offset", "having",  "and",     "or",   "as",    "between", "not",     "in",          "is",     "like",      "on",
+            "join",     "inner",      "left",  "right", "full",  "cross", "using", "case",   "when",    "values",  "then", "else",  "end",     "null",    "union",       "except", "intersect", "with",
+            "distinct", "asc",        "desc",  "nulls", "true",  "false", "for",   "window", "qualify", "natural", "asof", "outer", "pivot",   "unpivot", "tablesample", "into",   "returning", "semi",
+            "anti",     "positional",
         };
         for (reserved) |word| if (std.ascii.eqlIgnoreCase(word, text)) return true;
         return false;

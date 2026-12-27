@@ -524,8 +524,14 @@ pub const Table = struct {
     rows: usize = 0,
     /// The database that it belongs to, if that is a file.
     store: ?*storage.Store = null,
+    rules: Rules = .{},
+    /// Stays the same while the table has other names and columns.
+    id: u64 = 0,
+    /// Found without the name of its database, whatever the current one is.
+    temporary: bool = false,
 
     pub fn deinit(t: *Table, gpa: Allocator) void {
+        t.rules.deinit(gpa);
         for (t.columns) |*c| c.deinit(gpa);
         gpa.free(t.columns);
         gpa.free(t.name);
@@ -534,6 +540,49 @@ pub const Table = struct {
     pub fn find(t: *const Table, name: []const u8) ?usize {
         for (t.columns, 0..) |c, i| if (std.ascii.eqlIgnoreCase(c.name, name)) return i;
         return null;
+    }
+};
+
+/// What a table asks of its rows. Expressions are kept as text.
+pub const Rules = struct {
+    defaults: []const Default = &.{},
+    checks: []const []const u8 = &.{},
+    keys: []const Key = &.{},
+    memory: std.heap.ArenaAllocator.State = .{},
+
+    pub const Default = struct { column: []const u8, text: []const u8 };
+    /// No two rows have the same values in all of these, unless one is NULL.
+    pub const Key = struct { columns: []const []const u8, primary: bool };
+
+    pub fn isEmpty(r: *const Rules) bool {
+        return r.defaults.len == 0 and r.checks.len == 0 and r.keys.len == 0;
+    }
+
+    pub fn defaultOf(r: *const Rules, column: []const u8) ?[]const u8 {
+        for (r.defaults) |d| if (std.ascii.eqlIgnoreCase(d.column, column)) return d.text;
+        return null;
+    }
+
+    pub fn copy(r: *const Rules, gpa: Allocator) Allocator.Error!Rules {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const defaults = try a.alloc(Default, r.defaults.len);
+        for (defaults, r.defaults) |*to, d| to.* = .{ .column = try a.dupe(u8, d.column), .text = try a.dupe(u8, d.text) };
+        const checks = try a.alloc([]const u8, r.checks.len);
+        for (checks, r.checks) |*to, c| to.* = try a.dupe(u8, c);
+        const keys = try a.alloc(Key, r.keys.len);
+        for (keys, r.keys) |*to, k| {
+            const columns = try a.alloc([]const u8, k.columns.len);
+            for (columns, k.columns) |*c, name| c.* = try a.dupe(u8, name);
+            to.* = .{ .columns = columns, .primary = k.primary };
+        }
+        return .{ .defaults = defaults, .checks = checks, .keys = keys, .memory = arena.state };
+    }
+
+    pub fn deinit(r: *Rules, gpa: Allocator) void {
+        r.memory.promote(gpa).deinit();
+        r.* = .{};
     }
 };
 
@@ -546,6 +595,7 @@ pub const Catalog = struct {
     /// `t` is in the current database, and `x.t` in the database x.
     pub fn find(c: Catalog, name: []const u8) ?usize {
         for (c.tables, 0..) |t, i| if (t.store == c.current and std.ascii.eqlIgnoreCase(t.name, name)) return i;
+        for (c.tables, 0..) |t, i| if (t.temporary and std.ascii.eqlIgnoreCase(t.name, name)) return i;
         const point = std.mem.indexOfScalar(u8, name, '.') orelse return null;
         for (c.tables, 0..) |t, i| if (std.ascii.eqlIgnoreCase(databaseName(t.store), name[0..point]) and std.ascii.eqlIgnoreCase(t.name, name[point + 1 ..])) return i;
         return null;

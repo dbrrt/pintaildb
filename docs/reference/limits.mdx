@@ -10,14 +10,15 @@ Each of these gives an error.
 
 | Area | Missing |
 | --- | --- |
-| Queries | Views, `REPEATABLE` for samples, `COLUMNS` outside of the `SELECT` list, `DISTINCT ON` with `QUALIFY` |
+| Queries | `REPEATABLE` for samples, `COLUMNS` outside of the `SELECT` list, `DISTINCT ON` with `QUALIFY` |
 | Joins | A join in parentheses on the right side of an outer join; `ASOF` and `POSITIONAL` joins of more than one table on each side; `LATERAL` for subqueries that give more than one row |
 | `PIVOT` | `ON` several columns, and `UNPIVOT` of expressions |
 | Subqueries | A correlated subquery with groups, or with a `LIMIT` above 1; `(a, b) IN (SELECT ...)` outside of `WHERE` or with `NOT`; `= ALL` and `<> ANY`; a correlated `IN` outside of `WHERE` if it can meet `NULL`; correlated subqueries in the `SELECT` list of a query with groups |
 | Window functions | `RANGE` with a distance over `DOUBLE` values |
 | Expressions | <code>\|\|</code> of several columns in the condition of an outer join |
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
-| Changing data | `UPDATE ... FROM`, `DELETE ... USING`, `RETURNING`, `ALTER TABLE`, transactions |
+| Changing data | `RETURNING` with `ON CONFLICT DO UPDATE` or `MERGE`, foreign keys, savepoints, `ATTACH` inside of a transaction; renaming, dropping or changing columns of a table with `CHECK`; `MERGE` with several clauses, of which one changes a key |
+| Database files | `DEFAULT`, `CHECK`, `UNIQUE` and `PRIMARY KEY`, and views, macros, sequences and schemas. They work in memory |
 | Types | `TIMESTAMPTZ`, `TIME`, `INTERVAL` as a column, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
 | Files | Writing Parquet, JSON, options of `read_csv` other than `header`, `delim`, `sep` and `all_varchar`, several files at once |
 | Columns of Parquet files | Lists, structs and maps, `TIME`, `BLOB`, `UUID`, `DECIMAL` above 18 digits, integers above 63 bits, times with nanoseconds that are not 0, and compression with Brotli. The other columns of such a file can be read |
@@ -39,6 +40,7 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | `FLOAT` in a Parquet file | `DOUBLE`, with the same value | `FLOAT` |
 | A Parquet timestamp in UTC | `TIMESTAMP`, in UTC | `TIMESTAMPTZ`, shown in the time zone of the session |
 | `WITH RECURSIVE` that never ends, with a `LIMIT` that is not directly on its rows | Runs until memory is full | Can stop at the limit |
+| A row that `UPDATE FROM` or `MERGE` matches several times | Gets the values of the first match | Any of them |
 | `5 // 0` and `5 % 0` of whole numbers | `NULL` | An error |
 | A call with only constants that fails, in a branch of `CASE` that is never taken | An error | Ignored |
 | `mode(x)` when several values are equally frequent | The one that comes first | Any of them |

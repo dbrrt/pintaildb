@@ -262,7 +262,7 @@ const Rewriter = struct {
             },
             .query => |x| .{ .alias = x.alias, .names = try r.renamed(try r.namesOf(x.select, scope), x.columns), .what = .{ .query = @constCast(item) } },
             .set => |x| if (x.by_name) return false else .{ .alias = "", .names = try r.namesOf(x.left, scope), .what = .{ .set = @constCast(item) } },
-            .summary, .pivot => return false,
+            .summary, .pivot, .system => return false,
             .join => |j| {
                 if (j.natural or j.using.len > 0 or j.kind == .positional or j.kind == .asof or j.kind == .asof_left) return false;
                 return try r.addLeaves(leaves, j.left, scope) and try r.addLeaves(leaves, j.right, scope);
@@ -518,6 +518,7 @@ const Rewriter = struct {
             .query => |x| try r.query(@constCast(x.select), scope, false),
             .summary => |x| try r.query(@constCast(x.select), scope, false),
             .pivot => |x| try r.query(@constCast(x.select), scope, false),
+            .system => {},
             .set => try r.sides(@constCast(item), scope, false),
             .join => |j| {
                 try r.readAll(j.left, scope);
@@ -986,7 +987,7 @@ const Names = struct {
         switch (item.*) {
             .table, .series, .file, .values => {},
             // Subqueries in FROM do not see the tables next to them.
-            .query, .set, .summary, .pivot => {},
+            .query, .set, .summary, .pivot, .system => {},
             .join => |x| {
                 try n.source(x.left);
                 try n.source(x.right);

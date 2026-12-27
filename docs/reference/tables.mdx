@@ -1,7 +1,7 @@
 ---
 title: Create and load tables
 sidebarTitle: Tables and files
-description: CREATE TABLE, COPY, INSERT, UPDATE, DELETE and database files.
+description: Tables, keys, transactions, views, COPY and database files.
 icon: table
 ---
 
@@ -16,13 +16,43 @@ CREATE TABLE sales (
 );
 ```
 
-[Data types](/reference/types) lists the types. A `NOT NULL` column refuses files with empty fields. There are no other constraints, such as `PRIMARY KEY`.
+[Data types](/reference/types) lists the types. A `NOT NULL` column refuses files with empty fields.
 
 Names of tables and columns are not case-sensitive. They start with a letter or `_`, and go on with letters, digits and `_`. Other names go in double quotes: `"unit price"`.
 
 `CREATE TABLE IF NOT EXISTS` does nothing if there is such a table, and `CREATE OR REPLACE TABLE` replaces it. `CREATE TABLE busy AS SELECT ...` makes a table from the result of a query. `DROP TABLE sales` removes one, and `DROP TABLE IF EXISTS` is no error without it.
 
-`SHOW TABLES` lists the tables, and `DESCRIBE sales` the columns of one.
+`CREATE TEMP TABLE` makes a table in memory, also when a database file is in use. `CREATE TABLE copy AS SELECT ... WITH NO DATA` takes only the columns.
+
+`SHOW TABLES` lists the tables and views, and `DESCRIBE sales` the columns of one. `information_schema.tables`, `information_schema.columns`, `duckdb_tables()` and `pragma_table_info('sales')` give the same as tables for queries.
+
+### Defaults, keys and checks
+
+```sql
+CREATE TABLE stock (
+  item  INTEGER PRIMARY KEY,
+  code  VARCHAR UNIQUE,
+  count INTEGER DEFAULT 0 CHECK (count >= 0)
+);
+```
+
+A row that breaks one of them is an error, and the statement changes nothing. Keys and checks can have several columns: `PRIMARY KEY (a, b)`. Keys are compared by joining the new rows with the table, so each `INSERT` into a table with a key reads the key columns. Put many rows in one statement.
+
+For now, these work for tables in memory, and not in database files.
+
+### ALTER TABLE
+
+```sql
+ALTER TABLE sales ADD COLUMN note VARCHAR DEFAULT 'none';
+ALTER TABLE sales DROP COLUMN note;
+ALTER TABLE sales RENAME COLUMN sold TO pieces;
+ALTER TABLE sales RENAME TO orders;
+ALTER TABLE orders ALTER pieces TYPE DOUBLE;
+ALTER TABLE orders ALTER city TYPE INTEGER USING length(city);
+ALTER TABLE orders ALTER day SET NOT NULL;
+```
+
+`SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL` work too.
 
 ## INSERT, UPDATE and DELETE
 
@@ -34,9 +64,67 @@ DELETE FROM sales WHERE sold IS NULL;
 TRUNCATE sales;
 ```
 
-`UPDATE` computes all new values from the old ones. `WHERE` can contain subqueries. `TRUNCATE` removes all rows. If a statement fails, the table stays as it was. There are no transactions over several statements.
+`UPDATE` computes all new values from the old ones. `WHERE` can contain subqueries. `TRUNCATE` removes all rows. If a statement fails, the table stays as it was.
 
 `UPDATE` and `DELETE` write whole columns again, so changing many rows at once is much faster than one statement for each.
+
+Other tables can say what changes. If several of their rows match, the first one counts:
+
+```sql
+UPDATE sales SET price = p.price FROM prices AS p WHERE sales.city = p.city;
+DELETE FROM sales USING closed WHERE sales.city = closed.city;
+```
+
+`INSERT INTO sales BY NAME SELECT ...` matches columns by name. `DEFAULT` in `VALUES` or after `SET` is the default of the column. `RETURNING` gives the rows that were added, changed or deleted: `DELETE FROM sales WHERE sold = 0 RETURNING city`.
+
+### Rows that are there already
+
+```sql
+INSERT INTO stock VALUES (1, 'a', 5) ON CONFLICT DO NOTHING;
+INSERT INTO stock VALUES (1, 'a', 5)
+  ON CONFLICT (item) DO UPDATE SET count = stock.count + excluded.count;
+
+MERGE INTO stock USING delivery AS d ON stock.item = d.item
+  WHEN MATCHED THEN UPDATE SET count = stock.count + d.count
+  WHEN NOT MATCHED THEN INSERT (item, count) VALUES (d.item, d.count);
+```
+
+`INSERT OR IGNORE` and `INSERT OR REPLACE` are short forms. With several keys, as here, `DO UPDATE` has to name the one it is about, so `OR REPLACE` is only for tables with one key. `MERGE` needs no key.
+
+## Transactions
+
+```sql
+BEGIN;
+DELETE FROM sales WHERE city = 'Bern';
+INSERT INTO sales SELECT * FROM bern;
+COMMIT;
+```
+
+`ROLLBACK` instead of `COMMIT` undoes everything since `BEGIN`, with tables, views and sequences that were made or dropped. After an error, `ROLLBACK` is the only way on. A database file is written once, by `COMMIT`. If a transaction changes several files, each one is written completely or not at all, but a crash can come between two of them.
+
+A table in memory is copied before a transaction first changes it, which takes as much memory again.
+
+## Views, macros and sequences
+
+```sql
+CREATE VIEW busy AS SELECT city, sum(sold) AS sold FROM sales GROUP BY city;
+CREATE MACRO with_tax(x, rate := 0.081) AS x * (1 + rate);
+CREATE MACRO top(n) AS TABLE SELECT * FROM busy ORDER BY sold DESC LIMIT n;
+CREATE SEQUENCE ids START 100;
+SELECT with_tax(price), nextval('ids') FROM sales;
+SELECT * FROM top(3);
+```
+
+Views and macros are put into the query as if you had written them there. `CREATE OR REPLACE`, `IF NOT EXISTS` and `DROP` work as for tables. `CREATE SCHEMA shop` allows names such as `shop.sales`.
+
+```sql
+PREPARE by_city AS SELECT * FROM sales WHERE city = $1 AND sold > $2;
+EXECUTE by_city('Bern', 2);
+SET VARIABLE least = 5;
+SELECT * FROM sales WHERE sold > getvariable('least');
+```
+
+All of these last as long as the session. They are not stored in database files yet.
 
 ## COPY from a file
 
@@ -102,7 +190,7 @@ SELECT count(*) FROM shop.sales;
 
 `ATTACH` makes the file if there is none. The database is called like the file, or as you say with `ATTACH 'shop.db' AS s`. After `USE shop`, names without a database mean this one, and `memory.sales` is a table in memory. `SHOW DATABASES` lists what is open, and `DETACH shop` closes it. The command line does the first two steps with `--database shop.db`.
 
-A statement has written everything to disk when it ends. If it fails, or if the computer stops in the middle, the file has nothing of it. There are no transactions over several statements yet. Many small changes are slow for this reason: put many rows in one `INSERT`, or load them with `COPY`.
+A statement has written everything to disk when it ends. If it fails, or if the computer stops in the middle, the file has nothing of it. Many small changes are slow for this reason: put them in one [transaction](#transactions), put many rows in one `INSERT`, or load them with `COPY`.
 
 Opening a file reads only the list of its tables. Columns are read when a query needs them, and then stay in memory.
 

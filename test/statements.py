@@ -1,0 +1,82 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["duckdb==2.0.1"]
+# ///
+"""Runs scripts that change and define tables in scaupdb and in DuckDB, and compares the last result.
+
+    uv run test/statements.py [--binary zig-out/bin/scaupdb] [-v]
+
+If DuckDB gives an error, scaupdb has to give one too, in its own words. -v shows them.
+"""
+import argparse, concurrent.futures as cf, csv, io, pathlib, subprocess, sys
+import duckdb
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+p.add_argument("--binary", default=str(pathlib.Path(__file__).resolve().parent.parent / "zig-out/bin/scaupdb"))
+p.add_argument("-v", action="store_true")
+a = p.parse_args()
+B = a.binary
+K="CREATE TABLE k(i INTEGER PRIMARY KEY, j INTEGER CHECK (j <> 13), s VARCHAR DEFAULT 'd'); INSERT INTO k VALUES (1,1,'a'),(2,2,'b'),(3,NULL,NULL);"
+END="; SELECT * FROM k ORDER BY ALL"
+C=[
+K+"INSERT INTO k VALUES (1,5,'x')", K+"INSERT INTO k VALUES (7,5,'x'),(7,6,'y')", K+"INSERT INTO k VALUES (NULL,5,'x')", K+"INSERT INTO k VALUES (9,13,'x')",
+K+"UPDATE k SET i = 2 WHERE i = 1", K+"UPDATE k SET i = i + 1"+END, K+"UPDATE k SET i = 5 - i"+END, K+"UPDATE k SET j = 13 WHERE i = 2", K+"UPDATE k SET i = 4"+END,
+K+"UPDATE k SET j = DEFAULT, s = DEFAULT WHERE i < 3"+END, K+"UPDATE k SET i = NULL WHERE i = 1",
+K+"INSERT INTO k VALUES (1,9,'z'),(4,4,'q'),(4,5,'r') ON CONFLICT DO NOTHING"+END,
+K+"INSERT INTO k VALUES (1,9,'z'),(4,4,'q') ON CONFLICT (i) DO UPDATE SET j = k.j + excluded.j, s = excluded.s"+END,
+K+"INSERT INTO k VALUES (1,9,'z') ON CONFLICT (i) DO UPDATE SET j = 13"+END,
+K+"INSERT INTO k VALUES (1,9,'z'),(2,9,'z') ON CONFLICT (i) DO UPDATE SET j = 7 WHERE k.j = 2"+END,
+K+"INSERT INTO k VALUES (4,1,'z'),(4,2,'y') ON CONFLICT (i) DO UPDATE SET j = excluded.j"+END,
+K+"INSERT INTO k VALUES (1,9,'z') ON CONFLICT (j) DO NOTHING", K+"INSERT OR REPLACE INTO k (i, j) VALUES (1, 50)"+END,
+K+"INSERT INTO k (j) VALUES (3)", K+"INSERT INTO k (i, i) VALUES (3, 3)", K+"INSERT INTO k VALUES (8)", K+"INSERT INTO k (i) VALUES (8)"+END,
+K+"INSERT INTO k BY NAME SELECT 5 AS i, 'n' AS s"+END, K+"INSERT INTO k BY NAME SELECT 5 AS zz",
+K+"BEGIN; DELETE FROM k; INSERT INTO k VALUES (9,9,'n'); ROLLBACK"+END,
+K+"BEGIN; UPDATE k SET j = 0; DROP TABLE k; ROLLBACK"+END, K+"BEGIN; ALTER TABLE k RENAME TO kk; CREATE TABLE k(z INTEGER); ROLLBACK"+END,
+K+"BEGIN; ALTER TABLE k ADD COLUMN q INTEGER DEFAULT 1; UPDATE k SET q = 2; COMMIT"+END, K+"BEGIN; CREATE VIEW w AS SELECT 1; ROLLBACK; SELECT * FROM w",
+K+"BEGIN; TRUNCATE k; COMMIT; INSERT INTO k VALUES (1,1,'again')"+END, K+"BEGIN; CREATE OR REPLACE TABLE k AS SELECT 1 AS i; ROLLBACK; INSERT INTO k VALUES (1,1,'x')",
+"BEGIN; BEGIN","COMMIT","ROLLBACK",
+K+"DELETE FROM k USING k AS o WHERE k.i = o.i + 1"+END, K+"DELETE FROM k AS x WHERE x.i = 2 RETURNING i, x.s", K+"UPDATE k AS x SET j = x.i * 10 WHERE x.i > 1 RETURNING *",
+K+"UPDATE k SET j = o.j FROM k AS o WHERE k.i = o.i + 1"+END, K+"DELETE FROM k WHERE i IN (SELECT i FROM k WHERE j = 1)"+END, K+"DELETE FROM k WHERE j > (SELECT avg(j) FROM k)"+END,
+K+"INSERT INTO k SELECT i + 10, j, s FROM k RETURNING i"
+,K+"MERGE INTO k USING (VALUES (1,10),(5,50)) z(a,b) ON k.i = z.a WHEN MATCHED AND k.j = 99 THEN DELETE WHEN MATCHED THEN UPDATE SET j = b WHEN NOT MATCHED AND b > 60 THEN INSERT VALUES (a,b,'m') WHEN NOT MATCHED THEN INSERT (i) VALUES (a)"+END,
+K+"MERGE INTO k USING k AS z ON k.i = z.j WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (z.i + 100, z.j, z.s)"+END,
+K+"MERGE INTO k AS t USING (SELECT 2 AS a) z ON t.i = z.a WHEN MATCHED THEN DELETE"+END,
+K+"MERGE INTO k USING (VALUES (7),(7)) z(a) ON k.i = z.a WHEN NOT MATCHED THEN INSERT (i) VALUES (a)",
+"CREATE TABLE q(a INTEGER, b INTEGER, UNIQUE(a, b)); INSERT INTO q VALUES (1,NULL),(1,NULL),(1,2); INSERT INTO q VALUES (1,2)",
+"CREATE TABLE q(a INTEGER UNIQUE, b INTEGER UNIQUE); INSERT INTO q VALUES (1,1); INSERT INTO q VALUES (2,1) ON CONFLICT DO NOTHING; SELECT * FROM q",
+"CREATE TABLE q(a INTEGER UNIQUE, b INTEGER UNIQUE); INSERT INTO q VALUES (1,1); INSERT INTO q VALUES (2,1) ON CONFLICT (a) DO NOTHING; SELECT * FROM q",
+"CREATE MACRO f(a) AS f(a) + 1; SELECT f(1)", "CREATE MACRO f(a) AS a + 1; CREATE MACRO g(a) AS f(a) * f(2); SELECT g(3), g(f(1))", "CREATE MACRO f(a) AS a+1; SELECT f(1,2)",
+"CREATE MACRO f(a, b := 3) AS a+b; SELECT f(1), f(1, b := 5), f(1, 9)", "CREATE MACRO f(a) AS (SELECT max(range) FROM range(a)); SELECT f(5)", "CREATE MACRO f(x) AS x * 2; SELECT f(1 + 2), sum(f(i)) FROM range(4) t(i)",
+"CREATE MACRO f(n) AS TABLE SELECT * FROM range(n) t(v); SELECT a.v, b.v FROM f(2) a, f(3) AS b ORDER BY ALL", "CREATE MACRO f() AS 5; DROP MACRO f; SELECT f()",
+"CREATE VIEW a AS SELECT 1 AS x; CREATE VIEW b AS SELECT x + 1 AS y FROM a; SELECT b.y, a.x FROM a, b", "CREATE VIEW a AS SELECT 1 AS x; CREATE OR REPLACE VIEW a AS SELECT 2 AS z; FROM a",
+"CREATE VIEW a AS SELECT 1 AS x; WITH a AS (SELECT 7 AS x) SELECT * FROM a", "CREATE VIEW a AS SELECT 1 AS x; CREATE TABLE a(i INTEGER)", "CREATE TABLE a(i INTEGER); CREATE VIEW a AS SELECT 1", "CREATE VIEW a AS SELECT * FROM nothing",
+"CREATE VIEW a AS SELECT 1; DROP TABLE a", "CREATE TABLE a(i INTEGER); DROP VIEW a", "CREATE VIEW a AS WITH c AS (SELECT 3 AS n) SELECT * FROM c ORDER BY n LIMIT 1; SELECT n FROM a", "CREATE VIEW IF NOT EXISTS a AS SELECT 1 AS x; CREATE VIEW IF NOT EXISTS a AS SELECT 2 AS x; FROM a",
+"CREATE TABLE q(i INTEGER); CREATE VIEW a AS SELECT * FROM q; DROP TABLE q; SELECT * FROM a", "CREATE TABLE q(i INTEGER); CREATE VIEW a(z) AS SELECT * FROM q; INSERT INTO q VALUES (4); SELECT z FROM a", "CREATE VIEW a AS SELECT 5 AS n; SELECT n FROM a AS b(m)", "CREATE VIEW a AS SELECT 5 AS n; SELECT m FROM a AS b(m)",
+"CREATE SEQUENCE q; SELECT currval('q')", "CREATE SEQUENCE q MAXVALUE 2; SELECT nextval('q') FROM range(3)", "CREATE SEQUENCE q START 5 INCREMENT -2; SELECT nextval('q'), nextval('q') FROM range(2)", "CREATE SEQUENCE q; CREATE TABLE z(i INTEGER DEFAULT nextval('q'), s VARCHAR); INSERT INTO z (s) VALUES ('a'), ('b'); INSERT INTO z (s) VALUES ('c'); SELECT * FROM z",
+"PREPARE q AS SELECT ?::INT + ?; EXECUTE q(1)", "PREPARE q AS SELECT $1 + $1; EXECUTE q(4)", "PREPARE q AS SELECT $a || $b; EXECUTE q(b := 'x', a := 'y')", "EXECUTE q(1)", "CREATE TABLE z(i INTEGER); PREPARE q AS INSERT INTO z VALUES ($1); EXECUTE q(5); EXECUTE q(6); SELECT * FROM z", "PREPARE q AS SELECT * FROM range(10) LIMIT ?; EXECUTE q(2)",
+"SET VARIABLE a = 'it''s, x'; SELECT getvariable('a'), getvariable('b')", "SET VARIABLE a = DATE '2024-01-02'; SELECT getvariable('a') + 1", "SET VARIABLE a = (SELECT max(range) FROM range(5)); SELECT getvariable('a')", "SET VARIABLE a = NULL; SELECT getvariable('a')", "SET VARIABLE a = 1.25; SELECT getvariable('a') * 2",
+"CREATE TABLE k(i INTEGER); ALTER TABLE k DROP COLUMN i", K+"ALTER TABLE k DROP COLUMN i", K+"ALTER TABLE k ADD COLUMN s INTEGER", K+"ALTER TABLE k ADD COLUMN IF NOT EXISTS s INTEGER"+END, K+"ALTER TABLE k ALTER s SET NOT NULL", K+"ALTER TABLE k ALTER s SET DEFAULT 'new'; INSERT INTO k (i) VALUES (8)"+END, K+"ALTER TABLE k ALTER s DROP DEFAULT; INSERT INTO k (i) VALUES (8)"+END, "CREATE TABLE k(s VARCHAR); INSERT INTO k VALUES ('1'),('x'); ALTER TABLE k ALTER s TYPE INTEGER", "CREATE TABLE k(s VARCHAR); INSERT INTO k VALUES ('1'),('22'); ALTER TABLE k ALTER s TYPE INTEGER USING length(s)"+END, "ALTER TABLE nope RENAME TO x", "ALTER TABLE IF EXISTS nope RENAME TO x; SELECT 1", K+"CREATE TABLE o(i INTEGER); ALTER TABLE k RENAME TO o", "CREATE TABLE k(i INTEGER PRIMARY KEY); ALTER TABLE k RENAME i TO n; INSERT INTO k VALUES (1); INSERT INTO k VALUES (1)",
+"CREATE SCHEMA s; CREATE TABLE s.k(i INTEGER); DROP SCHEMA s", "CREATE SCHEMA s; CREATE TABLE s.k(i INTEGER); DROP SCHEMA s CASCADE; SELECT * FROM s.k", "CREATE SCHEMA s; CREATE TABLE s.k(i INTEGER); CREATE TABLE k(i INTEGER); INSERT INTO s.k VALUES (1); SELECT count(*) FROM k", "CREATE SCHEMA s; CREATE SCHEMA s", "CREATE TABLE s.k(i INTEGER)", "CREATE SCHEMA s; CREATE TABLE s.k(i INTEGER); INSERT INTO s.k VALUES (2); UPDATE s.k SET i = k.i + 1; SELECT k.i FROM s.k",
+"CREATE TABLE k(i INTEGER, i INTEGER)", "CREATE TABLE k(i INTEGER PRIMARY KEY, j INTEGER PRIMARY KEY)", "CREATE TABLE k(i INTEGER, UNIQUE (z))", "CREATE TABLE k(i INTEGER DEFAULT 'x'); INSERT INTO k DEFAULT VALUES", "CREATE TABLE k(d DATE DEFAULT '2024-01-01', n DECIMAL(5,2) DEFAULT 1.5); INSERT INTO k DEFAULT VALUES; FROM k",
+"CREATE TABLE k(i TINYINT); INSERT INTO k VALUES (100); UPDATE k SET i = i + 100", "CREATE TABLE k AS SELECT 1 AS a, 2 AS b; DELETE FROM k RETURNING a + b AS c", "CREATE TABLE k(a, b, c) AS SELECT 1, 2", "CREATE TABLE k(a) AS SELECT 1, 2; FROM k", "INSERT INTO nope VALUES (1)", "CREATE TEMP TABLE x AS SELECT 1 AS a; SELECT table_type FROM information_schema.tables",
+K+"SELECT * FROM pragma_table_info('k')", K+"SELECT column_name, column_default, is_nullable FROM information_schema.columns ORDER BY ordinal_position", K+"PRAGMA table_info('k')",
+]
+def duck(q):
+    c=duckdb.connect()
+    try:
+        r=c.execute(q).fetchall(); return sorted(tuple('NULL' if v is None else ('true' if v is True else 'false' if v is False else str(v)) for v in x) for x in r)
+    except Exception as e: return 'ERR '+str(e).split('\n')[0]
+def ours(q):
+    p=subprocess.run([B,'-c',q],capture_output=True,text=True,timeout=30)
+    if p.returncode: return ('ERR ' if p.returncode==1 else 'CRASH ')+p.stderr.split('\n')[0]
+    rows=list(csv.reader(io.StringIO(p.stdout)))[1:]
+    return sorted(map(tuple,rows))
+with cf.ThreadPoolExecutor(5) as ex: mine=list(ex.map(ours,C))
+bad=0
+for q,m in zip(C,mine):
+    d=duck(q); ok=(isinstance(m,str) and isinstance(d,str) and not m.startswith('CRASH')) or m==d
+    if isinstance(d,list) and isinstance(m,list) and not ok and len(m)==0 and all(len(x)==1 for x in d) and 'SELECT' not in q.split(';')[-1].upper() and 'RETURNING' not in q: ok=True
+    if a.v and isinstance(m,str): print('  refused:',m[:120],'<=',q[-60:])
+    if not ok: bad+=1; print('>',q.replace(K,'K '),'\n   ours',m,'\n   duck',d)
+print(len(C)-bad,'of',len(C),'alike')
+sys.exit(bad > 0)
