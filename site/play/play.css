@@ -90,6 +90,13 @@
 .out th:first-child, .out td:first-child { text-align: left; }
 .out th .type { display: block; color: var(--muted); font-weight: 400; font-size: 12px; }
 .out .fail { color: #9a2f2f; overflow-wrap: anywhere; }
+.failure { display: grid; gap: .7rem; }
+.failure p { margin: 0; }
+.failure .hint { color: var(--muted); }
+.failure pre {
+  margin: 0; padding: .7rem .9rem; overflow-x: auto; border: 1px solid var(--line); border-radius: 10px;
+  color: var(--ink); font-size: 13px; line-height: 1.5;
+}
 .play .time, .play .cap { margin-top: .65rem; color: var(--muted); font-size: 13px; }
 .play + footer, body:has(.play) footer { margin-top: 2.4rem; }
 

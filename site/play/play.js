@@ -61,6 +61,35 @@ function engineHead(kind, ms) {
   return head;
 }
 
+/** The message, and the line of the query with a mark under the place that is wrong. */
+function errorNode(message) {
+  const box = document.createElement("div");
+  box.className = "failure";
+  let code = [];
+  const flush = () => {
+    if (!code.length) return;
+    const pre = document.createElement("pre");
+    pre.textContent = code.join("\n");
+    pre.tabIndex = 0;
+    box.append(pre);
+    code = [];
+  };
+  for (const line of message.split("\n")) {
+    if (/^LINE \d+: /.test(line) || code.length === 1) {
+      code.push(line);
+      continue;
+    }
+    flush();
+    if (!line.trim()) continue;
+    const p = document.createElement("p");
+    p.className = box.childElementCount ? "hint" : "fail";
+    p.textContent = line;
+    box.append(p);
+  }
+  flush();
+  return box;
+}
+
 function showError(err) {
   lastTable = null;
   csvBtn.hidden = true;
@@ -68,10 +97,7 @@ function showError(err) {
   const pair = document.createElement("div");
   pair.className = "pair";
   const duckBox = document.createElement("section");
-  const p = document.createElement("p");
-  p.className = "fail";
-  p.textContent = err && err.message ? err.message : String(err);
-  duckBox.append(engineHead("duck"), p);
+  duckBox.append(engineHead("duck"), errorNode(err && err.message ? err.message : String(err)));
   pair.append(duckBox);
   outEl.append(pair);
 }
@@ -188,10 +214,7 @@ function showTable(table, ms, scaupResult, scaupMs) {
     const box = document.createElement("section");
     box.append(engineHead("us", scaupResult.error ? null : scaupMs));
     if (scaupResult.error) {
-      const fail = document.createElement("p");
-      fail.className = "fail";
-      fail.textContent = scaupResult.error;
-      box.append(fail);
+      box.append(errorNode(scaupResult.error));
     } else {
       box.append(tableNode(scaupResult.names, scaupResult.rows));
       const time = document.createElement("p");
@@ -352,10 +375,7 @@ async function run() {
       const box = document.createElement("section");
       box.append(engineHead("us", scaupResult.error ? null : scaupMs));
       if (scaupResult.error) {
-        const fail = document.createElement("p");
-        fail.className = "fail";
-        fail.textContent = scaupResult.error;
-        box.append(fail);
+        box.append(errorNode(scaupResult.error));
       } else {
         box.append(tableNode(scaupResult.names, scaupResult.rows));
       }

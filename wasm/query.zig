@@ -8,7 +8,7 @@ var ready = false;
 var sql_buf: [64 * 1024]u8 = undefined;
 var out_buf: [256 * 1024]u8 = undefined;
 var out_len: usize = 0;
-var err_buf: [1024]u8 = undefined;
+var err_buf: [2048]u8 = undefined;
 var err_len: usize = 0;
 
 fn ensure() void {
@@ -37,18 +37,18 @@ export fn scaupdb_query(len: usize) i32 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var parser = db.parser(arena.allocator(), sql) catch {
-        writeErr(if (db.diag.message.len > 0) db.diag.message else "cannot parse the SQL");
+        writeDiagnostic();
         return -1;
     };
     var wrote = false;
     while (parser.next() catch {
-        writeErr(db.diag.message);
+        writeDiagnostic();
         return -1;
     }) |statement| {
         var run_arena: std.heap.ArenaAllocator = .init(gpa);
         defer run_arena.deinit();
         const result = db.execute(run_arena.allocator(), statement) catch |e| {
-            if (e == error.Sql) writeErr(db.diag.message) else writeErr(@errorName(e));
+            if (e == error.Sql) writeDiagnostic() else writeErr(@errorName(e));
             return -1;
         };
         if (result) |r| {
@@ -80,4 +80,10 @@ fn writeErr(msg: []const u8) void {
     const n = @min(msg.len, err_buf.len);
     @memcpy(err_buf[0..n], msg[0..n]);
     err_len = n;
+}
+
+fn writeDiagnostic() void {
+    var writer: std.Io.Writer = .fixed(&err_buf);
+    db.diag.write(&writer) catch {};
+    err_len = writer.end;
 }

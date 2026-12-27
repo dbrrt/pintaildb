@@ -51,10 +51,10 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     var db: scaupdb.Database = .{ .gpa = init.gpa, .io = init.io, .threads = threads, .profile = profile };
     defer db.deinit();
-    if (path) |p| open(&db, p) catch |e| return fail("{s}", .{if (e == error.Sql) db.diag.message else @errorName(e)});
+    if (path) |p| open(&db, p) catch |e| return explain(&db, e);
     script(&db, init.io, text.?, repeat, timer, &stdout.interface) catch |e| {
         try stdout.interface.flush();
-        return fail("{s}", .{if (e == error.Sql) db.diag.message else @errorName(e)});
+        return explain(&db, e);
     };
     try stdout.interface.flush();
     return 0;
@@ -86,6 +86,14 @@ fn script(db: *scaupdb.Database, io: std.Io, text: []const u8, repeat: usize, ti
             if (left == 1) try r.writeCsv(out);
         }
     }
+}
+
+fn explain(db: *const scaupdb.Database, e: anyerror) u8 {
+    if (e != error.Sql) return fail("{s}", .{@errorName(e)});
+    var buffer: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    db.diag.write(&w) catch {};
+    return fail("{s}", .{w.buffered()});
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) u8 {

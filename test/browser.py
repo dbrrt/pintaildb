@@ -1,4 +1,4 @@
-"""Loads the playground and checks that DuckDB returns 42.
+"""Loads the playground and checks that DuckDB returns 42, and that scaupdb explains an error.
 
 Needs Google Chrome. Serves site/ itself.
 """
@@ -184,6 +184,20 @@ def main():
             text = cdp.eval("document.querySelector('#out') && document.querySelector('#out').innerText") or ""
             if "42" in text:
                 print(text)
+                break
+            time.sleep(0.2)
+        else:
+            print(text or "no result", file=sys.stderr)
+            return 1
+        cdp.eval("document.querySelector('#sql').value = 'SELECT city, sum(sold)\\nFROM sale\\nGROUP BY city'; document.querySelector('#run').click()")
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            text = cdp.eval("document.querySelector('#out') && document.querySelector('#out').innerText") or ""
+            if "LINE 2: FROM sale" in text and "^^^^" in text and "Did you mean sales?" in text:
+                print(text)
+                if len(sys.argv) > 1:
+                    shot = cdp.call("Page.captureScreenshot", captureBeyondViewport=True)
+                    Path(sys.argv[1]).write_bytes(base64.b64decode((shot.get("result") or shot)["data"]))
                 return 0
             time.sleep(0.2)
         print(text or "no result", file=sys.stderr)

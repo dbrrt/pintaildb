@@ -237,7 +237,7 @@ pub const Database = struct {
                 };
             },
             .drop_table => |d| {
-                const at = db.position(d.name) orelse return if (d.if_exists) null else db.diag.fail("there is no table {s}", .{d.name});
+                const at = db.position(d.name) orelse return if (d.if_exists) null else db.noTable(d.name);
                 try db.changing(db.tables.items[at].store);
                 db.dropTable(at);
             },
@@ -246,7 +246,7 @@ pub const Database = struct {
                 const targets = try arena.alloc(usize, c.columns.len);
                 const columns = try arena.alloc(table.Column, c.columns.len);
                 for (targets, columns, c.columns, 0..) |*to, *column, name, i| {
-                    to.* = t.find(name) orelse return db.diag.fail("there is no column {s}", .{name});
+                    to.* = t.find(name) orelse return db.noColumn(arena, t, name);
                     if (std.mem.indexOfScalar(usize, targets[0..i], to.*) != null) return db.diag.fail("the column {s} is there twice", .{name});
                     column.* = t.columns[to.*];
                 }
@@ -315,7 +315,7 @@ pub const Database = struct {
         const places = try arena.alloc(?usize, t.columns.len);
         @memset(places, null);
         for (wanted, 0..) |*c, i| {
-            const at = if (names.len == 0) i else t.find(names[i]) orelse return db.diag.fail("there is no column {s}", .{names[i]});
+            const at = if (names.len == 0) i else t.find(names[i]) orelse return db.noColumn(arena, t, names[i]);
             if (places[at] != null) return db.diag.fail("the column {s} is there twice", .{names[i]});
             places[at] = i;
             c.* = t.columns[at];
@@ -344,7 +344,21 @@ pub const Database = struct {
 
     fn find(db: *Database, name: []const u8) !*table.Table {
         if (db.position(name)) |i| return &db.tables.items[i];
-        return db.diag.fail("there is no table {s}", .{name});
+        return db.noTable(name);
+    }
+
+    fn noTable(db: *Database, name: []const u8) error{Sql} {
+        // Without memory for all names, there are only fewer suggestions.
+        var names: [64][]const u8 = undefined;
+        const n = @min(names.len, db.tables.items.len);
+        for (names[0..n], db.tables.items[0..n]) |*to, t| to.* = t.name;
+        return db.diag.missing("table", name, names[0..n]);
+    }
+
+    fn noColumn(db: *Database, arena: Allocator, t: *const table.Table, name: []const u8) error{ Sql, OutOfMemory } {
+        const names = try arena.alloc([]const u8, t.columns.len);
+        for (names, t.columns) |*to, c| to.* = c.name;
+        return db.diag.missing("column", name, names);
     }
 
     fn position(db: *const Database, name: []const u8) ?usize {

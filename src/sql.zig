@@ -225,16 +225,165 @@ pub const Statement = union(enum) {
 
 pub const Error = error{Sql} || Allocator.Error;
 
-/// The text of the last error, for the person who wrote the query.
+/// What can be called, for suggestions.
+pub const functions = [_][]const u8{
+    "abs",       "avg",       "cbrt",      "ceil",       "coalesce",    "concat",    "contains", "cos",
+    "count",     "date_diff", "date_part", "date_trunc", "day",         "dayname",   "degrees",  "ends_with",
+    "exp",       "floor",     "greatest",  "hour",       "if",          "ifnull",    "last_day", "least",
+    "left",      "length",    "ln",        "log",        "log10",       "log2",      "lower",    "ltrim",
+    "max",       "min",       "minute",    "mod",        "month",       "monthname", "nullif",   "pi",
+    "power",     "quarter",   "radians",   "replace",    "reverse",     "right",     "round",    "rtrim",
+    "second",    "sign",      "sin",       "sqrt",       "starts_with", "stddev",    "strftime", "strpos",
+    "substring", "sum",       "tan",       "trim",       "trunc",       "upper",     "variance", "week",
+    "year",
+};
+
+/// The last error, for the person who wrote the query.
 pub const Diagnostic = struct {
     buffer: [256]u8 = undefined,
+    /// What is wrong, in one line.
     message: []const u8 = "",
+    hint_buffer: [256]u8 = undefined,
+    /// What may help, or nothing.
+    hint: []const u8 = "",
+    /// The text of the statements. It has to stay where it is until the error is written.
+    source: []const u8 = "",
+    /// The part of `source` that is wrong, if that is known.
+    where: ?[]const u8 = null,
 
     pub fn fail(d: *Diagnostic, comptime fmt: []const u8, args: anytype) error{Sql} {
         d.message = std.fmt.bufPrint(&d.buffer, fmt, args) catch d.buffer[0..];
+        d.hint = "";
+        d.where = null;
         return error.Sql;
     }
+
+    /// The same, and shows the place if `word` is a part of the source.
+    pub fn failAt(d: *Diagnostic, word: []const u8, comptime fmt: []const u8, args: anytype) error{Sql} {
+        d.fail(fmt, args) catch {};
+        d.where = word;
+        return error.Sql;
+    }
+
+    /// There is no `what` with this name. Suggests the most similar one, or says which there are.
+    pub fn missing(d: *Diagnostic, what: []const u8, name: []const u8, others: []const []const u8) error{Sql} {
+        d.failAt(name, "there is no {s} {s}", .{ what, name }) catch {};
+        var best: ?[]const u8 = null;
+        // With more changes than letters that stay, it is another name.
+        var least = @min(@max(name.len / 3, 1) + 1, name.len);
+        for (others) |o| {
+            const n = distance(name, o);
+            if (n < least) {
+                least = n;
+                best = o;
+            }
+        }
+        var w: std.Io.Writer = .fixed(&d.hint_buffer);
+        if (best) |b| {
+            w.print("Did you mean {s}?", .{b}) catch {};
+        } else if (others.len == 0) {
+            w.print("There are no {s}s yet.", .{what}) catch {};
+        } else {
+            w.print("{s} {s}{s}:", .{ if (others.len == 1) "There is one" else "There are these", what, if (others.len == 1) "" else "s" }) catch {};
+            for (others, 0..) |o, i| {
+                // The last ones do not have to fit.
+                if (w.end + o.len + 8 > d.hint_buffer.len or i == 12) {
+                    w.writeAll(", ...") catch {};
+                    break;
+                }
+                w.print("{s} {s}", .{ if (i > 0) "," else "", o }) catch {};
+            }
+        }
+        d.hint = w.buffered();
+        return error.Sql;
+    }
+
+    /// How many letters have to change, without a difference between upper and lower case.
+    fn distance(a: []const u8, b: []const u8) usize {
+        var row: [65]usize = undefined;
+        if (a.len > 64 or b.len > 64) return std.math.maxInt(usize);
+        for (row[0 .. b.len + 1], 0..) |*r, i| r.* = i;
+        for (a, 1..) |x, i| {
+            var before = row[0];
+            row[0] = i;
+            for (b, 1..) |y, k| {
+                const cost = before + @intFromBool(std.ascii.toLower(x) != std.ascii.toLower(y));
+                before = row[k];
+                row[k] = @min(cost, before + 1, row[k - 1] + 1);
+            }
+        }
+        return row[b.len];
+    }
+
+    /// Where in the source the error is. Null if that is not known.
+    pub fn position(d: *const Diagnostic) ?usize {
+        const word = d.where orelse return null;
+        const start = @intFromPtr(d.source.ptr);
+        const at = @intFromPtr(word.ptr);
+        if (at < start or at + word.len > start + d.source.len) return null;
+        return at - start;
+    }
+
+    /// The message, the line of the query with a mark under the place, and the hint.
+    pub fn write(d: *const Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(d.message);
+        if (d.position()) |at| {
+            const before = d.source[0..at];
+            const line = 1 + std.mem.count(u8, before, "\n");
+            const from = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |i| i + 1 else 0;
+            const to = std.mem.indexOfScalarPos(u8, d.source, at, '\n') orelse d.source.len;
+            // A long line shows only what is around the place.
+            var start = if (at - from > 60) at - 50 else from;
+            while (start < at and d.source[start] & 0xc0 == 0x80) start += 1;
+            var end = @min(to, @max(start + 100, at));
+            while (end < to and d.source[end] & 0xc0 == 0x80) end += 1;
+            try w.print("\n\nLINE {d}: ", .{line});
+            var width = 8 + std.fmt.count("{d}", .{line}) - 1;
+            if (start > from) {
+                try w.writeAll("...");
+                width += 3;
+            }
+            for (d.source[start..end]) |c| try w.writeByte(if (c < ' ') ' ' else c);
+            if (end < to) try w.writeAll("...");
+            for (d.source[start..at]) |c| width += @intFromBool(c & 0xc0 != 0x80);
+            try w.writeByte('\n');
+            try w.splatByteAll(' ', width);
+            var marks: usize = 0;
+            for (d.source[at..@max(at, @min(end, at + d.where.?.len))]) |c| marks += @intFromBool(c & 0xc0 != 0x80);
+            try w.splatByteAll('^', @max(marks, 1));
+        }
+        if (d.hint.len > 0) try w.print("{s}{s}", .{ if (d.position() == null) "\n" else "\n\n", d.hint });
+    }
 };
+
+test Diagnostic {
+    const source = "SELECT 1;\nSELECT 'ü', a FROM mising";
+    var d: Diagnostic = .{ .source = source };
+    const name = source[std.mem.indexOf(u8, source, "mising").?..];
+    d.missing("table", name, &.{ "sales", "missing" }) catch {};
+    var buffer: [500]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try d.write(&w);
+    try std.testing.expectEqualStrings("there is no table mising\n\nLINE 2: SELECT 'ü', a FROM mising\n                            ^^^^^^\n\nDid you mean missing?", w.buffered());
+    w.end = 0;
+    d.missing("table", "x", &.{}) catch {};
+    try d.write(&w);
+    try std.testing.expectEqualStrings("there is no table x\nThere are no tables yet.", w.buffered());
+    // Any source and place can be shown.
+    var random: std.Random.DefaultPrng = .init(1);
+    const r = random.random();
+    var text: [300]u8 = undefined;
+    for (0..5000) |_| {
+        const all = text[0..r.uintAtMost(usize, text.len)];
+        for (all) |*c| c.* = if (r.uintLessThan(u8, 40) == 0) '\n' else r.int(u8);
+        const from = r.uintAtMost(usize, all.len);
+        d.source = all;
+        d.failAt(all[from .. from + r.uintAtMost(usize, all.len - from)], "x", .{}) catch {};
+        var out: [1000]u8 = undefined;
+        w = .fixed(&out);
+        try d.write(&w);
+    }
+}
 
 const Token = struct {
     tag: enum { word, quoted, number, string, symbol, end },
@@ -260,6 +409,7 @@ pub const Parser = struct {
     const Named = struct { name: []const u8, over: *Over };
 
     pub fn init(arena: Allocator, source: []const u8, diag: *Diagnostic) Error!Parser {
+        diag.source = source;
         var p: Parser = .{ .arena = arena, .source = source, .diag = diag };
         try p.advance();
         return p;
@@ -1303,7 +1453,8 @@ pub const Parser = struct {
         const text = p.token.text;
         if (p.token.tag == .quoted) {
             try p.advance();
-            return std.mem.replaceOwned(u8, p.arena, text[1 .. text.len - 1], "\"\"", "\"");
+            const inner = text[1 .. text.len - 1];
+            return if (std.mem.indexOfScalar(u8, inner, '"') == null) inner else std.mem.replaceOwned(u8, p.arena, inner, "\"\"", "\"");
         }
         // LEFT and RIGHT are functions too.
         const function = (p.at("left") or p.at("right")) and std.mem.startsWith(u8, std.mem.trimStart(u8, p.source[p.pos..], " "), "(");
@@ -1390,7 +1541,8 @@ pub const Parser = struct {
 
     fn unexpected(p: *Parser, wanted: []const u8) error{Sql} {
         const found = if (p.token.tag == .end) "the end" else p.token.text[0..@min(p.token.text.len, 60)];
-        return p.diag.fail("expected {s} at byte {d}, found {s}", .{ wanted, p.pos - p.token.text.len, found });
+        const where = if (p.token.tag == .end) p.source[p.source.len..] else p.token.text;
+        return p.diag.failAt(where, "expected {s}, found {s}", .{ wanted, found });
     }
 
     fn advance(p: *Parser) Error!void {
@@ -1402,7 +1554,7 @@ pub const Parser = struct {
                 p.pos = std.mem.indexOfScalarPos(u8, s, p.pos, '\n') orelse s.len;
             } else if (std.mem.startsWith(u8, s[p.pos..], "/*")) {
                 p.pos = 2 + (std.mem.indexOfPos(u8, s, p.pos + 2, "*/") orelse
-                    return p.diag.fail("the comment at byte {d} has no end", .{p.pos}));
+                    return p.diag.failAt(s[p.pos..][0..2], "the comment has no end", .{}));
             } else break;
         }
         const start = p.pos;
@@ -1426,7 +1578,7 @@ pub const Parser = struct {
         } else if (c == '\'' or c == '"') {
             while (true) {
                 end = std.mem.indexOfScalarPos(u8, s, end, c) orelse
-                    return p.diag.fail("the text at byte {d} has no closing quote", .{start});
+                    return p.diag.failAt(s[start..][0..1], "the text has no closing quote", .{});
                 end += 1;
                 if (end < s.len and s[end] == c) end += 1 else break;
             }

@@ -503,7 +503,9 @@ pub const Engine = struct {
             return s.table orelse e.diag.fail("{s} can only read itself on the right side of UNION, without ORDER BY or LIMIT", .{name});
         };
         if (e.catalog.find(name)) |i| return e.viewOf(&e.catalog.tables[i]);
-        return e.diag.fail("there is no table {s}", .{name});
+        const others = try e.arena.alloc([]const u8, e.catalog.tables.len);
+        for (others, e.catalog.tables) |*o, t| o.* = t.name;
+        return e.diag.missing("table", name, others);
     }
 
     /// A stored table as queries see it.
@@ -1090,11 +1092,34 @@ const Block = struct {
             if (!r.visible) continue;
             if (name.table) |t| if (!std.ascii.eqlIgnoreCase(t, r.name)) continue;
             for (r.table.columns, 0..) |c, k| if (std.ascii.eqlIgnoreCase(c.name, name.name)) {
-                if (found != null) return b.fail("the column {s} is ambiguous", .{name.name});
+                if (found != null) return b.e.diag.failAt(name.name, "the column {s} is ambiguous", .{name.name});
                 found = .{ .relation = i, .column = k };
             };
         }
         return found;
+    }
+
+    fn noFunction(b: *Block, name: []const u8) error{Sql} {
+        b.e.diag.missing("function", name, &sql.functions) catch {};
+        // The list is long, so only a similar name helps.
+        if (std.mem.startsWith(u8, b.e.diag.hint, "There")) b.e.diag.hint = "";
+        b.e.diag.message = std.fmt.bufPrint(&b.e.diag.buffer, "the function {s} is not supported", .{name}) catch "this function is not supported";
+        return error.Sql;
+    }
+
+    fn noColumn(b: *Block, name: @FieldType(Expr, "column")) Error {
+        var others: std.ArrayList([]const u8) = .empty;
+        var tables: std.ArrayList([]const u8) = .empty;
+        var known = name.table == null;
+        for (b.relations.items) |r| {
+            if (!r.visible) continue;
+            if (r.name.len > 0) try tables.append(b.e.arena, r.name);
+            if (name.table) |t| if (!std.ascii.eqlIgnoreCase(t, r.name)) continue;
+            known = true;
+            for (r.table.columns) |c| try others.append(b.e.arena, c.name);
+        }
+        if (!known) return b.e.diag.missing("table", name.table.?, tables.items);
+        return b.e.diag.missing("column", name.name, others.items);
     }
 
     // --- Nodes
@@ -1225,7 +1250,7 @@ const Block = struct {
                     return b.call("coalesce", &.{ try b.placeOf(m.shown), try b.placeOf(m.hidden) });
                 const place = try b.resolve(c) orelse {
                     const item = (if (c.table == null) namedItem(b.items, c.name) else null) orelse
-                        return b.fail("there is no column {s}", .{c.name});
+                        return b.noColumn(c);
                     if (hasWindow(item) and !b.qualifying) return b.fail("a window function is not allowed here", .{});
                     // Names inside of the item are those of tables.
                     const items = b.items;
@@ -1293,7 +1318,7 @@ const Block = struct {
             .null, .boolean, .number, .double, .date, .timestamp, .string, .interval, .scalar, .exists, .in_query, .window => return null,
             .column => |c| if (try g.block.resolve(c) == null) {
                 if (c.table == null) if (namedItem(g.items, c.name)) |item| if (!sql.equal(item, e)) return try b.bind(item);
-                return b.fail("there is no column {s}", .{c.name});
+                return g.block.noColumn(c);
             },
             else => if (hasAggregate(e) or hasWindow(e)) return null,
         }
@@ -2124,7 +2149,7 @@ const Block = struct {
         if (args.len == 1) {
             if (try b.math(name, args[0])) |node| return node;
             const Change = union(enum) { text: TextChange, length, abs };
-            const what: Change = if (is(name, "upper")) .{ .text = .upper } else if (is(name, "lower")) .{ .text = .lower } else if (is(name, "trim")) .{ .text = .trim } else if (is(name, "ltrim")) .{ .text = .ltrim } else if (is(name, "rtrim")) .{ .text = .rtrim } else if (is(name, "reverse")) .{ .text = .reverse } else if (is(name, "length") or is(name, "len")) .length else if (is(name, "abs")) .abs else return b.fail("the function {s} is not supported", .{name});
+            const what: Change = if (is(name, "upper")) .{ .text = .upper } else if (is(name, "lower")) .{ .text = .lower } else if (is(name, "trim")) .{ .text = .trim } else if (is(name, "ltrim")) .{ .text = .ltrim } else if (is(name, "rtrim")) .{ .text = .rtrim } else if (is(name, "reverse")) .{ .text = .reverse } else if (is(name, "length") or is(name, "len")) .length else if (is(name, "abs")) .abs else return b.noFunction(name);
             const arg = try b.value(args[0]);
             const n = b.at(arg);
             switch (what) {
@@ -2165,7 +2190,7 @@ const Block = struct {
             var both_ = [2]NodeIndex{ try b.value(args[1]), try b.value(args[2]) };
             return b.case(&.{try b.condition(args[0])}, &both_);
         }
-        return b.fail("the function {s} is not supported", .{name});
+        return b.noFunction(name);
     }
 
     /// A condition that is never NULL itself.
