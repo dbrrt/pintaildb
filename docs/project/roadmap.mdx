@@ -16,12 +16,12 @@ The engine stays pure Zig. DuckDB is the reference for results. A wave is done w
 214. A join in parentheses on the right of an outer join. Exit: `LEFT JOIN (a JOIN b)` keeps the unmatched rows. Met.
 215. `ASOF JOIN` of more than one table on a side. Exit: two `ASOF` joins in one query. Met.
 216. `POSITIONAL JOIN` of more than one table. Exit: three tables side by side. Met.
-217. `LATERAL` that gives more than one row. Exit: each outer row can produce several inner rows.
+217. `LATERAL` that gives more than one row. Exit: each outer row can produce several inner rows. Met.
 218. `PIVOT ON` several columns. Exit: one result column for each pair of values. Met.
 219. `UNPIVOT` of expressions. Exit: `UNPIVOT (z FOR k IN (a + 1))`. Met.
 220. `RIGHT` or `FULL JOIN` after `SEMI` or `ANTI JOIN`. Exit: the unmatched rows of the last table stay. Met.
 221. `substring` with a negative length. Exit: the same text as DuckDB. Met.
-222. `USING` after a `FULL JOIN` on the same column. Exit: a later join can use that column.
+222. `USING` after a `FULL JOIN` on the same column. Exit: a later join can use that column. Met.
 223. `ASOF JOIN` with `USING`. Exit: the shared columns appear once. Met.
 224. `*` in `LATERAL`. Exit: the inner query can select every column. Met.
 

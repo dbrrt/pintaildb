@@ -673,11 +673,72 @@ pub const Engine = struct {
             for (both, parts) |*to, part| to.* = part.columns[i];
             c.* = both;
         }
-        const since = e.start();
         const result = try stack(e, &parts, columns, false);
         for (result.columns, names) |*c, name| c.name = name;
-        e.note(since, "{d} and {d} rows below each other", .{ left.rows, right.rows });
         return result;
+    }
+
+    fn beside(e: *Engine, left: *const Table, right: *const Table) Error!*const Table {
+        const arena = e.arena;
+        const result = try arena.create(Table);
+        result.* = .{ .name = "", .columns = try arena.alloc(table.Column, left.columns.len + right.columns.len), .rows = right.rows };
+        @memcpy(result.columns[0..left.columns.len], left.columns);
+        @memcpy(result.columns[left.columns.len..], right.columns);
+        return result;
+    }
+
+    fn pile(e: *Engine, left: *const Table, right: *const Table) Error!*const Table {
+        return e.concat(left, right);
+    }
+
+    fn bindOuter(e: *Engine, b: *Block, q: *const sql.Select, row: usize) Error!*const sql.Select {
+        const copy = try e.arena.create(sql.Select);
+        copy.* = q.*;
+        const items = try e.arena.alloc(sql.SelectItem, q.items.len);
+        for (items, q.items) |*to, item| {
+            to.* = item;
+            if (item == .expr) to.expr.expr = try bindExpr(e, b, item.expr.expr, row);
+        }
+        copy.items = items;
+        if (q.where) |w| copy.where = try bindExpr(e, b, w, row);
+        return copy;
+    }
+
+    fn bindExpr(e: *Engine, b: *Block, x: *const Expr, row: usize) Error!*const Expr {
+        if (x.* == .column) {
+            const table_ = x.column.table orelse return x;
+            const known = for (b.relations.items) |r| {
+                if (std.ascii.eqlIgnoreCase(r.name, table_)) break true;
+            } else false;
+            if (!known) return x;
+            const place = try b.resolve(x.column) orelse return x;
+            const r = b.relations.items[place.relation];
+            const id: usize = if (b.settled) |s| s.ids[place.relation][row] else row;
+            try e.fetch(&r.table.columns[place.column], r.table.rows);
+            const cell = run.cellOf(&r.table.columns[place.column], id);
+            return switch (cell) {
+                .null => e.node_(.null),
+                .double => |v| e.node_(.{ .double = v }),
+                .integer => |v| if (r.table.columns[place.column].strings) |s| e.node_(.{ .string = s.items[@intCast(v)] }) else if (r.table.columns[place.column].type.kind == .date) e.node_(.{ .date = @intCast(v) }) else if (r.table.columns[place.column].type.kind == .timestamp) e.node_(.{ .timestamp = @intCast(v) }) else e.node_(.{ .number = .{ .value = @intCast(v), .scale = r.table.columns[place.column].type.scale } }),
+            };
+        }
+        const copy = try e.arena.create(Expr);
+        copy.* = x.*;
+        switch (copy.*) {
+            .binary => |*v| {
+                v.left = try bindExpr(e, b, v.left, row);
+                v.right = try bindExpr(e, b, v.right, row);
+            },
+            .not, .is_null => |*v| v.* = try bindExpr(e, b, v.*, row),
+            .cast => |*v| v.value = try bindExpr(e, b, v.value, row),
+            .call => |*v| {
+                const args = try e.arena.alloc(*const Expr, v.args.len);
+                for (args, v.args) |*to, arg| to.* = try bindExpr(e, b, arg, row);
+                v.args = args;
+            },
+            else => {},
+        }
+        return copy;
     }
 
     /// The type that holds the values of both.
@@ -1489,9 +1550,9 @@ pub const Block = struct {
             var source: ?Place = if (j.kind == .full) null else if (j.kind == .right) own else other;
             const shown = other;
             for (b.merged.items, 0..) |m, i| if (std.meta.eql(m.shown, shown)) {
-                if (m.source == null or j.kind == .full) return b.fail("USING after a FULL JOIN with USING on the same column is not supported yet", .{});
-                if (j.kind != .right) source = m.source;
-                other = m.source.?;
+                if (j.kind == .full) return b.fail("USING after a FULL JOIN with USING on the same column is not supported yet", .{});
+                if (j.kind != .right) source = m.source orelse m.shown;
+                other = m.source orelse m.shown;
                 _ = b.merged.orderedRemove(i);
                 // Still hidden, but no longer what the name means.
                 try b.merged.append(arena, .{ .name = "", .shown = m.shown, .hidden = m.hidden, .source = m.source });
@@ -1586,6 +1647,7 @@ pub const Block = struct {
             .query => |q| {
                 const lateral = q.select.unnests and hasColumns(q.select.items[0].expr.expr);
                 if (lateral) return b.unnestNext(q.select.items[0].expr.expr.call.args[0], q.alias, q.columns);
+                if (q.select.lateral) return b.lateralJoin(q);
                 _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.subquery(q.select, b.names), q.columns), .kind = .inner });
             },
             .values => |v| _ = try b.addRelation(.{ .name = v.alias, .table = try e.rename(try e.constants(v.rows), v.columns), .kind = .inner }),
@@ -1661,6 +1723,46 @@ pub const Block = struct {
         b.relations.items[i].table = numbered;
         const k = try b.addRelation(.{ .name = alias, .table = rows, .kind = .inner });
         b.row_condition = try operation(e.arena, .eq, try b.placeOf(.{ .relation = i, .column = own }), try b.placeOf(.{ .relation = k, .column = 1 }));
+    }
+
+    /// LATERAL that can give several rows: run it once for each row outside, then put the rows together.
+    fn lateralJoin(b: *Block, q: @FieldType(sql.From, "query")) Error!void {
+        const e = b.e;
+        const arena = e.arena;
+        try b.settle(true);
+        const outer_n = b.relations.items.len;
+        var parts: std.ArrayList(*const Table) = .empty;
+        const rows = if (b.settled) |s| s.rows else if (outer_n > 0) b.relations.items[0].table.rows else 1;
+        for (0..rows) |row| {
+            const bound = try e.bindOuter(b, q.select, row);
+            const got = try e.rename(try e.query(bound, b.names, null), q.columns);
+            if (got.rows == 0) continue;
+            var left = try arena.create(Table);
+            left.* = .{ .name = "", .columns = &.{}, .rows = got.rows };
+            if (outer_n > 0) {
+                var cols: std.ArrayList(table.Column) = .empty;
+                for (b.relations.items[0..outer_n], 0..) |r, i| {
+                    const id: u32 = if (b.settled) |s| s.ids[i][row] else @intCast(row);
+                    const one = try arena.alloc(u32, got.rows);
+                    @memset(one, id);
+                    const piece = try e.gather(r.table, one, true);
+                    try cols.appendSlice(arena, piece.columns[0..r.table.columns.len]);
+                }
+                left.columns = cols.items;
+            }
+            try parts.append(arena, try e.beside(left, got));
+        }
+        var result: *const Table = if (parts.items.len == 0) empty: {
+            const t = try arena.create(Table);
+            t.* = .{ .name = "", .columns = &.{}, .rows = 0 };
+            break :empty t;
+        } else parts.items[0];
+        for (parts.items[1..]) |p| result = try e.pile(result, p);
+        b.relations.clearRetainingCapacity();
+        b.merged.clearRetainingCapacity();
+        b.on.clearRetainingCapacity();
+        _ = try b.addRelation(.{ .name = q.alias, .table = result, .kind = .inner });
+        b.settled = null;
     }
 
     /// Joins that find at most one row for each row of the left side, by its number. Both sides

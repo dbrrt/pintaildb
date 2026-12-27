@@ -11,7 +11,7 @@ Each of these gives an error.
 | Area | Missing |
 | --- | --- |
 | Queries | `COLUMNS` in a join condition, and `*` in `LATERAL` except of a subquery without `FROM` |
-| Joins | `LATERAL` for subqueries that give more than one row; `USING` after a `FULL JOIN` on the same column |
+| Joins | A join in parentheses on the right side of a join with `USING` |
 | Subqueries | A correlated subquery with groups, or with a `LIMIT` above 1; `(a, b) IN (SELECT ...)` outside of `WHERE` or with `NOT`; `= ALL` and `<> ANY`; a correlated `IN` outside of `WHERE` if it can meet `NULL`; correlated subqueries in the `SELECT` list of a query with groups |
 | Window functions | `RANGE` with a distance over `DOUBLE` values |
 | Expressions | <code>\|\|</code> of several columns in the condition of an outer join |

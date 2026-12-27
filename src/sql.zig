@@ -335,6 +335,8 @@ pub const Select = struct {
     with: []const With = &.{},
     /// It is an unnest(x) in FROM, which can read the table before it.
     unnests: bool = false,
+    /// LATERAL that can give more than one row for each row outside.
+    lateral: bool = false,
     distinct: bool = false,
     items: []const SelectItem,
     from: []const *const From = &.{},
@@ -710,7 +712,7 @@ pub const Parser = struct {
 
     const Named = struct { name: []const u8, over: *Over };
     const Param = struct { name: []const u8, expr: *const Expr };
-    const Lateral = struct { alias: []const u8, columns: []const []const u8, select: *const Select };
+    const Lateral = struct { alias: []const u8, columns: []const []const u8, select: *const Select, many: bool = false };
 
     pub fn init(arena: Allocator, source: []const u8, diag: *Diagnostic) Error!Parser {
         diag.source = source;
@@ -2152,11 +2154,11 @@ pub const Parser = struct {
             if (!aggregates(item.expr.expr)) break false;
         } else query.group_by.len == 0 and query.sets == null and !query.group_all;
         const plain = query.from.len == 0 and query.where == null;
-        if ((!grouped and !plain) or query.having != null or query.qualify != null or query.limit != null or query.offset > 0 or query.with.len > 0)
-            return p.diag.fail("LATERAL supports only subqueries that give one row yet: aggregates without GROUP BY, or no FROM", .{});
+        const one = (grouped or plain) and query.having == null and query.qualify == null and query.limit == null and query.offset == 0 and query.with.len == 0;
+        if (!one) query.lateral = true;
         const columns = try p.arena.alloc([]const u8, query.items.len);
         for (columns, query.items, 0..) |*c, item, i| c.* = if (i < names.len) names[i] else item.expr.name;
-        try p.laterals.append(p.arena, .{ .alias = as, .columns = columns, .select = query });
+        try p.laterals.append(p.arena, .{ .alias = as, .columns = columns, .select = query, .many = !one });
     }
 
     fn aggregates(e: *const Expr) bool {
@@ -2172,6 +2174,14 @@ pub const Parser = struct {
     }
 
     fn inlineLaterals(p: *Parser, q: *Select) Error!void {
+        var from: std.ArrayList(*const From) = .empty;
+        try from.appendSlice(p.arena, q.from);
+        for (p.laterals.items) |l| if (l.many) {
+            const item = try p.arena.create(From);
+            item.* = .{ .query = .{ .select = l.select, .alias = l.alias, .columns = l.columns } };
+            try from.append(p.arena, item);
+        };
+        q.from = from.items;
         // `*` shows these columns too, after those of the tables.
         var items: std.ArrayList(SelectItem) = .empty;
         for (q.items) |item| {
@@ -2187,7 +2197,7 @@ pub const Parser = struct {
                 if (only != null and std.ascii.eqlIgnoreCase(only.?, l.alias)) break true;
             } else false;
             if (!mine and (q.from.len > 0)) try items.append(p.arena, item);
-            for (p.laterals.items) |l| if (only == null or std.ascii.eqlIgnoreCase(only.?, l.alias)) for (l.columns) |c| {
+            for (p.laterals.items) |l| if (!l.many and (only == null or std.ascii.eqlIgnoreCase(only.?, l.alias))) for (l.columns) |c| {
                 try items.append(p.arena, .{ .expr = .{ .expr = try p.new(.{ .column = .{ .table = if (l.alias.len > 0) l.alias else null, .name = c } }), .name = c, .named = false } });
             };
         }
@@ -2195,6 +2205,7 @@ pub const Parser = struct {
         var i = p.laterals.items.len;
         while (i > 0) {
             i -= 1;
+            if (p.laterals.items[i].many) continue;
             var inliner: Inliner = .{ .p = p, .lateral = p.laterals.items[i] };
             // Later ones can read the ones before.
             for (p.laterals.items[i + 1 ..]) |*l| l.select = try inliner.replaced(*const Select, l.select);

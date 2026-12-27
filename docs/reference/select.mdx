@@ -51,7 +51,7 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 | `a SEMI JOIN b ON ...`, `a ANTI JOIN b ON ...` | The rows of `a` that have a match in `b`, or that have none. Each comes once |
 | `a ASOF JOIN b ON a.city = b.city AND a.time >= b.time` | For each row of `a` the nearest row of `b`. Needs one of `>=`, `>`, `<=` and `<`. `USING (city)` is the same as equal cities and `>=` on the other columns that both have. `ASOF LEFT JOIN` keeps rows without a match |
 | `a POSITIONAL JOIN b` | The first row of `a` next to the first of `b`, and so on |
-| `a, LATERAL (SELECT max(n) AS m FROM b WHERE b.x = a.x) l` | The result of a subquery for each row of `a`. The subquery must give one row: aggregates without groups, or no `FROM` |
+| `a, LATERAL (SELECT max(n) AS m FROM b WHERE b.x = a.x) l` | The result of a subquery for each row of `a`. It can give more than one row |
 | `(SELECT ...) AS x` | The result of a subquery |
 | `'sales.csv'` | The rows of a CSV file. scaupdb finds out the delimiter, the names and the types from its first 20,480 lines |
 | `read_csv('sales.txt', header = false, delim = ';')` | The same for any file, where you can say what you know. `all_varchar = true` reads everything as text |
