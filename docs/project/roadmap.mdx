@@ -1,0 +1,95 @@
+---
+title: Next waves
+description: The next 60 waves, from the SQL that Limits still names to a gate on a quiet machine.
+icon: list-todo
+---
+
+Wave 210 is the gate of the last 150: every suite on a quiet machine, and the results in the README. The correctness suites passed on 2026-12-27. That gate stays open until the machine is quiet.
+
+The engine stays pure Zig. DuckDB is the reference for results. A wave is done when its exit check passes. Waves that change execution also rerun the benchmark. `test/waves.sql` has the SQL checks from 211 to 265.
+
+## Queries
+
+211. `COLUMNS` outside the `SELECT` list. Exit: `WHERE COLUMNS(*) > 0` keeps the matching rows.
+212. `DISTINCT ON` with `QUALIFY`. Exit: the first row of each group can then be filtered by a window.
+213. `REPEATABLE` samples. Exit: the same seed gives the same rows twice.
+214. A join in parentheses on the right of an outer join. Exit: `LEFT JOIN (a JOIN b)` keeps the unmatched rows.
+215. `ASOF JOIN` of more than one table on a side. Exit: two `ASOF` joins in one query.
+216. `POSITIONAL JOIN` of more than one table. Exit: three tables side by side.
+217. `LATERAL` that gives more than one row. Exit: each outer row can produce several inner rows.
+218. `PIVOT ON` several columns. Exit: one result column for each pair of values.
+219. `UNPIVOT` of expressions. Exit: `UNPIVOT (z FOR k IN (a + 1))`.
+220. `RIGHT` or `FULL JOIN` after `SEMI` or `ANTI JOIN`. Exit: the unmatched rows of the last table stay.
+221. `substring` with a negative length. Exit: the same text as DuckDB.
+222. `USING` after a `FULL JOIN` on the same column. Exit: a later join can use that column.
+223. `ASOF JOIN` with `USING`. Exit: the shared columns appear once.
+224. `*` in `LATERAL`. Exit: the inner query can select every column.
+
+## Subqueries and windows
+
+225. A correlated subquery with `GROUP BY`. Exit: the inner groups can use a column from outside.
+226. A correlated subquery with `LIMIT` above 1. Exit: more than one inner row is an error only when the subquery stands for one value.
+227. `(a, b) IN (SELECT ...)` with `NOT`. Exit: the rows that have no match.
+228. `(a, b) IN (SELECT ...)` outside of `WHERE`. Exit: the same test in the `SELECT` list.
+229. `= ALL` and `<> ANY`. Exit: both comparisons match DuckDB, including `NULL`.
+230. Correlated `NOT IN` that can meet `NULL`. Exit: the three-valued result of DuckDB.
+231. A correlated subquery in the `SELECT` list of a query with groups. Exit: each group can ask for one value from outside.
+232. `RANGE` with a distance over `DOUBLE`. Exit: `RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW`.
+233. `ORDER BY` in the arguments of a window function. Exit: `first_value(x ORDER BY x DESC)`.
+234. `EXCLUDE` on more window functions. Exit: `nth_value` with `EXCLUDE CURRENT ROW`.
+
+## Changing data
+
+235. `RETURNING` with `ON CONFLICT DO UPDATE`. Exit: the updated rows come back.
+236. `RETURNING` with `MERGE`. Exit: the inserted rows come back.
+237. Foreign keys. Exit: a child row needs its parent, and a missing parent is an error.
+238. `MERGE` with `USING` for the columns. Exit: `MERGE INTO k USING s USING (i)`.
+239. `WHEN NOT MATCHED BY SOURCE`. Exit: rows of the target that the source does not have can be deleted.
+240. `ATTACH` inside of a transaction. Exit: `ROLLBACK` closes what that transaction opened.
+241. `ALTER` of a table with `CHECK`. Exit: a column that no check names can be renamed.
+242. `MERGE` with several clauses, of which one changes a key. Exit: the key change and the insert both land.
+
+## Database files
+
+243. `DEFAULT`, `CHECK`, `UNIQUE` and `PRIMARY KEY` in a database file. Exit: they still hold after the file is opened again.
+244. Views in a database file. Exit: the view is still there after the file is opened again.
+245. Macros and sequences in a database file. Exit: `nextval` continues after the file is opened again.
+246. Named types and schemas in a database file. Exit: `shop.k` and its `ENUM` survive a reopen.
+
+## Types
+
+247. `UBIGINT` of 64 bits. Exit: `18446744073709551615::UBIGINT`.
+248. `TIME WITH TIME ZONE`. Exit: `'12:00:00+01'::TIMETZ`.
+249. `%z`, `%Z` and a zone name in text. Exit: `strftime(..., '%z')`, and a timestamp text that names `Asia/Tokyo`.
+250. `generate_series` and `time_bucket` of times with a zone. Exit: hourly series, and a bucket of months.
+251. Arrays of a fixed length. Exit: `[1, 2, 3]::INTEGER[3]`.
+
+## Lists
+
+252. Lambdas on lists. Exit: `list_transform([1, 2, 3], lambda x: x + 1)`.
+253. List comprehensions. Exit: `[x + 1 FOR x IN [1, 2, 3]]`.
+254. `unnest` of structs, and `unnest` inside of `unnest`. Exit: a struct becomes columns, and a list of lists becomes rows.
+255. `unnest` next to `QUALIFY`, `WITH ORDINALITY`, and a list from several tables. Exit: each of those queries runs.
+256. `list_zip` and a range of dates as a list. Exit: pairs of two lists, and the days from one date to another.
+
+## Files
+
+257. JSON objects and lists as `STRUCT` and `LIST`. Exit: `obj.b` of a nested JSON file.
+258. JSON types for times, `UUID` and wide integers. Exit: those columns keep their types.
+259. Nested columns of Parquet files. Exit: a list and a struct round-trip.
+260. Parquet `UUID`, `DECIMAL` above 18 digits, and integers above 63 bits. Exit: those columns round-trip.
+261. Parquet with Brotli. Exit: a Brotli file round-trips.
+262. Write `INTERVAL`, wide `DECIMAL` and `HUGEINT` to Parquet as themselves. Exit: DuckDB reads the same types back.
+263. Nested columns of Arrow files. Exit: a list round-trips.
+264. CSV quotes other than `"`, spaces around numbers, and `1e3` for integers. Exit: `quote = ''''` reads the file. The two number cases match DuckDB. A case that still differs stays on Limits.
+265. More options of `read_json`, and `OVERWRITE` for folders. Exit: a partitioned folder can be written twice.
+
+## Speed and size
+
+266. TPC-DS Q37. Exit: Q37 below DuckDB.
+267. TPC-DS Q4 and Q21. Exit: both clearly won.
+268. Database file: one of 50 small commits. Exit: below DuckDB.
+269. Queries whose columns do not fit in memory. Exit: a scan and a group of such a table finish, with the same result as when they fit.
+270. A gate. Exit: all suites on a quiet machine, and the results in the README.
+
+The published tables keep every query that scaupdb loses. A wave that ships a measurement wins it, or names the later wave that will.

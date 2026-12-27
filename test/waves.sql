@@ -1,4 +1,4 @@
--- The next 150 waves, 061 to 210. Each has the statements that must give the same as in DuckDB.
+-- The waves from 061 to 270. Each SQL wave has the statements that must give the same as in DuckDB.
 -- test/waves.py runs them. A line is one test, and its last statement gives the result.
 -- "=" before a line: the exact output of scaupdb is on the next line, because DuckDB has no such thing.
 -- setup
@@ -419,4 +419,136 @@ $ {bin} -c "CREATE TABLE k (i INTEGER); EXPLAIN SELECT sum(i) FROM k WHERE i > 1
 -- 207 Database file: compressed texts. Exit: the file of TPC-H is smaller than DuckDB's. 245 of 282 MB, met
 -- 208 Database file: skip segments by their ranges. Exit: Q6 on sorted data below DuckDB. 0.84 to 0.89, met
 -- 209 WITH RECURSIVE and FULL JOIN. Exit: TPC-DS Q95 and Q97 below DuckDB. 0.56 and 0.79, met
--- 210 A gate. Exit: all suites on a quiet machine, and the results in the README. Open: all suites were run, but not on a quiet machine
+-- 210 A gate. Exit: all suites on a quiet machine, and the results in the README. Open: on 2026-12-27 the correctness suites passed, but this Mac was not quiet
+-- # Queries
+-- 211 COLUMNS outside the SELECT list
+SELECT * FROM (SELECT 1 AS a, 2 AS b) WHERE COLUMNS(*) > 0
+SELECT * FROM (SELECT 1 AS a, 2 AS b) ORDER BY COLUMNS(*)
+-- 212 DISTINCT ON with QUALIFY
+SELECT DISTINCT ON (a) a, row_number() OVER (ORDER BY b) AS n FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 1, 3) t QUALIFY n = 1
+-- 213 REPEATABLE samples
+SELECT count(*) FROM (SELECT * FROM range(40) t(x) TABLESAMPLE bernoulli(50%) REPEATABLE (2) EXCEPT SELECT * FROM range(40) t(x) TABLESAMPLE bernoulli(50%) REPEATABLE (2))
+-- 214 A join on the right of an outer join
+SELECT * FROM range(2) a(x) LEFT JOIN (range(2) b(y) JOIN range(2) c(z) ON y = z) ON x = y ORDER BY ALL
+-- 215 ASOF JOIN of several tables
+SELECT * FROM (SELECT 1 AS a) t ASOF JOIN (SELECT 1 AS a) u ON t.a >= u.a ASOF JOIN (SELECT 1 AS a) v ON t.a >= v.a
+-- 216 POSITIONAL JOIN of several tables
+SELECT * FROM range(2) a(x) POSITIONAL JOIN range(2) b(y) POSITIONAL JOIN range(2) c(z)
+-- 217 LATERAL that gives more than one row
+SELECT * FROM range(2) a(x), LATERAL (SELECT x + a.x AS y FROM range(2) r(x)) z ORDER BY ALL
+-- 218 PIVOT ON several columns
+PIVOT (SELECT 1 AS a, 'x' AS b, 3 AS v UNION ALL SELECT 1, 'y', 4) ON a, b USING sum(v)
+-- 219 UNPIVOT of expressions
+SELECT * FROM (SELECT 1 AS id, 2 AS a) UNPIVOT (z FOR k IN (a + 1))
+-- 220 RIGHT or FULL JOIN after SEMI or ANTI JOIN
+SELECT * FROM (SELECT 1 AS a) t SEMI JOIN (SELECT 1 AS a) u ON t.a = u.a FULL JOIN (SELECT 2 AS a) v ON true
+-- 221 substring with a negative length
+SELECT substring('abcd', 1, -1), substring('abcd', 2, -2)
+-- 222 USING after a FULL JOIN on the same column
+SELECT * FROM range(2) a(x) FULL JOIN range(2) b(x) USING (x) JOIN range(2) c(x) USING (x) ORDER BY ALL
+-- 223 ASOF JOIN with USING
+SELECT * FROM (SELECT 1 AS a, DATE '2024-01-01' AS d) t ASOF JOIN (SELECT 1 AS a, DATE '2024-01-01' AS d) u USING (a)
+-- 224 * in LATERAL
+SELECT * FROM range(2) a(x), LATERAL (SELECT * FROM (SELECT a.x AS y) q) z ORDER BY ALL
+-- # Subqueries and windows
+-- 225 A correlated subquery with GROUP BY
+SELECT x, (SELECT max(y) FROM range(6) r(y) WHERE r.y < t.x + 3 GROUP BY (y % 2) ORDER BY 1 LIMIT 1) FROM range(3) t(x) ORDER BY x
+-- 226 A correlated subquery with LIMIT above 1
+SELECT x FROM range(3) t(x) WHERE x IN (SELECT y FROM range(5) r(y) WHERE y >= t.x ORDER BY y LIMIT 2) ORDER BY x
+-- 227 (a, b) IN (SELECT ...) with NOT
+SELECT x FROM range(3) t(x) WHERE (x, x) NOT IN (SELECT 1, 1) ORDER BY x
+-- 228 (a, b) IN (SELECT ...) outside of WHERE
+SELECT (x, x) IN (SELECT 1, 1) FROM range(3) t(x) ORDER BY x
+-- 229 = ALL and <> ANY
+SELECT 3 = ALL (SELECT 3 UNION ALL SELECT 3), 3 <> ANY (SELECT 1)
+-- 230 Correlated NOT IN that can meet NULL
+SELECT x FROM range(3) t(x) WHERE x NOT IN (SELECT CASE WHEN t.x = 1 THEN NULL ELSE 9 END) ORDER BY x
+-- 231 A correlated subquery in the SELECT list of a query with groups
+SELECT x, count(*), (SELECT max(y) FROM range(3) r(y) WHERE r.y = x) FROM range(3) t(x) GROUP BY x ORDER BY x
+-- 232 RANGE with a distance over DOUBLE
+SELECT x, count(*) OVER (ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM (SELECT 1.0::DOUBLE AS x UNION ALL SELECT 2.0 UNION ALL SELECT 3.0) t ORDER BY x
+-- 233 ORDER BY in the arguments of a window function
+SELECT first_value(x ORDER BY x DESC) OVER () FROM range(3) t(x)
+-- 234 EXCLUDE on more window functions
+SELECT nth_value(x, 2) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM range(3) t(x)
+-- # Changing data
+-- 235 RETURNING with ON CONFLICT DO UPDATE
+CREATE TABLE k (i INTEGER PRIMARY KEY, j INTEGER); INSERT INTO k VALUES (1, 2); INSERT INTO k VALUES (1, 5) ON CONFLICT DO UPDATE SET j = excluded.j RETURNING *
+-- 236 RETURNING with MERGE
+CREATE TABLE mm (i INTEGER); MERGE INTO mm USING (SELECT 1 AS i) s ON mm.i = s.i WHEN NOT MATCHED THEN INSERT VALUES (s.i) RETURNING *
+-- 237 Foreign keys
+CREATE TABLE p (i INTEGER PRIMARY KEY); CREATE TABLE c (i INTEGER REFERENCES p(i)); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1); SELECT * FROM c
+-- 238 MERGE with USING for the columns
+CREATE TABLE k (i INTEGER, j INTEGER); MERGE INTO k USING (SELECT 1 AS i, 2 AS j) s USING (i) WHEN NOT MATCHED THEN INSERT; SELECT * FROM k
+-- 239 WHEN NOT MATCHED BY SOURCE
+CREATE TABLE k (i INTEGER, j INTEGER); INSERT INTO k VALUES (1, 1), (2, 2); MERGE INTO k USING (SELECT 1 AS i, 9 AS j) s ON k.i = s.i WHEN MATCHED THEN UPDATE SET j = s.j WHEN NOT MATCHED BY SOURCE THEN DELETE; SELECT * FROM k ORDER BY i
+-- 240 ATTACH inside of a transaction
+BEGIN; ATTACH '{dir}/z.db' AS z; ROLLBACK; SELECT 1
+-- 241 ALTER of a table with CHECK
+CREATE TABLE k (i INTEGER CHECK (i > 0), j INTEGER); ALTER TABLE k RENAME COLUMN j TO z; SELECT * FROM k
+-- 242 MERGE with several clauses, of which one changes a key
+CREATE TABLE k (i INTEGER PRIMARY KEY, j INTEGER); INSERT INTO k VALUES (1, 1); MERGE INTO k USING (SELECT 1 AS i, 2 AS j UNION ALL SELECT 3, 3) s ON k.i = s.i WHEN MATCHED THEN UPDATE SET i = s.i + 10, j = s.j WHEN NOT MATCHED THEN INSERT VALUES (s.i, s.j); SELECT * FROM k ORDER BY i
+-- # Database files
+-- 243 DEFAULT, CHECK, UNIQUE and PRIMARY KEY in a database file
+ATTACH '{dir}/s.db' AS s; USE s; CREATE TABLE k (i INTEGER PRIMARY KEY, j INTEGER DEFAULT 4 CHECK (j > 0)); INSERT INTO k (i) VALUES (1); SELECT * FROM k
+-- 244 Views in a database file
+ATTACH '{dir}/s.db' AS s; USE s; CREATE TABLE k AS SELECT 1 AS i; CREATE VIEW v AS SELECT i + 1 AS n FROM k; SELECT * FROM v
+-- 245 Macros and sequences in a database file
+ATTACH '{dir}/s.db' AS s; USE s; CREATE MACRO plus(a, b) AS a + b; CREATE SEQUENCE q; SELECT plus(1, 2), nextval('q')
+-- 246 Named types and schemas in a database file
+ATTACH '{dir}/s.db' AS s; USE s; CREATE SCHEMA shop; CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE shop.k (m mood); INSERT INTO shop.k VALUES ('ok'); SELECT m FROM shop.k
+-- # Types
+-- 247 UBIGINT of 64 bits
+SELECT 18446744073709551615::UBIGINT
+CREATE TABLE k (a UBIGINT); INSERT INTO k VALUES (18446744073709551615); SELECT * FROM k
+-- 248 TIME WITH TIME ZONE
+SELECT '12:00:00+01'::TIMETZ
+-- 249 %z, %Z and a zone name in text
+SELECT strftime(TIMESTAMPTZ '2024-01-01 00:00:00+00', '%z')
+SELECT TRY_CAST('2026-01-31 12:00:00 Asia/Tokyo' AS TIMESTAMPTZ) IS NOT NULL
+-- 250 generate_series and time_bucket of times with a zone
+SELECT generate_series(TIMESTAMPTZ '2024-01-01 00:00:00+00', TIMESTAMPTZ '2024-01-01 02:00:00+00', INTERVAL 1 HOUR)
+SELECT time_bucket(INTERVAL 1 MONTH, TIMESTAMPTZ '2024-01-15 00:00:00+00')
+-- 251 Arrays of a fixed length
+SELECT [1, 2, 3]::INTEGER[3]
+-- # Lists
+-- 252 Lambdas on lists
+SELECT list_transform([1, 2, 3], lambda x: x + 1), list_filter([1, 2, 3], lambda x: x > 1)
+-- 253 List comprehensions
+SELECT [x + 1 FOR x IN [1, 2, 3]]
+-- 254 unnest of structs, and unnest inside of unnest
+SELECT unnest({'a': 1, 'b': 2})
+SELECT unnest([[1, 2], [3]], recursive := true)
+-- 255 unnest next to QUALIFY, WITH ORDINALITY, and a list from several tables
+SELECT unnest([1, 2]) AS x, row_number() OVER () AS n QUALIFY n = 1
+SELECT * FROM unnest([1, 2]) WITH ORDINALITY
+-- 256 list_zip and a range of dates as a list
+SELECT list_zip([1, 2], [3, 4])
+SELECT [d FOR d IN generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL 1 DAY)]
+-- # Files
+-- 257 JSON objects and lists as STRUCT and LIST
+COPY (SELECT 1 AS id, {'b': 2} AS obj, [1, 2] AS xs) TO '{dir}/n.json'; SELECT obj.b, xs[1] FROM read_json('{dir}/n.json')
+-- 258 JSON types for times, UUID and wide integers
+COPY (SELECT TIME '12:30:15' AS tm, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID AS u) TO '{dir}/n.json'; SELECT tm + INTERVAL 1 HOUR, u FROM read_json('{dir}/n.json')
+-- 259 Nested columns of Parquet files
+COPY (SELECT 1 AS id, [1, 2] AS xs, {'b': 2} AS obj) TO '{dir}/n.parquet'; SELECT xs, obj.b FROM '{dir}/n.parquet'
+-- 260 Parquet UUID, DECIMAL above 18 digits, and integers above 63 bits
+COPY (SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID AS u, 12345678901234567890.12::DECIMAL(38,2) AS d, 18446744073709551615::UBIGINT AS n) TO '{dir}/n.parquet'; SELECT * FROM '{dir}/n.parquet'
+-- 261 Parquet with Brotli
+COPY (SELECT 1 AS a, 2 AS b) TO '{dir}/b.parquet' (FORMAT parquet, COMPRESSION brotli); SELECT * FROM '{dir}/b.parquet'
+-- 262 Write INTERVAL, wide DECIMAL and HUGEINT to Parquet as themselves
+COPY (SELECT INTERVAL 1 DAY AS i, 12345678901234567890.12::DECIMAL(38,2) AS d, 170141183460469231731687303715884105727::HUGEINT AS h) TO '{dir}/n.parquet'; SELECT * FROM '{dir}/n.parquet'
+-- 263 Nested columns of Arrow files
+=COPY (SELECT 1 AS id, [1, 2] AS xs) TO '{dir}/n.arrow'; SELECT xs FROM '{dir}/n.arrow'
+xs|[1, 2]
+-- 264 CSV quotes other than ", spaces around numbers, and 1e3 for integers
+$ printf "a,s\n1,'x'\n" > {dir}/q.csv; {bin} -c "SELECT * FROM read_csv('{dir}/q.csv', quote = '''')"
+a,s|1,x
+-- 265 More options of read_json, and OVERWRITE for folders
+COPY (SELECT 1 AS a, 2 AS n) TO '{dir}/p' (FORMAT csv, PARTITION_BY (a)); COPY (SELECT 1 AS a, 3 AS n) TO '{dir}/p' (FORMAT csv, PARTITION_BY (a), OVERWRITE true); SELECT n FROM '{dir}/p/*/*.csv'
+-- # Speed and size
+-- 266 TPC-DS Q37. Exit: Q37 below DuckDB
+-- 267 TPC-DS Q4 and Q21. Exit: both clearly won
+-- 268 Database file: one of 50 small commits. Exit: below DuckDB
+-- 269 Queries whose columns do not fit in memory. Exit: a scan and a group of such a table finish, with the same result as when they fit
+-- 270 A gate. Exit: all suites on a quiet machine, and the results in the README

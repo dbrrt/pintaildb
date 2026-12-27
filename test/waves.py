@@ -48,7 +48,7 @@ def split(text):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--only", default="061-210")
+    p.add_argument("--only", default="061-270")
     p.add_argument("--wrong", action="store_true", help="show every line that is not equal")
     p.add_argument("--oracle", action="store_true", help="show the lines that DuckDB itself refuses")
     p.add_argument("--record", action="store_true")
