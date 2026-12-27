@@ -98,7 +98,6 @@ scaupdb is young, at version 0.0.1. Good to know before you start:
 
 - The columns that a query reads have to fit in memory
 - Reading Parquet files is still slower than in DuckDB
-- Texts in the database file are not compressed yet
 
 [Limits](docs/reference/limits.mdx) has the full list.
 

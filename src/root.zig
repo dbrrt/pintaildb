@@ -1062,6 +1062,17 @@ test "text that is made from the codes of a column" {
     try expectQuery("SELECT a, z FROM (SELECT concat('p', k) AS a, 0 AS z FROM t UNION ALL SELECT concat('q', k), 1 FROM t) x WHERE z = 1 ORDER BY a LIMIT 1", "a,z\nqa,1\n");
 }
 
+test "keys alone, and other values for the same key" {
+    // The second one of each pair needs more than the keys, so it goes another way.
+    try expectScript(
+        \\CREATE TABLE t AS SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE i * 7919 % 50000 END AS k, 5 AS c, CASE WHEN i % 3 = 0 THEN NULL ELSE i // 60000 END AS v FROM range(120000) r(i);
+        \\SELECT (SELECT count(*) + count(k) + sum(k) + sum(c) FROM (SELECT DISTINCT k, c FROM t)) - (SELECT count(*) + count(k) + sum(k) + sum(c) FROM (SELECT k, c FROM t GROUP BY k, c HAVING count(*) > 0)) AS x,
+        \\  (SELECT count(*) FROM (SELECT DISTINCT a.k FROM t a, t b WHERE a.k = b.k AND a.v <> b.v)) - (SELECT count(*) FROM (SELECT k FROM t WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1)) AS y,
+        \\  (SELECT count(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE a.k = b.k AND a.v <> b.v)) - (SELECT count(v) FROM t WHERE k IN (SELECT k FROM t GROUP BY k HAVING count(DISTINCT v) > 1)) AS z,
+        \\  (SELECT sum(c) > 200000 FROM (SELECT DISTINCT k, c FROM t)) AS many
+    , "x,y,z,many\n0,0,0,true\n");
+}
+
 test "outer joins that lose their partners" {
     const join = "SELECT x.n, y.n AS m FROM (SELECT n FROM t WHERE n < 3) x {s} JOIN (SELECT n FROM t WHERE n > 1) y ON x.n = y.n {s} ORDER BY 1, 2";
     try expectQuery(std.fmt.comptimePrint(join, .{ "LEFT", "WHERE y.n > 0" }), "n,m\n2,2\n");

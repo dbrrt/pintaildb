@@ -4764,6 +4764,37 @@ pub const Block = struct {
         return c;
     }
 
+    /// Whether a row with the same key has another value: that is so if the smallest or the largest
+    /// of the key is another one. Then the subquery needs just one row for each key, and the
+    /// condition changes. Only if keys clearly repeat, since finding them has a price.
+    fn anotherValue(b: *Block, inner: *Block, c: *Correlation) Error!bool {
+        const arena = b.e.arena;
+        if (c.rest.items.len != 1 or c.inner_keys.items.len != 1 or c.inner_keys.items[0].* != .column) return false;
+        const e = c.rest.items[0];
+        if (e.* != .binary or e.binary.op != .ne) return false;
+        const swap = e.binary.left.* == .column and try inner.resolve(e.binary.left.column) != null;
+        const own = if (swap) e.binary.left else e.binary.right;
+        const other = if (swap) e.binary.right else e.binary.left;
+        if (own.* != .column or (try b.sides(inner, other)).inner or try inner.resolve(own.column) == null) return false;
+        var rows: usize = 0;
+        for (inner.relations.items) |r| {
+            if (r.kind == .inner) rows = @max(rows, r.table.rows);
+        }
+        const key = inner.at(try inner.value(c.inner_keys.items[0]));
+        switch (key.type.kind) {
+            .bigint, .date => if ((@as(i128, key.max) - key.min + 1) * 2 > rows) return false,
+            else => return false,
+        }
+        switch (inner.at(try inner.value(own)).type.kind) {
+            .bigint, .decimal, .date, .timestamp => {},
+            else => return false,
+        }
+        const least = try b.e.node_(.{ .aggregate = .{ .func = .min, .arg = own } });
+        const most = try b.e.node_(.{ .aggregate = .{ .func = .max, .arg = own } });
+        c.rest.items[0] = try operation(arena, .@"or", try operation(arena, .ne, other, least), try operation(arena, .ne, other, most));
+        return true;
+    }
+
     /// EXISTS, or IN if there is a value, as a join.
     fn semiJoin(b: *Block, q: *const sql.Select, in: ?*const Expr, negated: bool) Error!void {
         const arena = b.e.arena;
@@ -4791,6 +4822,7 @@ pub const Block = struct {
                 try c.inner_keys.insert(arena, 0, q.items[0].expr.expr);
             }
             for (c.inner_keys.items) |k| try items.append(arena, .{ .expr = .{ .expr = k, .name = "", .named = false } });
+            const grouped_keys = if (try b.anotherValue(inner, &c)) c.inner_keys.items else &.{};
             // The other conditions need columns of the subquery.
             const Collector = struct {
                 inner: *Block,
@@ -4798,8 +4830,7 @@ pub const Block = struct {
                 arena: Allocator,
 
                 fn visit(f: *@This(), x: *const Expr) Error!void {
-                    if (x.* != .column) return walk(x, f, visit);
-                    if (try f.inner.resolve(x.column) == null) return;
+                    if (x.* == .aggregate) {} else if (x.* != .column) return walk(x, f, visit) else if (try f.inner.resolve(x.column) == null) return;
                     for (f.items.items) |item| if (sql.equal(item.expr.expr, x)) return;
                     try f.items.append(f.arena, .{ .expr = .{ .expr = x, .name = "", .named = false } });
                 }
@@ -4812,7 +4843,7 @@ pub const Block = struct {
                 try items.append(arena, .{ .expr = .{ .expr = one, .name = "", .named = false } });
             }
             const query = try arena.create(sql.Select);
-            query.* = .{ .items = items.items, .where = c.own };
+            query.* = .{ .items = items.items, .where = c.own, .group_by = grouped_keys };
             relation.table = try b.e.query(query, names, inner);
         }
         if (in != null and negated) {
@@ -4839,7 +4870,7 @@ pub const Block = struct {
             try r.outer_keys.append(arena, outer);
             try r.inner_keys.append(arena, own);
         }
-        for (items.items, 0..) |item, i| if (item.expr.expr.* == .column)
+        for (items.items, 0..) |item, i| if (item.expr.expr.* == .column or item.expr.expr.* == .aggregate)
             try aliases.append(arena, .{ .expr = item.expr.expr, .node = try b.columnNode(index, i) });
         b.aliases = aliases.items;
         defer b.aliases = &.{};
@@ -7384,7 +7415,7 @@ fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates
         }
         c.* = .{ .info = info, .source = .{ .aggregate = result } };
     }
-    plan.* = .{ .keys = plan_keys, .states = states.items };
+    plan.* = .{ .keys = plan_keys, .states = states.items, .only_keys = aggregates.len == 0 and order.len == 0 and limit == null and having.len == 0 };
     try block.distribute();
     const root = try block.arrange();
     const base = block.relations.items[root].table;

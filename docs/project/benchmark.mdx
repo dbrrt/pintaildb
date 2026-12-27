@@ -20,14 +20,14 @@ TPC-H at scale factor 1 in a file, on the same laptop in use, 8 threads, with fi
 
 | Measured | scaupdb | DuckDB | scaupdb / DuckDB |
 | --- | ---: | ---: | ---: |
-| Load the CSV into a file | 1638 | 8563 | 0.19 |
-| Open, and count the rows of a table | 2.1 | 17.5 | 0.12 |
-| Open, and find one order | 24.7 | 18.2 | 1.36 |
-| Open, and all 22 queries | 395 | 685 | 0.58 |
-| One of 50 small commits | 1.70 | 1.57 | 1.08 |
-| Size, MB | 493 | 293 | 1.68 |
+| Load the CSV into a file | 2457 | 8744 | 0.28 |
+| Open, and count the rows of a table | 2.0 | 14.8 | 0.14 |
+| Open, and find one order | 18.2 | 18.5 | 0.98 |
+| Open, and all 22 queries | 355 | 692 | 0.51 |
+| One of 50 small commits | 2.02 | 1.63 | 1.24 |
+| Size, MB | 245 | 293 | 0.84 |
 
-In the three large tables, each column of numbers, dates or strings that repeat is smaller than in DuckDB. The file as a whole is larger, because scaupdb does not compress long texts yet, here the comments.
+Half of the file is text, here mostly comments. It is compressed when it is written, which is a part of the time to load.
 
 ## All 22 TPC-H queries
 

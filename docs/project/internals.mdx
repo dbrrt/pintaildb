@@ -78,6 +78,7 @@ Planning and running take turns. Subqueries and the small sides of joins run fir
 - The largest table of a query is scanned. The others become join tables that it looks up.
 - Conditions on the result of a subquery or of `WITH` also run inside of it, and columns that nobody reads are left out. If `WITH` is read in several places, it keeps the rows that any of them needs.
 - `EXISTS` and `IN` with a subquery become joins.
+- Whether another row with the same key has another value follows from the smallest and the largest value of the key. So a self join that asks this becomes a `GROUP BY`.
 - A correlated subquery reads only the keys that the query around it still has.
 - A condition on a string, such as `LIKE`, is decided once for each stored string, not for each row. That saves the most when strings repeat.
 

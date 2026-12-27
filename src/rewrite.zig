@@ -653,6 +653,7 @@ const Rewriter = struct {
             to.* = if (to.*) |x| try plan.operation(arena, .@"and", x, c) else c;
         }
         if (!joined) return;
+        if (stay == null and try r.differentValues(q, leaves, items, 1 - gone, inside_.?)) return;
         const one = try arena.create(Expr);
         one.* = .{ .number = .{ .value = 1, .scale = 0 } };
         const partner = try arena.create(Select);
@@ -665,6 +666,51 @@ const Rewriter = struct {
         exists.* = .{ .exists = partner };
         q.where = if (stay) |x| try plan.operation(arena, .@"and", x, exists) else exists;
         q.from = try arena.dupe(*const From, &.{items[1 - gone]});
+    }
+
+    /// `SELECT DISTINCT a.k FROM t a, t b WHERE a.k = b.k AND a.v <> b.v` asks for the keys with more
+    /// than one value: `SELECT k FROM t GROUP BY k HAVING min(v) <> max(v)`.
+    fn differentValues(r: *Rewriter, q: *Select, leaves: []const Leaf, items: [2]*const From, stays: usize, condition: *const Expr) Error!bool {
+        const arena = r.arena;
+        for (items) |item| if (item.* != .table or item.table.columns.len > 0) return false;
+        if (!std.ascii.eqlIgnoreCase(items[0].table.name, items[1].table.name) or q.order_by.len > 0 or q.limit != null or q.offset > 0) return false;
+        var parts: std.ArrayList(*const Expr) = .empty;
+        try plan.conjunctsOf(arena, condition, &parts);
+        if (parts.items.len != 2) return false;
+        const Pair = struct {
+            /// The same column of both, as the one that stays has it.
+            fn of(l: []const Leaf, stay: usize, op: sql.BinaryOp, e: *const Expr) ?*const Expr {
+                if (e.* != .binary or e.binary.op != op or e.binary.left.* != .column or e.binary.right.* != .column) return null;
+                const a = resolve(l, e.binary.left.column) orelse return null;
+                const b = resolve(l, e.binary.right.column) orelse return null;
+                if (a.leaf == b.leaf or a.column != b.column) return null;
+                return if (a.leaf == stay) e.binary.left else e.binary.right;
+            }
+        };
+        const first: usize = if (Pair.of(leaves, stays, .eq, parts.items[0]) != null) 0 else 1;
+        const key = Pair.of(leaves, stays, .eq, parts.items[first]) orelse return false;
+        const value = Pair.of(leaves, stays, .ne, parts.items[1 - first]) orelse return false;
+        // min and max have to know the type.
+        if (leaves[stays].what != .base) return false;
+        switch (classOf(leaves[stays].what.base.columns[resolve(leaves, value.column).?.column].type)) {
+            .number, .double, .date, .timestamp, .zoned, .varchar => {},
+            else => return false,
+        }
+        const wanted = resolve(leaves, key.column).?;
+        for (q.items) |item| {
+            const e = item.expr.expr;
+            if (e.* != .column or !std.meta.eql(resolve(leaves, e.column), wanted)) return false;
+        }
+        const new = try arena.alloc(Expr, 4);
+        new[0] = .{ .is_null = key };
+        new[1] = .{ .not = &new[0] };
+        new[2] = .{ .aggregate = .{ .func = .min, .arg = value } };
+        new[3] = .{ .aggregate = .{ .func = .max, .arg = value } };
+        q.where = &new[1];
+        q.group_by = try arena.dupe(*const Expr, &.{key});
+        q.having = try plan.operation(arena, .ne, &new[2], &new[3]);
+        q.from = try arena.dupe(*const From, &.{items[stays]});
+        return true;
     }
 
     /// Notes which tables an expression reads. False if that is not certain.

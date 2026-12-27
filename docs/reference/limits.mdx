@@ -26,7 +26,7 @@ Each of these gives an error.
 | Columns of Arrow files | Lists, structs and maps, durations and intervals, integers above 63 bits, decimals of 256 bits, half floats, binaries of a fixed size, times with nanoseconds that are not 0, and dictionaries that a stream replaces |
 | Columns of Parquet files | Lists, structs and maps, `UUID`, `DECIMAL` above 18 digits, integers above 63 bits, times with nanoseconds that are not 0, and compression with Brotli. The other columns of such a file can be read. `INTERVAL` and `DECIMAL` above 18 digits cannot be written, and `HUGEINT` is written as `DOUBLE` |
 
-The columns that a query reads have to fit in memory, and so do its groups and join tables. Long texts in a database file are not compressed yet, and only one process can open it for writing. The parts of a name are not split at points inside of quotes, so the name of a new table cannot contain a point.
+The columns that a query reads have to fit in memory, and so do its groups and join tables. Only one process can open a database file for writing. The parts of a name are not split at points inside of quotes, so the name of a new table cannot contain a point.
 
 ## Different from DuckDB
 

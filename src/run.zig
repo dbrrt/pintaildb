@@ -838,6 +838,8 @@ pub const Layout = struct {
     paged: bool = false,
     /// All keys are in one word, as if they were addressed directly.
     packed_: bool = false,
+    /// Nothing but that word counts.
+    only_keys: bool = false,
 
     fn keyWords(l: *const Layout, keys: usize) usize {
         return if (l.packed_) 1 else keys;
@@ -850,11 +852,17 @@ const page_rows = 4096;
 const partition_count = 128;
 /// From this many groups on, a worker checks whether its hash table is worth the effort.
 const spill_check = 1 << 15;
+/// The same if there are only keys, for which merging costs less.
+const spill_check_keys = 1 << 12;
+/// No packed key has this value.
+const no_key = std.math.maxInt(u64);
 
 pub const GroupPlan = struct {
     keys: []Key,
     states: []State,
     layout: Layout = .{},
+    /// Set if only the different keys are wanted, in any order.
+    only_keys: bool = false,
 
     /// Chooses how to find groups. `clustered` tells whether close rows have close first keys.
     pub fn arrange(g: *GroupPlan, nodes: []const Node, rows: usize, clustered: bool) void {
@@ -884,7 +892,8 @@ pub const GroupPlan = struct {
         }
         if (layout.direct == null) {
             layout.keys = 1;
-            layout.packed_ = range < std.math.maxInt(u64) and g.keys.len + @intFromBool(nullable) > 1;
+            layout.only_keys = g.only_keys and range < no_key;
+            layout.packed_ = range < no_key and (g.keys.len + @intFromBool(nullable) > 1 or layout.only_keys);
             layout.stride = 1 + states + layout.keyWords(g.keys.len) + @intFromBool(nullable and !layout.packed_);
         }
         layout.count = layout.keys + layout.keyWords(g.keys.len);
@@ -1104,6 +1113,27 @@ const Spill = struct {
     }
 };
 
+/// The same for keys on their own.
+const KeySpill = struct {
+    blocks: std.ArrayList(*[block_keys]u64) = .empty,
+    used: usize = block_keys,
+
+    const block_keys = 512;
+
+    inline fn add(s: *KeySpill, arena: Allocator, key: u64) Allocator.Error!void {
+        if (s.used == block_keys) {
+            try s.blocks.append(arena, try arena.create([block_keys]u64));
+            s.used = 0;
+        }
+        s.blocks.items[s.blocks.items.len - 1][s.used] = key;
+        s.used += 1;
+    }
+
+    fn count(s: *const KeySpill) usize {
+        return s.blocks.items.len * block_keys + s.used - block_keys;
+    }
+};
+
 const Grouper = struct {
     plan: *const GroupPlan,
     groups: Groups,
@@ -1113,6 +1143,7 @@ const Grouper = struct {
     order: []u32 = &.{},
     starts: [partition_count + 1]usize = @splat(0),
     spills: [partition_count]Spill = @splat(.{}),
+    key_spills: [partition_count]KeySpill = @splat(.{}),
     /// Set when keys hardly repeat: rows then go to `spills`, and only the merger groups them.
     spilling: bool = false,
     rows_seen: usize = 0,
@@ -1172,8 +1203,17 @@ const Grouper = struct {
             const registers = w.key_registers[0 .. layout.keyWords(plan.keys.len) + @intFromBool(layout.nulls != null)];
             var hashes: [vector_size]u64 = undefined;
             hashKeys(registers, hashes[0..n]);
-            if (!w.spilling and g.count >= spill_check and w.rows_seen < g.count * 4) w.spilling = true;
+            if (!w.spilling) w.spilling = if (layout.only_keys) g.count >= spill_check_keys and w.rows_seen < g.count * 2 else g.count >= spill_check and w.rows_seen < g.count * 4;
             w.rows_seen += n;
+            if (w.spilling and layout.only_keys) {
+                var before: u64 = no_key;
+                for (registers[0][0..n], hashes[0..n]) |k, h| {
+                    const key: u64 = @bitCast(k);
+                    if (key != before) try w.key_spills[partitionOf(h)].add(arena, key);
+                    before = key;
+                }
+                return;
+            }
             if (w.spilling) {
                 for (rows[0..n], hashes[0..n], 0..) |*row, h, i| {
                     row.* = try w.spills[partitionOf(h)].add(arena, stride);
@@ -1604,6 +1644,8 @@ const Merger = struct {
     chunks: std.ArrayList(Chunk) = .empty,
     arena: std.heap.ArenaAllocator,
     overflow: bool = false,
+    /// The different keys of a partition, if there is nothing else.
+    keys: std.ArrayList(u64) = .empty,
     /// Rows that were written already, in case that has to be done again.
     written: std.ArrayList([*]const u64) = .empty,
 
@@ -1627,12 +1669,102 @@ const Merger = struct {
         while (true) {
             const p = m.shared.next.fetchAdd(1, .monotonic);
             if (p >= partition_count) return;
+            if (m.shared.plan.layout.only_keys) {
+                try m.partitionKeys(p);
+                try m.writeOnlyKeys();
+                continue;
+            }
             try m.partition(p);
             // While the rows are still in the cache.
             if (m.best.ordered or m.best.limit != std.math.maxInt(usize)) continue;
             try m.writeChunks();
             if (m.shared.keeps) try m.written.appendSlice(m.shared.gpa, m.best.items.items);
             m.best.items.clearRetainingCapacity();
+        }
+    }
+
+    fn makeSlots(m: *Merger, expected: usize) Allocator.Error![]u64 {
+        const gpa = m.shared.gpa;
+        const size = std.math.ceilPowerOfTwoAssert(usize, expected * 2);
+        if (m.slots.len < size) {
+            gpa.free(m.slots);
+            m.slots = &.{};
+            m.slots = try gpa.alloc(u64, size);
+        }
+        return m.slots[0..size];
+    }
+
+    fn partitionKeys(m: *Merger, p: usize) Allocator.Error!void {
+        const s = m.shared;
+        m.keys.clearRetainingCapacity();
+        var expected: usize = 0;
+        for (s.workers) |*worker| {
+            const w = worker.grouper.?;
+            expected += w.starts[p + 1] - w.starts[p] + w.key_spills[p].count();
+        }
+        if (expected == 0) return;
+        try m.keys.ensureTotalCapacity(s.gpa, expected);
+        const slots = try m.makeSlots(expected);
+        @memset(slots, no_key);
+        for (s.workers) |*worker| {
+            const w = worker.grouper.?;
+            for (w.order[w.starts[p]..w.starts[p + 1]]) |i| m.insert(slots, w.groups.row(i)[s.plan.layout.keys]);
+            const spill = &w.key_spills[p];
+            for (spill.blocks.items, 1..) |block, number| {
+                const used = if (number == spill.blocks.items.len) spill.used else KeySpill.block_keys;
+                for (block[0..used]) |key| m.insert(slots, key);
+            }
+        }
+    }
+
+    inline fn insert(m: *Merger, slots: []u64, key: u64) void {
+        const mask = slots.len - 1;
+        var slot: usize = @intCast(mix(0, @bitCast(key)) & mask);
+        while (slots[slot] != key) : (slot = (slot + 1) & mask) {
+            if (slots[slot] != no_key) continue;
+            slots[slot] = key;
+            m.keys.appendAssumeCapacity(key);
+            return;
+        }
+    }
+
+    /// Takes the keys apart. What is left for the last one is its code.
+    fn writeOnlyKeys(m: *Merger) Allocator.Error!void {
+        const arena = m.arena.allocator();
+        const output = m.shared.output;
+        const keys = m.shared.plan.keys;
+        var start: usize = 0;
+        while (start < m.keys.items.len) : (start += vector_size) {
+            const rest = m.keys.items[start..@min(start + vector_size, m.keys.items.len)];
+            const all = try arena.alloc([vector_size]i64, keys.len);
+            const masks = try arena.alloc(?*const Mask, keys.len);
+            for (keys, all, masks, 1..) |key, *to, *mask, number| {
+                const out = to[0..rest.len];
+                // Others can have that factor too, if those after them have only one value.
+                if (number == keys.len) @memcpy(out, @as([]const i64, @ptrCast(rest))) else for (out, rest) |*o, *r| {
+                    const code = r.* / key.factor;
+                    r.* -= code * key.factor;
+                    o.* = @bitCast(code);
+                }
+                mask.* = null;
+                if (key.nullable) {
+                    const valid = try arena.create(Mask);
+                    valid.* = @splat(std.math.maxInt(u64));
+                    for (out, 0..) |*o, i| if (@as(u64, @bitCast(o.*)) == key.codes - 1) {
+                        valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+                        o.* = 0; // the smallest value
+                    };
+                    mask.* = valid;
+                }
+                for (out) |*o| o.* +%= key.min;
+            }
+            const columns = try arena.alloc([]const i64, output.columns.len);
+            const valids = try arena.alloc(?*const Mask, output.columns.len);
+            for (output.columns, columns, valids) |c, *column, *valid| {
+                column.* = all[c.source.key][0..rest.len];
+                valid.* = masks[c.source.key];
+            }
+            try m.chunks.append(arena, .{ .order = 0, .n = rest.len, .columns = columns, .valid = valids });
         }
     }
 
@@ -1689,13 +1821,7 @@ const Merger = struct {
             expected += w.starts[p + 1] - w.starts[p] + w.spills[p].count();
         }
         if (expected == 0) return;
-        const size = std.math.ceilPowerOfTwoAssert(usize, expected * 2);
-        if (m.slots.len < size) {
-            s.gpa.free(m.slots);
-            m.slots = &.{};
-            m.slots = try s.gpa.alloc(u64, size);
-        }
-        const slots = m.slots[0..size];
+        const slots = try m.makeSlots(expected);
         @memset(slots, 0);
         for (s.workers) |*worker| {
             const w = worker.grouper.?;
@@ -1831,6 +1957,7 @@ pub fn groupTable(
     defer for (mergers) |*m| {
         m.written.deinit(gpa);
         m.best.items.deinit(gpa);
+        m.keys.deinit(gpa);
         gpa.free(m.slots);
         m.arena.deinit();
     };
