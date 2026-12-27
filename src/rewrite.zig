@@ -107,7 +107,7 @@ const Leaf = struct {
 const Place = struct { leaf: usize, column: usize };
 
 /// What can be compared without a cast that changes the meaning.
-const Class = enum { number, double, single, date, timestamp, time, varchar, boxed, boolean };
+const Class = enum { number, double, single, date, timestamp, zoned, time, varchar, boxed, boolean };
 
 fn classOf(t: table.Type) Class {
     if (t.isBoxed()) return .boxed;
@@ -117,7 +117,7 @@ fn classOf(t: table.Type) Class {
         .bigint, .decimal => .number,
         .double => .double,
         .date => .date,
-        .timestamp => .timestamp,
+        .timestamp => if (t.isZoned()) .zoned else .timestamp,
         .varchar => .varchar,
         .boolean => .boolean,
     };

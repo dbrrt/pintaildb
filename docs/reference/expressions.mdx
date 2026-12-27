@@ -136,7 +136,8 @@ Most of them have the other names of DuckDB too, such as `array_append` and `lis
 | `epoch_ms(t)`, `epoch_us(t)`, `epoch_ns(t)`, `julian(t)` | The time as a number |
 | `age(t, since)`, `age(t)` | The interval between two times, or until today |
 | `isoyear(t)`, `yearweek(t)`, `century(t)`, `era(t)` | More parts |
-| `current_date`, `now()`, `current_timestamp` | The time when the query started, in UTC |
+| `current_date`, `now()`, `current_timestamp` | The time when the query started, in the [time zone](/reference/types#time-zones) of the session |
+| `x AT TIME ZONE 'Asia/Tokyo'` | What the clocks there show at the `TIMESTAMPTZ` x, or the moment when they show the `TIMESTAMP` x |
 
 ### Numbers
 

@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const boxed = @import("boxed.zig");
 const functions = @import("function.zig");
 const nesting = @import("list.zig");
+const zoning = @import("zone.zig");
 const unicode = @import("unicode.zig");
 const aggregation = @import("aggregate.zig");
 const regex = @import("regex.zig");
@@ -69,6 +70,7 @@ pub const Engine = struct {
     profile: ?std.Io = null,
     /// Sequences that a query can move on, and views that it can list.
     definitions: ?*define.Definitions = null,
+    zones: ?*zoning.Zones = null,
     /// Microseconds since 1970, once something asked for it.
     now: ?i64 = null,
     /// Results of subqueries in FROM, for others that say the same.
@@ -383,6 +385,7 @@ pub const Engine = struct {
 
     /// Times with an interval between them.
     fn timeSeries(e: *Engine, x: @FieldType(sql.From, "series"), b: *Block, start_node: NodeIndex, end_node: NodeIndex) Error!*const Table {
+        if (b.at(start_node).type.isZoned() or b.at(end_node).type.isZoned()) return e.diag.failAt(x.name, "{s} of times with a zone is not supported yet", .{x.name});
         const from = b.constantOf(try b.castTo(start_node, .{ .kind = .timestamp }, true));
         const to = b.constantOf(try b.castTo(end_node, .{ .kind = .timestamp }, true));
         if (from == null or to == null) return e.diag.failAt(x.name, "{s} needs constant times", .{x.name});
@@ -888,9 +891,14 @@ pub const Engine = struct {
             c.declared = c.type.bits;
             // A FLOAT stays one.
             if (c.type.kind != .double) c.type.bits = 64;
+            c.type = try zoning.within(e.zone(), e.arena, c.type);
             if (base.saved.from != null or base.parquet != null) c.base = base else if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
         }
         return view;
+    }
+
+    fn zone(e: *const Engine) *const zoning.Zone {
+        return if (e.zones) |z| z.session else &zoning.utc;
     }
 
     fn stringsOf(e: *Engine, base: *table.Column) Error!*const Strings {
@@ -1736,7 +1744,7 @@ pub const Block = struct {
         return try b.e.node_(.{ .call = .{ .name = "struct_extract", .args = try b.e.arena.dupe(*const Expr, &.{ try b.e.node_(.{ .column = of }), try b.e.node_(.{ .string = name.name }) }) } });
     }
 
-    /// The time when the query started, in UTC.
+    /// The time when the query started.
     fn nowNamed(b: *Block, name: []const u8) Error!?NodeIndex {
         const is = std.ascii.eqlIgnoreCase;
         if (is(name, "current_time") or is(name, "get_current_time")) return try b.castTo((try b.nowNamed("now")).?, .{ .kind = .time }, true);
@@ -1744,7 +1752,10 @@ pub const Block = struct {
         if (!day and !is(name, "now") and !is(name, "current_timestamp") and !is(name, "get_current_timestamp") and !is(name, "current_localtimestamp") and !is(name, "localtimestamp") and !is(name, "transaction_timestamp")) return null;
         const e = b.e;
         if (e.now == null) e.now = @intCast(@divFloor(std.Io.Timestamp.now(e.io, .real).nanoseconds, 1000));
-        return try b.constantNode(.{ .kind = if (day) .date else .timestamp }, if (day) @divFloor(e.now.?, table.day_micros) else e.now.?);
+        const local = e.zone().toLocal(e.now.?);
+        if (day) return try b.constantNode(.{ .kind = .date }, @divFloor(local, table.day_micros));
+        const plain = is(name, "current_localtimestamp") or is(name, "localtimestamp");
+        return try b.constantNode(if (plain) .{ .kind = .timestamp } else e.zone().typeOf(), if (plain) local else e.now.?);
     }
 
     fn noFunction(b: *Block, name: []const u8) error{Sql} {
@@ -1858,8 +1869,9 @@ pub const Block = struct {
             node.* = try b.runFunction(&functions.span.length, &.{node.*});
         };
         if (l.type.same(r.type)) return;
+        const zoned = l.type.isZoned() or r.type.isZoned();
         const single_ = (l.type.kind == .double and l.type.bits == 32) or (r.type.kind == .double and r.type.bits == 32);
-        if (!l.type.isBoxed() and !r.type.isBoxed() and !single_) return;
+        if (!l.type.isBoxed() and !r.type.isBoxed() and !single_ and !zoned) return;
         const t = if (l.type.isText() and !r.type.is(.member)) r.type else if (r.type.isText() and !l.type.is(.member)) l.type else try boxed.common(b.e.arena, l.type, r.type) orelse
             return b.fail("comparing {s} with {s} is not supported", .{ l.type.word(), r.type.word() });
         left.* = try b.castTo(left.*, t, true);
@@ -2098,7 +2110,7 @@ pub const Block = struct {
         if (l.op == .null and l.type.kind != r.type.kind) left.* = try b.nullNode(r.type);
         if (r.op == .null and l.type.kind != r.type.kind) right.* = try b.nullNode(l.type);
         if (l.op == .null or r.op == .null) return;
-        if (!l.type.same(r.type) and (l.type.isBoxed() or r.type.isBoxed() or isFloat(l.type) or isFloat(r.type))) {
+        if (!l.type.same(r.type) and (l.type.isBoxed() or r.type.isBoxed() or isFloat(l.type) or isFloat(r.type) or l.type.isZoned() or r.type.isZoned())) {
             try b.settleTypes(left, right);
             return b.unify(left, right);
         }
@@ -2193,6 +2205,7 @@ pub const Block = struct {
                 // Constant intervals, and those that are made of numbers, need no value of their own.
                 if (isLength(right_expr)) {
                     const moment = try b.value(left_expr);
+                    if (b.at(moment).type.isZoned()) return (try b.specialArith(if (op == .add) .add else .sub, moment, try b.value(right_expr))).?;
                     if (b.isMoment(moment)) return if (right_expr.* == .interval) b.shift(moment, right_expr.interval, op == .sub) else b.shiftBy(moment, (try b.lengthOfTime(right_expr)).?, op == .sub);
                 }
                 if (op == .add and isLength(left_expr)) {
@@ -2317,9 +2330,15 @@ pub const Block = struct {
             const n = b.at(to);
             const given: Type = if (n.op == .null and n.type.kind == .bigint) .{ .kind = .timestamp } else n.type;
             const moment = given.kind == .timestamp or given.kind == .date;
+            if (given.isZoned() and (op == .add or r.is(.interval))) return try b.runTo(if (op == .add) &functions.span.add else &functions.span.sub, &.{ to, by }, given, true);
             if ((moment or given.kind == .time or given.is(.interval)) and (op == .add or r.is(.interval)))
                 return try b.runTo(if (op == .add) &functions.span.add else &functions.span.sub, &.{ if (given.kind == .date) try b.time(to, .to_timestamp) else to, by }, if (moment) .{ .kind = .timestamp } else if (given.kind == .time) given else interval, true);
             return b.fail("{s} {s} {s} is not supported", .{ l.word(), @tagName(op), r.word() });
+        }
+        if (op == .sub and (l.isZoned() or r.isZoned()) and b.isMoment(left) and b.isMoment(right)) {
+            var ends = [2]NodeIndex{ left, right };
+            for (&ends) |*end| end.* = try b.castTo(end.*, .{ .kind = .timestamp, .form = .zoned }, true);
+            return try b.runFunction(&functions.span.apart, &ends);
         }
         if (op == .sub and (l.kind == .timestamp or r.kind == .timestamp) and b.isMoment(left) and b.isMoment(right))
             return try b.runFunction(&functions.span.between, &.{ try b.time(left, .to_timestamp), try b.time(right, .to_timestamp) });
@@ -2663,6 +2682,22 @@ pub const Block = struct {
         if (n.type.kind == .varchar) if (b.textOf(arg)) |text|
             return b.time(try b.constantNode(.{ .kind = .timestamp }, table.readTimestamp(text) orelse return b.fail("'{s}' is not a timestamp", .{text})), what);
         if (n.type.kind != .date and n.type.kind != .timestamp) return b.fail("{s} is not a date or timestamp", .{n.type.word()});
+        if (n.type.isZoned()) {
+            const plain: Type = .{ .kind = .timestamp };
+            switch (what) {
+                // Hours pass everywhere, but days start when they do there.
+                .count => |unit| if (isShort(unit)) return b.time(try b.withType(try b.time(arg, .{ .truncate = unit }), plain), what),
+                .truncate => |unit| switch (unit) {
+                    .microsecond, .millisecond, .second => return b.withType(try b.time(try b.withType(arg, plain), what), n.type),
+                    .minute => return b.runTo(&functions.span.minute, &.{arg}, n.type, true),
+                    else => {},
+                },
+                else => {},
+            }
+            const local = try b.convertTo(arg, .{ .kind = .timestamp }, true);
+            const result = try b.time(local, what);
+            return if (what == .truncate or what == .add_months) b.convertTo(result, n.type, true) else result;
+        }
         if (n.type.kind == kind and (what == .to_date or what == .to_timestamp)) return arg;
         const is_date = n.type.kind == .date;
         const limit: i64 = if (is_date) table.max_days else table.max_days * table.day_micros;
@@ -2740,7 +2775,9 @@ pub const Block = struct {
             const f = &functions.list[functions.find("part_of", 2, 0).? + @intFromBool(kind.kind != .time)];
             return try b.runFunction(f, &.{ try b.textNode(@tagName(what.part)), given });
         }
-        const result = try b.time(given, what);
+        // Seconds are counted from 1970 in UTC.
+        const counted = if (is(name, "epoch") and b.at(given).type.isZoned()) try b.withType(given, .{ .kind = .timestamp }) else given;
+        const result = try b.time(counted, what);
         if (!is(name, "epoch")) return result;
         // Microseconds are seconds with 6 decimals.
         if (b.at(result).op == .null) return try b.nullNode(.{ .kind = .double });
@@ -2807,12 +2844,40 @@ pub const Block = struct {
     }
 
     /// What does not fit is an error if `strict`, and otherwise NULL.
-    fn castTo(b: *Block, arg: NodeIndex, to: Type, strict: bool) Error!NodeIndex {
+    /// Whether it is as long everywhere, which days are not.
+    fn isShort(unit: table.TimeUnit) bool {
+        return switch (unit) {
+            .microsecond, .millisecond, .second, .minute, .hour => true,
+            else => false,
+        };
+    }
+
+    /// The same values with another type, which has to mean the same.
+    fn withType(b: *Block, arg: NodeIndex, t: Type) Error!NodeIndex {
+        var n = b.at(arg);
+        n.type = t;
+        return b.add(n);
+    }
+
+    /// x AT TIME ZONE 'name': what the clocks there show at x, or when they show x.
+    fn atZone(b: *Block, name: NodeIndex, arg: NodeIndex) Error!NodeIndex {
+        const e = b.e;
+        if (b.at(name).op == .null or b.at(arg).op == .null) return b.nullNode(.{ .kind = .timestamp });
+        const text = b.textOf(name) orelse return b.fail("AT TIME ZONE needs a constant name", .{});
+        const there = (if (e.zones) |z| try z.find(e.gpa, e.io, text) else null) orelse return b.fail("the time zone {s} is not known", .{text});
+        if (b.at(arg).type.isZoned()) return b.castTo(try b.withType(arg, there.typeOf()), .{ .kind = .timestamp }, true);
+        if (b.at(arg).type.kind == .varchar and b.textOf(arg) == null) return b.fail("AT TIME ZONE needs a timestamp", .{});
+        return b.withType(try b.convertTo(try b.time(arg, .to_timestamp), there.typeOf(), true), e.zone().typeOf());
+    }
+
+    fn castTo(b: *Block, arg: NodeIndex, given: Type, strict: bool) Error!NodeIndex {
         const n = b.at(arg);
+        // Types that a query names have no zone yet.
+        const to = if (given.isZoned() and given.parts != null) given else try zoning.within(b.e.zone(), b.e.arena, given);
         if (n.op == .null) return b.nullNode(to);
         if (to.isText()) return b.toText(arg);
         if (n.type.same(to)) return arg;
-        if (n.type.isBoxed() or to.isBoxed() or (n.type.kind != .varchar and to.kind == .time)) {
+        if (n.type.isBoxed() or to.isBoxed() or n.type.isZoned() or to.isZoned() or (n.type.kind != .varchar and to.kind == .time)) {
             if (!castable(n.type, to)) return b.fail("a cast from {s} to {s} is not supported", .{ n.type.word(), to.word() });
             return b.convertTo(arg, to, strict);
         }
@@ -2901,7 +2966,7 @@ pub const Block = struct {
         var t: ?Type = null;
         const special = for (values) |v| {
             const n = b.at(v);
-            if (n.op != .null and (n.type.isBoxed() or isFloat(n.type) or n.type.kind == .time)) break true;
+            if (n.op != .null and (n.type.isBoxed() or isFloat(n.type) or n.type.kind == .time or n.type.isZoned())) break true;
         } else false;
         if (!special) return;
         for (values) |v| if (b.at(v).op != .null and b.textOf(v) == null) {
@@ -3035,10 +3100,24 @@ pub const Block = struct {
             for (nodes, args) |*node, arg| node.* = try b.castTo(try b.value(arg), .{ .kind = .varchar }, true);
             return b.runFunction(&functions.concat_ws, nodes);
         }
+        if (args.len == 2 and is(name, "timezone")) return b.atZone(try b.value(args[0]), try b.value(args[1]));
+        if (args.len == 1 and is(name, "current_setting")) {
+            const of = b.textOf(try b.value(args[0])) orelse return b.fail("current_setting needs a constant name", .{});
+            if (is(of, "timezone")) return b.textNode(b.e.zone().name);
+            if (is(of, "threads")) return b.constantNode(.{ .kind = .bigint }, @intCast(b.e.pool.wanted));
+            return b.fail("the setting {s} is not supported", .{of});
+        }
         if (args.len == 2 and is(name, "time_bucket")) {
             const by = try b.lengthOfTime(args[0]) orelse return b.fail("time_bucket needs an interval first", .{});
-            const t = try b.value(args[1]);
+            var t = try b.value(args[1]);
+            const zoned = b.at(t).type.isZoned();
+            if (zoned) {
+                // Buckets of days start at midnight in UTC, as in DuckDB.
+                if (b.constantOf(by.months) != 0) return b.fail("time_bucket of months is not supported yet for times with a zone", .{});
+                t = try b.withType(t, .{ .kind = .timestamp });
+            }
             const result = try b.runFunction(&functions.list[functions.find("bucket_of", 3, 0).?], &.{ by.months, by.micros, try b.time(t, .to_timestamp) });
+            if (zoned) return b.withType(result, b.e.zone().typeOf());
             return if (b.at(t).type.kind == .date) b.time(result, .to_date) else result;
         }
         if (args.len == 1) if (try b.timePart(name, args[0])) |node| return node;
@@ -3051,7 +3130,11 @@ pub const Block = struct {
         if (args.len == 3 and (is(name, "date_diff") or is(name, "datediff"))) {
             const unit = try b.unitNamed(args[0]);
             if (unit == .week) return b.function("week_diff", args[1..]);
-            return b.arith(.sub, try b.time(try b.value(args[2]), .{ .count = unit }), try b.time(try b.value(args[1]), .{ .count = unit }));
+            var ends = [2]NodeIndex{ try b.value(args[2]), try b.value(args[1]) };
+            if (b.at(ends[0]).type.isZoned() or b.at(ends[1]).type.isZoned()) for (&ends) |*end| {
+                end.* = try b.castTo(end.*, .{ .kind = .timestamp, .form = .zoned }, true);
+            };
+            return b.arith(.sub, try b.time(ends[0], .{ .count = unit }), try b.time(ends[1], .{ .count = unit }));
         }
         if (args.len == 2 and is(name, "strftime")) {
             const pattern = b.textOf(try b.value(args[1])) orelse return b.function(name, args);
@@ -3060,7 +3143,7 @@ pub const Block = struct {
                 if (i > 0 and pattern[i - 1] == '%' and std.mem.indexOfScalar(u8, "HMSfIpgn-", c) != null) break true;
             } else false;
             // A day has one text, unless it says more than the day.
-            if (with_time or b.at(arg).type.kind == .varchar) return b.function(name, args);
+            if (with_time or b.at(arg).type.kind == .varchar or b.at(arg).type.isZoned()) return b.function(name, args);
             return b.formatTime(arg, pattern);
         }
         // Those below look for constants. Others are computed for each row.
@@ -3508,6 +3591,19 @@ pub const Block = struct {
                 if (!fit) break false;
             } else true;
             if (!fits) continue;
+            const zoned = for (nodes) |node| {
+                if (b.at(node).type.isZoned()) break true;
+            } else false;
+            const sub = std.ascii.eqlIgnoreCase(name, "date_sub") or std.ascii.eqlIgnoreCase(name, "datesub");
+            const epoch = std.ascii.startsWithIgnoreCase(name, "epoch") or (zoned and sub and isShort(try b.unitNamed(args[0])));
+            if (zoned and epoch) for (nodes, f.takes) |*node, kind| if (kind == .timestamp) {
+                node.* = try b.castTo(node.*, .{ .kind = .timestamp, .form = .zoned }, true);
+            };
+            if (epoch and zoned) for (nodes) |*node| if (b.at(node.*).type.isZoned()) {
+                node.* = try b.withType(node.*, .{ .kind = .timestamp });
+            };
+            if (zoned and std.ascii.eqlIgnoreCase(name, "strftime")) for (nodes) |node| if (b.textOf(node)) |pattern|
+                if (std.ascii.indexOfIgnoreCase(pattern, "%z") != null) return b.fail("%z and %Z are not supported yet", .{});
             for (nodes, f.takes) |*node, kind| node.* = switch (kind) {
                 .text => try b.textual(node.*),
                 .int, .boolean, .blob, .uuid, .interval, .any => node.*,
@@ -3516,7 +3612,8 @@ pub const Block = struct {
                 .date => try b.time(node.*, .to_date),
                 .timestamp => try b.time(node.*, .to_timestamp),
             };
-            return b.runFunction(f, nodes);
+            const result = try b.runFunction(f, nodes);
+            return if (zoned and f.gives == .timestamp) b.castTo(result, .{ .kind = .timestamp, .form = .zoned }, true) else result;
         }
         if (functions.find(name, args.len, 0) != null) return b.e.diag.failAt(name, "{s} does not take such values", .{name});
         for (functions.list) |f| if (std.ascii.eqlIgnoreCase(f.name, name)) return b.e.diag.failAt(name, "{s} does not take {d} values", .{ name, args.len });
@@ -4054,7 +4151,7 @@ pub const Block = struct {
         const n = b.at(arg);
         if (n.type.isText()) return arg;
         if (n.op == .null) return b.nullNode(.{ .kind = .varchar });
-        if (n.type.isBoxed()) return b.convertTo(arg, .{ .kind = .varchar }, true);
+        if (n.type.isBoxed() or n.type.isZoned()) return b.convertTo(arg, .{ .kind = .varchar }, true);
         if (b.constantOf(arg)) |v| return b.textNode(try textOfValue(arena, n.type, v));
         if (!hasFewTexts(n)) return b.joinTexts(&.{arg}, false);
         const items = try arena.alloc([]const u8, @intCast(n.max + 1));
@@ -4127,7 +4224,7 @@ pub const Block = struct {
     fn joinTexts(b: *Block, given: []const NodeIndex, skip_null: bool) Error!NodeIndex {
         const arena = b.e.arena;
         const nodes = try arena.dupe(NodeIndex, given);
-        for (nodes) |*node| if (b.at(node.*).type.isBoxed()) {
+        for (nodes) |*node| if (b.at(node.*).type.isBoxed() or b.at(node.*).type.isZoned()) {
             node.* = try b.toText(node.*);
         };
         var parts: std.ArrayList(TextPart) = .empty;

@@ -14,6 +14,7 @@ icon: binary
 | `BOOLEAN` | True or false | `TRUE` |
 | `DATE` | Days, from year 1 to 9999 | `DATE '2026-01-31'` |
 | `TIMESTAMP` | A date with a time, to the microsecond, without a time zone | `TIMESTAMP '2026-01-31 12:30:00'` |
+| `TIMESTAMPTZ` | A moment, to the microsecond. It is shown as the clocks of the session's [time zone](#time-zones) show it | `TIMESTAMPTZ '2026-01-31 12:30:00+01'` |
 | `TIME` | A time of the day, to the microsecond | `TIME '12:30:00'` |
 | `INTERVAL` | Months, days and microseconds | `INTERVAL '1 month 2 days'` |
 | `VARCHAR` or `TEXT` | Text of any length | `'Bern'` |
@@ -65,3 +66,18 @@ SELECT name FROM people WHERE now > 'sad' ORDER BY now;
 ## NULL
 
 Every column can hold `NULL`, unless it is declared `NOT NULL`. In CSV, an empty field is `NULL`. Results print it as `NULL`.
+
+## Time zones
+
+```sql
+SET TimeZone = 'Europe/Zurich';
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00';                      -- 2024-07-01 14:00:00+02
+SELECT TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'UTC';        -- 2024-07-01 14:00:00+02
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'Asia/Tokyo'; -- 2024-07-01 21:00:00
+```
+
+A `TIMESTAMPTZ` stores a moment, not a zone. `SET TimeZone` changes how it is shown, where its days start, and what a text without an offset means. A new session uses UTC, so that a query gives the same result on every machine.
+
+`INTERVAL 1 DAY` keeps the time of day, also when the clocks change in between. `INTERVAL 24 HOUR` does not.
+
+The rules come from `/usr/share/zoneinfo` of the system. Where it is absent, as in the browser, only UTC is known, and other names are an error.

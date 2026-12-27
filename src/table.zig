@@ -9,12 +9,13 @@ const Allocator = std.mem.Allocator;
 /// A timestamp counts microseconds since 1970, and a date days.
 pub const Kind = enum { bigint, decimal, date, timestamp, varchar, boolean, double, time };
 
-/// What the bytes of a varchar mean, if they are no text. `boxed.zig` reads and writes them.
-pub const Form = enum { text, blob, uuid, interval, wide, member, list, record, map };
+/// What the bytes of a varchar mean, if they are no text. `boxed.zig` reads and writes them. Only
+/// `zoned` is for timestamps: they count from 1970 in UTC, and are shown as the clocks of a zone.
+pub const Form = enum { text, blob, uuid, interval, wide, member, list, record, map, zoned };
 
 /// The names of an ENUM or of the fields of a struct, and the types inside of a list, a struct, or
 /// a map, which has structs of two fields.
-pub const Parts = struct { names: []const []const u8 = &.{}, types: []const Type = &.{} };
+pub const Parts = struct { names: []const []const u8 = &.{}, types: []const Type = &.{}, zone: ?*const @import("zone.zig").Zone = null };
 
 pub const Type = struct {
     kind: Kind,
@@ -45,6 +46,10 @@ pub const Type = struct {
         return t.kind == .varchar and t.form != .text;
     }
 
+    pub fn isZoned(t: Type) bool {
+        return t.form == .zoned;
+    }
+
     pub fn is(t: Type, form: Form) bool {
         return t.kind == .varchar and t.form == form;
     }
@@ -52,6 +57,7 @@ pub const Type = struct {
     /// What messages call it.
     pub fn word(t: Type) []const u8 {
         if (t.kind == .double and t.bits == 32) return "float";
+        if (t.isZoned()) return "a timestamp with a time zone";
         if (t.kind != .varchar) return @tagName(t.kind);
         return switch (t.form) {
             .text => "varchar",
@@ -72,7 +78,7 @@ pub const Type = struct {
         if (a.kind != b.kind or a.form != b.form or a.scale != b.scale) return false;
         if (a.kind == .double or a.kind == .bigint) return a.bits == b.bits;
         if (a.kind == .decimal or a.is(.wide)) return a.precision == b.precision;
-        if (a.parts == b.parts) return true;
+        if (a.parts == b.parts or a.isZoned()) return true;
         const x = a.parts orelse return false;
         const y = b.parts orelse return false;
         if (x.names.len != y.names.len or x.types.len != y.types.len) return false;
@@ -83,7 +89,8 @@ pub const Type = struct {
 
     /// With all that it points to on `arena`.
     pub fn copy(t: Type, arena: Allocator) Allocator.Error!Type {
-        const parts = t.parts orelse return t;
+        // Zones stay where they are.
+        const parts = if (t.isZoned()) return t else t.parts orelse return t;
         const names = try arena.alloc([]const u8, parts.names.len);
         for (names, parts.names) |*to, name_| to.* = try arena.dupe(u8, name_);
         const types = try arena.alloc(Type, parts.types.len);
@@ -121,7 +128,7 @@ pub const Type = struct {
             },
             .decimal => std.fmt.allocPrint(arena, "DECIMAL({d},{d})", .{ t.precision, t.scale }),
             .date => "DATE",
-            .timestamp => "TIMESTAMP",
+            .timestamp => if (t.isZoned()) "TIMESTAMP WITH TIME ZONE" else "TIMESTAMP",
             .varchar => "VARCHAR",
             .boolean => "BOOLEAN",
             .double => if (t.bits == 32) "FLOAT" else "DOUBLE",
@@ -144,6 +151,7 @@ pub const Type = struct {
                 return print(arena, "MAP({s}, {s})", .{ try pair[0].name(arena), try pair[1].name(arena) });
             },
             .member, .record => {},
+            .zoned => unreachable, // is no varchar
         }
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, if (t.form == .member) "ENUM(" else "STRUCT(");
@@ -813,7 +821,7 @@ pub fn parseValue(given: []const u8, to: Type) ?i64 {
     switch (to.kind) {
         .varchar => unreachable,
         .date => return readDate(text),
-        .timestamp => return readTimestamp(text),
+        .timestamp => return if (to.isZoned()) readZoned(text, to) else readTimestamp(text),
         .boolean => {
             for ([_][]const u8{ "true", "t", "yes", "y", "1" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 1;
             for ([_][]const u8{ "false", "f", "no", "n", "0" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 0;
@@ -937,6 +945,39 @@ pub fn readTimestamp(given: []const u8) ?i64 {
     if (time.len > 20) return null;
     const full = std.fmt.bufPrint(&buffer, "1970-01-01 {s}", .{time}) catch return null;
     return day * day_micros + (parseTimestamp(full) orelse return null);
+}
+
+/// A timestamp with +02, -05:30 or Z behind it, or as the clocks of the zone show it.
+fn readZoned(given: []const u8, t: Type) ?i64 {
+    var text = given;
+    const zone = @import("zone.zig");
+    if (std.ascii.endsWithIgnoreCase(text, "utc")) {
+        text = std.mem.trimEnd(u8, text[0 .. text.len - 3], " ");
+        return readTimestamp(text);
+    }
+    if (text.len > 11 and text[text.len - 1] == 'Z') return readTimestamp(text[0 .. text.len - 1]);
+    // A minus inside of the date is no sign.
+    if (text.len > 11) if (std.mem.lastIndexOfAny(u8, text[11..], "+-")) |i| {
+        const at = i + 11;
+        if (text[at - 1] == 'e') return null;
+        var joined: [5]u8 = undefined;
+        var offset = text[at + 1 ..];
+        // +0530 is +05:30.
+        if (offset.len == 4 and std.mem.indexOfScalar(u8, offset, ':') == null) offset = std.fmt.bufPrint(&joined, "{s}:{s}", .{ offset[0..2], offset[2..] }) catch unreachable;
+        var parts = std.mem.splitScalar(u8, offset, ':');
+        var seconds: i64 = 0;
+        var unit: i64 = 3600;
+        while (parts.next()) |part| {
+            if (part.len != 2 or unit == 0) return null;
+            const n = twoDigits(part[0..2]) orelse return null;
+            if (n > 59) return null;
+            seconds += n * unit;
+            unit = @divTrunc(unit, 60);
+        }
+        const local = readTimestamp(std.mem.trimEnd(u8, text[0..at], " ")) orelse return null;
+        return if (text[at] == '-') local + seconds * 1_000_000 else local - seconds * 1_000_000;
+    };
+    return zone.of(t).toUtc(readTimestamp(text) orelse return null);
 }
 
 /// A timestamp written as YYYY-MM-DD, with or without HH:MM, seconds and up to 6 digits after them.
@@ -1109,7 +1150,7 @@ pub fn monthLength(year: i64, month: i64) i64 {
 }
 
 /// The opposite of `dateFromDays`.
-fn daysOf(y: i64, m: i64, d: i64) i64 {
+pub fn daysOf(y: i64, m: i64, d: i64) i64 {
     // Counts years from March, so that the leap day is the last day of a year.
     const year = if (m <= 2) y - 1 else y;
     const era = @divFloor(year, 400);

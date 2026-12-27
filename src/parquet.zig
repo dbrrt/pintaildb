@@ -368,6 +368,8 @@ const Element = struct {
     logical_scale: i64 = 0,
     logical_size: i64 = 0,
     signed: bool = true,
+    /// Of a time: whether it counts in UTC.
+    adjusted: bool = false,
 
     /// How the column is read.
     fn leaf(e: *const Element) Leaf {
@@ -420,7 +422,7 @@ const Element = struct {
                 if (!number or l.unit < 0) l.problem = "a TIME of this kind is";
             },
             8 => {
-                l.type = .{ .kind = .timestamp };
+                l.type = .{ .kind = .timestamp, .form = if (e.adjusted) .zoned else .text };
                 const unit = if (e.logical != 0) e.logical_size else e.converted - 8;
                 l.unit = switch (unit) {
                     1 => 1000,
@@ -486,7 +488,9 @@ fn readElement(t: *Thrift) Failure!Element {
                     } else if (z.id == 2) {
                         e.logical_size = try t.integer(z);
                     } else try t.skip(z.type, 0),
-                    7, 8 => if (z.id == 2) {
+                    7, 8 => if (z.id == 1) {
+                        e.adjusted = try t.truth(z);
+                    } else if (z.id == 2) {
                         try t.expect(z, .structure);
                         var unit: i16 = 0;
                         while (try t.field(&unit)) |u| {

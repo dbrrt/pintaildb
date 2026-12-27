@@ -2,6 +2,7 @@
 //! casts the arguments to the kinds that a function takes. If one of them is NULL, so is the result.
 const std = @import("std");
 const boxed = @import("boxed.zig");
+const zones = @import("zone.zig");
 const json = @import("json.zig");
 const regex = @import("regex.zig");
 const table = @import("table.zig");
@@ -114,6 +115,10 @@ pub const span = struct {
     pub const div: Function = .{ .name = "", .takes = &.{ .interval, .double }, .gives = .interval, .run = spanDiv };
     /// Its length only, by which intervals are compared.
     pub const length: Function = .{ .name = "", .takes = &.{.interval}, .gives = .interval, .run = spanLength };
+    /// Between times with a zone, whose days have 23 or 25 hours at times.
+    pub const apart: Function = .{ .name = "", .takes = &.{ .timestamp, .timestamp }, .gives = .interval, .run = spanApart };
+    /// The start of the minute on the clock of the zone.
+    pub const minute: Function = .{ .name = "", .takes = &.{.timestamp}, .gives = .timestamp, .run = startOfMinute };
     pub const between: Function = .{ .name = "", .takes = &.{ .timestamp, .timestamp }, .gives = .interval, .run = spanBetween };
 };
 pub const join_bytes: Function = .{ .name = "", .takes = &.{ .blob, .blob }, .gives = .blob, .run = joinBytes };
@@ -219,6 +224,17 @@ fn addSpan(c: *Context, to: Value, by: Interval, sign: i64) Error!Value {
         return putSpan(c, boxed.make(x.months + by.months * sign, x.days + by.days * sign, @as(i128, x.micros) + @as(i128, by.micros) * sign));
     }
     if (c.types[0].kind == .time) return .{ .int = @intCast(@mod(@as(i128, to.int) + @as(i128, by.micros) * sign, day_micros)) };
+    if (c.types[0].isZoned()) {
+        // Months and days are those of the calendar there, and hours pass everywhere.
+        const zone = zones.of(c.types[0]);
+        var at = to.int;
+        if (by.months != 0) at = zone.toUtc((try shiftTime(c, &.{ .{ .int = zone.toLocal(at) }, .{ .int = by.months * sign }, .{ .int = 0 } })).int);
+        if (by.days != 0) {
+            if (@abs(@as(i64, by.days)) > table.max_days) return c.refuse("an interval goes up to 100000 years");
+            at = zone.addDays(at, by.days * sign);
+        }
+        return inRange(c, @as(i128, at) + @as(i128, by.micros) * sign);
+    }
     return shiftTime(c, &.{ to, .{ .int = by.months * sign }, .{ .int = std.math.cast(i64, (@as(i128, by.days) * day_micros + by.micros) * sign) orelse return c.refuse("an interval is out of range") } });
 }
 
@@ -247,6 +263,19 @@ fn scaleSpan(c: *Context, bytes: []const u8, by: f64, divide: bool) Error!Value 
     }
     for (parts, [_]f64{ 0x1p31, 0x1p31, 0x1p63 }) |p, limit| if (!(@abs(p) < limit)) return putSpan(c, null);
     return putSpan(c, .{ .months = @intFromFloat(parts[0]), .days = @intFromFloat(parts[1]), .micros = @intFromFloat(@round(parts[2])) });
+}
+
+fn spanApart(c: *Context, a: []const Value) Error!Value {
+    const zone = zones.of(c.types[0]);
+    const from = @min(a[0].int, a[1].int);
+    const to = @max(a[0].int, a[1].int);
+    const sign: i64 = if (a[0].int < a[1].int) -1 else 1;
+    const days = zone.daysBetween(from, to);
+    return putSpan(c, boxed.make(0, days * sign, (to - zone.addDays(from, days)) * sign));
+}
+
+fn startOfMinute(c: *Context, a: []const Value) Error!Value {
+    return .{ .int = a[0].int - @mod(zones.of(c.types[0]).toLocal(a[0].int), 60_000_000) };
 }
 
 fn spanBetween(c: *Context, a: []const Value) Error!Value {

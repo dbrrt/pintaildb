@@ -3,6 +3,7 @@ const std = @import("std");
 const Pool = @import("pool.zig").Pool;
 const run = @import("run.zig");
 const boxed = @import("boxed.zig");
+const zones = @import("zone.zig");
 const table = @import("table.zig");
 const Write = @import("sql.zig").Write;
 const parquet = @import("parquet_write.zig");
@@ -101,10 +102,12 @@ pub fn writeInteger(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
         .boolean => try w.writeAll(if (v != 0) "true" else "false"),
         .date => try writeDate(w, v),
         .timestamp => {
-            const day = @divFloor(v, table.day_micros);
+            const local = if (t.isZoned()) zones.of(t).toLocal(v) else v;
+            const day = @divFloor(local, table.day_micros);
             try writeDate(w, day);
             try w.writeByte(' ');
-            try writeClock(w, @intCast(v - day * table.day_micros));
+            try writeClock(w, @intCast(local - day * table.day_micros));
+            if (t.isZoned()) try zones.of(t).writeOffset(w, v);
         },
         .time => try writeClock(w, @abs(v)),
         .bigint, .decimal => {

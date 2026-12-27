@@ -19,7 +19,8 @@ Each of these gives an error.
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
 | Changing data | `RETURNING` with `ON CONFLICT DO UPDATE` or `MERGE`, foreign keys, savepoints, `ATTACH` inside of a transaction; renaming, dropping or changing columns of a table with `CHECK`; `MERGE` with several clauses, of which one changes a key |
 | Database files | `DEFAULT`, `CHECK`, `UNIQUE` and `PRIMARY KEY`, and views, macros, sequences, named types and schemas. They work in memory |
-| Types | `TIMESTAMPTZ`, `UBIGINT` values above 63 bits, and arrays of a fixed length |
+| Time zones | `TIME WITH TIME ZONE`, `%z` and `%Z` in `strftime`, `generate_series` of times with a zone, `time_bucket` of months for them, and the name of a zone inside of a text, other than `UTC` |
+| Types | `UBIGINT` values above 63 bits, and arrays of a fixed length |
 | Lists | `lambda` and <code>[x FOR x IN l]</code>, `unnest` of structs, inside of `unnest`, next to `QUALIFY`, or in `FROM` of a list made from several tables, `range` of dates as a list, and `list_zip` |
 | Files | Arrow files, options of `read_json` other than `columns`, `filename`, `format`, `hive_partitioning` and `union_by_name`, quotes in CSV other than `"`, `OVERWRITE` for folders |
 | Columns of Parquet files | Lists, structs and maps, `UUID`, `DECIMAL` above 18 digits, integers above 63 bits, times with nanoseconds that are not 0, and compression with Brotli. The other columns of such a file can be read. `INTERVAL` and `DECIMAL` above 18 digits cannot be written, and `HUGEINT` is written as `DOUBLE` |
@@ -42,7 +43,8 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | `read_json` with a `format` that the file does not have | Reads the file as it is | An error |
 | `EXPLAIN` without `ANALYZE` | The parts of the query in the order in which they run, with no estimates, because the plan is made while the query runs | A plan with estimates |
 | `parquet_metadata` and `parquet_schema` | The most used columns | More columns |
-| A Parquet timestamp in UTC | `TIMESTAMP`, in UTC | `TIMESTAMPTZ`, shown in the time zone of the session |
+| The time zone of a new session | UTC, on every machine | The one of the system |
+| `TRY_CAST` of `'2026-01-31 12:00:00 Asia/Tokyo'` to `TIMESTAMPTZ` | `NULL` | Knows the zone |
 | `WITH RECURSIVE` that never ends, with a `LIMIT` that is not directly on its rows | Runs until memory is full | Can stop at the limit |
 | A row that `UPDATE FROM` or `MERGE` matches several times | Gets the values of the first match | Any of them |
 | `5 // 0` and `5 % 0` of whole numbers | `NULL` | An error |

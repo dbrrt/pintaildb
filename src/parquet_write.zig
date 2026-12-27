@@ -140,7 +140,7 @@ const Stored = struct {
         if (k.type.kind == .timestamp or k.type.kind == .time) {
             const logical = try t.begin(10);
             const timestamp = try t.begin(if (k.type.kind == .time) 7 else 8);
-            try t.truth(1, false);
+            try t.truth(1, k.type.isZoned());
             const unit = try t.begin(2);
             try t.end(try t.begin(2)); // microseconds
             try t.end(unit);

@@ -7,6 +7,7 @@
 const std = @import("std");
 const table = @import("table.zig");
 const write = @import("write.zig");
+const zones = @import("zone.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Type = table.Type;
@@ -204,6 +205,8 @@ pub fn common(arena: Allocator, x: Type, y: Type) Allocator.Error!?Type {
         if (!wide) return .{ .kind = if (scale > 0) .decimal else .bigint, .scale = scale };
         return if (scale == 0 and (x.precision > 38 or y.precision > 38 or x.kind == .bigint or y.kind == .bigint)) .huge else .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = scale };
     }
+    if (x.isZoned() and (y.kind == .date or y.kind == .timestamp)) return x;
+    if (y.isZoned() and (x.kind == .date or x.kind == .timestamp)) return y;
     if ((x.kind == .date and y.kind == .timestamp) or (x.kind == .timestamp and y.kind == .date)) return .{ .kind = .timestamp };
     if ((x.isText() and y.is(.member)) or (x.is(.member) and y.isText()) or (x.is(.member) and y.is(.member))) return .{ .kind = .varchar };
     if (x.kind != .varchar or y.kind != .varchar or x.form != y.form) return if (x.kind == y.kind and x.kind != .varchar) x else null;
@@ -355,6 +358,15 @@ pub fn cast(arena: Allocator, from: Type, to: Type, cell: Cell) Allocator.Error!
         if (from.form != .record) try finish(arena, &out);
         return .{ .bytes = out.items };
     }
+    if (from.isZoned()) {
+        const local: Cell = .{ .int = zones.of(from).toLocal(cell.int) };
+        return cast(arena, .{ .kind = .timestamp }, to, local);
+    }
+    if (to.isZoned()) {
+        const local = try cast(arena, from, .{ .kind = .timestamp }, cell) orelse return null;
+        return .{ .int = zones.of(to).toUtc(local.int) };
+    }
+    if (from.kind == .timestamp and to.kind == .timestamp) return cell;
     if (from.kind == .date and to.kind == .timestamp) return .{ .int = std.math.mul(i64, cell.int, table.day_micros) catch return null };
     if (from.kind == .timestamp and to.kind == .date) return .{ .int = @divFloor(cell.int, table.day_micros) };
     if (from.kind == .timestamp and to.kind == .time) return .{ .int = @mod(cell.int, table.day_micros) };
@@ -396,6 +408,7 @@ pub const PrintError = Writer.Error || Allocator.Error;
 pub fn print(arena: Allocator, w: *Writer, t: Type, bytes: []const u8) PrintError!void {
     switch (t.form) {
         .text, .uuid => try w.writeAll(bytes),
+        .zoned => unreachable, // is no varchar
         .member => try w.writeAll(bytes[@min(2, bytes.len)..]),
         .wide => try printWide(w, wideOf(bytes), t.scale),
         .interval => try printInterval(w, intervalOf(bytes)),
@@ -509,6 +522,7 @@ pub fn parse(arena: Allocator, given: []const u8, t: Type) Allocator.Error!?[]co
     const text = std.mem.trim(u8, given, " \t\r\n");
     switch (t.form) {
         .text => return given,
+        .zoned => unreachable, // is no varchar
         .wide => {
             const v = parseWide(text, t.scale) orelse return null;
             return if (fitsWide(v, t)) try arena.dupe(u8, &putWide(v)) else null;

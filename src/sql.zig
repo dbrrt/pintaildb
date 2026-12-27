@@ -448,6 +448,7 @@ pub const Statement = union(enum) {
     /// Without names, the columns are those of the table, in order.
     insert: Insert,
     set_threads: usize,
+    set_zone: []const u8,
     select: *const Select,
 };
 
@@ -1466,7 +1467,13 @@ pub const Parser = struct {
             if (!try p.accept("=")) try p.expect("to");
             return .{ .set_variable = .{ .name = name, .value = try p.expr() } };
         }
-        if (!try p.accept("threads")) return p.unexpected("THREADS, the only setting that is supported");
+        const words = try p.accept("time");
+        if (words) try p.expect("zone");
+        if (words or try p.accept("timezone")) {
+            if (!words) if (!try p.accept("=")) try p.expect("to");
+            return .{ .set_zone = try p.string() };
+        }
+        if (!try p.accept("threads")) return p.unexpected("THREADS or TIMEZONE, the only settings that are supported");
         if (!try p.accept("=")) try p.expect("to");
         const n = try p.unsigned();
         if (n == 0 or n > 1024) return p.diag.fail("the number of threads must be between 1 and 1024", .{});
@@ -1534,6 +1541,25 @@ pub const Parser = struct {
     }
 
     fn oneType(p: *Parser) Error!table.Type {
+        const zoned: table.Type = .{ .kind = .timestamp, .form = .zoned };
+        if (try p.accept("timestamptz")) return zoned;
+        if (p.at("timestamp") or p.at("time")) {
+            const clock = p.at("time");
+            var ahead = p.*;
+            try ahead.advance();
+            if (ahead.at("with") or ahead.at("without")) {
+                const with = ahead.at("with");
+                try ahead.advance();
+                if (ahead.at("time")) {
+                    try p.advance();
+                    try p.advance();
+                    try p.advance();
+                    try p.expect("zone");
+                    if (with and clock) return p.diag.fail("TIME WITH TIME ZONE is not supported yet", .{});
+                    return if (with) zoned else .{ .kind = if (clock) .time else .timestamp };
+                }
+            }
+        }
         if (try p.compoundType()) |t| return t;
         const simple = .{
             .{ "bigint", .bigint, 64 },       .{ "int", .bigint, 32 },         .{ "integer", .bigint, 32 },
@@ -1829,6 +1855,12 @@ pub const Parser = struct {
     }
 
     /// Whether this byte comes right after the current token.
+    fn nextIs(p: *const Parser, word: []const u8) bool {
+        var ahead = p.*;
+        ahead.advance() catch return false;
+        return ahead.at(word);
+    }
+
     fn follows(p: *const Parser, c: u8) bool {
         const rest = std.mem.trimStart(u8, p.source[p.pos..], " \t\r\n");
         return rest.len > 0 and rest[0] == c;
@@ -3153,6 +3185,11 @@ pub const Parser = struct {
                 e = if (t.kind == .date and e.* == .string) try p.date(e.string) else try p.new(.{ .cast = .{ .value = e, .type = t } });
             } else if (try p.accept("!")) {
                 e = try p.callOf("factorial", &.{e});
+            } else if (p.at("at") and p.nextIs("time")) {
+                try p.advance();
+                try p.advance();
+                try p.expect("zone");
+                e = try p.callOf("timezone", &.{ try p.primary(), e });
             } else if (p.at("[")) {
                 e = try p.partOf(e);
             } else if (try p.accept(".")) {
@@ -3504,7 +3541,7 @@ pub const Parser = struct {
 
     /// The types of literals such as TIME '12:30'.
     fn literalType(name: []const u8) ?table.Type {
-        inline for (.{ .{ "time", table.Type{ .kind = .time } }, .{ "hugeint", table.Type.huge }, .{ "blob", table.Type{ .kind = .varchar, .form = .blob } }, .{ "uuid", table.Type{ .kind = .varchar, .form = .uuid } }, .{ "float", table.Type{ .kind = .double, .bits = 32 } }, .{ "real", table.Type{ .kind = .double, .bits = 32 } }, .{ "double", table.Type{ .kind = .double } }, .{ "integer", table.Type{ .kind = .bigint, .bits = 32 } }, .{ "bigint", table.Type{ .kind = .bigint } }, .{ "varchar", table.Type{ .kind = .varchar } } }) |known|
+        inline for (.{ .{ "timestamptz", table.Type{ .kind = .timestamp, .form = .zoned } }, .{ "time", table.Type{ .kind = .time } }, .{ "hugeint", table.Type.huge }, .{ "blob", table.Type{ .kind = .varchar, .form = .blob } }, .{ "uuid", table.Type{ .kind = .varchar, .form = .uuid } }, .{ "float", table.Type{ .kind = .double, .bits = 32 } }, .{ "real", table.Type{ .kind = .double, .bits = 32 } }, .{ "double", table.Type{ .kind = .double } }, .{ "integer", table.Type{ .kind = .bigint, .bits = 32 } }, .{ "bigint", table.Type{ .kind = .bigint } }, .{ "varchar", table.Type{ .kind = .varchar } } }) |known|
             if (std.ascii.eqlIgnoreCase(name, known[0])) return known[1];
         return null;
     }

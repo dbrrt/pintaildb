@@ -23,7 +23,7 @@ const Error = sql.Error;
 
 const magic = "scaupdb\n";
 /// Goes up with every change of the format.
-const version = 3;
+const version = 4;
 /// The oldest one that can still be read. It has no types with a form.
 const oldest = 2;
 const block_size = 4096;
@@ -857,12 +857,14 @@ fn formCode(form: table.Form) u8 {
         .list => 6,
         .record => 7,
         .map => 8,
+        .zoned => 9,
     };
 }
 
 fn encodeType(out: *Out, t: table.Type) Allocator.Error!void {
     for ([_]u8{ kindCode(t.kind), t.scale, t.precision, t.bits, formCode(t.form) }) |x| try out.int(u8, x);
-    const parts = t.parts orelse return;
+    // A zone is one of the session, not of the file.
+    const parts = if (t.isZoned()) return else t.parts orelse return;
     try out.int(u32, @intCast(parts.names.len));
     for (parts.names) |name| try out.text(name);
     try out.int(u32, @intCast(parts.types.len));
@@ -893,7 +895,7 @@ fn decodeType(in: *In, arena: Allocator, from: u32, depth: usize) error{ OutOfMe
         else => if (t.bits != 64 or (t.scale != 0 and !t.is(.wide))) return error.Damaged,
     }
     if (t.is(.wide) and (t.precision < 1 or t.precision > 39 or t.scale > @min(t.precision, 38))) return error.Damaged;
-    if (t.kind != .varchar and t.form != .text) return error.Damaged;
+    if (if (t.isZoned()) t.kind != .timestamp else t.kind != .varchar and t.form != .text) return error.Damaged;
     const names: usize, const types: usize = switch (t.form) {
         .member => .{ 1, 0 },
         .list => .{ 0, 1 },

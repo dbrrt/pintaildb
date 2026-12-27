@@ -10,6 +10,7 @@ const csv = @import("csv.zig");
 const write = @import("write.zig");
 const Store = @import("store.zig").Store;
 const define = @import("define.zig");
+const zone = @import("zone.zig");
 const change = @import("change.zig");
 const files = @import("files.zig");
 const output = @import("export.zig");
@@ -65,6 +66,8 @@ pub const Database = struct {
     types_memory: std.heap.ArenaAllocator.State = .{},
     transaction: ?Transaction = null,
     last_id: u64 = 0,
+    /// The time zones that were used, and the one of the session.
+    zones: zone.Zones = .{},
     /// Says what went wrong after `error.Sql`.
     diag: Diagnostic = .{},
 
@@ -192,6 +195,7 @@ pub const Database = struct {
         for (db.stores.items) |s| s.close();
         db.stores.deinit(db.allocator());
         db.types.deinit(db.allocator());
+        db.zones.deinit(db.allocator());
         db.types_memory.promote(db.allocator()).deinit();
         db.recycler.deinit();
     }
@@ -372,7 +376,7 @@ pub const Database = struct {
                 var how = c.read;
                 try files.formatFor(db, arena, t, c.columns, paths[0], &how);
                 const plain = for (t.columns) |x| {
-                    if (x.type.isBoxed()) break false;
+                    if (x.type.isBoxed() or x.type.isZoned()) break false;
                 } else true;
                 if (!plain or t.rules.checks.len > 0 or t.rules.keys.len > 0 or c.columns.len > 0 or paths.len > 1) {
                     // The rows have to be looked at, or put in order, before they are in the table.
@@ -460,6 +464,7 @@ pub const Database = struct {
                 return .{ .table = try e.describe(t.columns) };
             },
             .set_threads => |n| db.threads = n,
+            .set_zone => |name| db.zones.session = try db.zones.find(db.allocator(), db.io, name) orelse return db.diag.fail("the time zone {s} is not known", .{name}),
             .select => |q| {
                 var e = try db.engine(arena);
                 return .{ .table = try e.select(q) };
@@ -469,7 +474,7 @@ pub const Database = struct {
     }
 
     pub fn engine(db: *Database, arena: Allocator) !plan.Engine {
-        return .{ .gpa = db.allocator(), .io = db.io, .files = &db.files, .arena = arena, .pool = try db.workers(), .diag = &db.diag, .catalog = db.catalog(), .definitions = &db.definitions, .profile = if (db.profile) db.io else null };
+        return .{ .gpa = db.allocator(), .io = db.io, .files = &db.files, .arena = arena, .pool = try db.workers(), .diag = &db.diag, .catalog = db.catalog(), .definitions = &db.definitions, .zones = &db.zones, .profile = if (db.profile) db.io else null };
     }
 
     fn catalog(db: *const Database) table.Catalog {
@@ -1031,6 +1036,18 @@ test "conditions and columns of subqueries" {
     try expectQuery("SELECT count(*) AS c FROM (SELECT n FROM t LIMIT 0) x WHERE n = 1", "c\n0\n");
 }
 
+test "timestamps with a time zone" {
+    // Without the files of the system, there is only UTC.
+    std.Io.Dir.cwd().access(testing.io, "/usr/share/zoneinfo/Europe/Zurich", .{}) catch return error.SkipZigTest;
+    try expectQuery("SELECT TIMESTAMPTZ '2024-07-01 12:00:00+02' AS a, current_setting('TimeZone') AS z", "a,z\n2024-07-01 10:00:00+00,UTC\n");
+    const zurich = "SET TimeZone = 'Europe/Zurich'; ";
+    try expectScript(zurich ++ "SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AS a, TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'UTC' AS b, TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'Asia/Tokyo' AS c", "a,b,c\n2024-07-01 14:00:00+02,2024-07-01 14:00:00+02,2024-07-01 21:00:00\n");
+    // A day can have 23 or 25 hours.
+    try expectScript(zurich ++ "SELECT TIMESTAMPTZ '2024-03-30 12:00:00' + INTERVAL 1 DAY AS a, TIMESTAMPTZ '2024-03-30 12:00:00' + INTERVAL 24 HOUR AS b, TIMESTAMPTZ '2024-03-31 12:30:00' - TIMESTAMPTZ '2024-03-30 12:00:00' AS c, date_diff('hour', TIMESTAMPTZ '2024-03-31', TIMESTAMPTZ '2024-04-01') AS d", "a,b,c,d\n2024-03-31 12:00:00+02,2024-03-31 13:00:00+02,1 day 00:30:00,23\n");
+    try expectScript(zurich ++ "SELECT date_trunc('day', TIMESTAMPTZ '2024-07-01 23:30:00+00') AS a, TIMESTAMPTZ '2024-07-01 23:30:00+00'::DATE AS b, [TIMESTAMPTZ '2024-07-01 23:30:00+00'] AS c", "a,b,c\n2024-07-02 00:00:00+02,2024-07-02,['2024-07-02 01:30:00+02']\n");
+    try expectScript("CREATE TABLE e (w TIMESTAMPTZ); INSERT INTO e VALUES ('2024-07-01 12:00:00+00'), (NULL); SET TimeZone = 'America/New_York'; SELECT w, w = TIMESTAMP '2024-07-01 08:00:00' AS s FROM e WHERE w > DATE '2024-07-01'", "w,s\n2024-07-01 08:00:00-04,true\n");
+}
+
 test "lists, structs and maps" {
     // However they were made, equal ones have the same bytes.
     try expectQuery("SELECT {'a': 1}::STRUCT(a DOUBLE) = {'a': 1.0::DOUBLE} AS a, '{''a'': 1}'::STRUCT(a BIGINT) = {'a': 1} AS b, MAP {'x': 1} = '{x=1}'::MAP(VARCHAR, BIGINT) AS c, [{'a': 1}] = ['{''a'': 1}'::STRUCT(a BIGINT)] AS d", "a,b,c,d\ntrue,true,true,true\n");
@@ -1332,6 +1349,12 @@ test "running out of memory leaks nothing" {
             try check(gpa, 1, people_csv, "SELECT t.k, list(u.x ORDER BY u.x), {'a': max(n), 'b': [k, NULL]} FROM t, unnest([t.n, 1]) AS u(x) GROUP BY t.k", &out);
         }
 
+        fn zoned(gpa: Allocator) !void {
+            var buffer: [4096]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            try check(gpa, 1, people_csv, "SELECT (day::TIMESTAMP AT TIME ZONE 'Europe/Zurich' + INTERVAL 1 DAY)::VARCHAR, [day::TIMESTAMPTZ] FROM t", &out);
+        }
+
         fn nested(gpa: Allocator) !void {
             var buffer: [256]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buffer);
@@ -1355,6 +1378,7 @@ test "running out of memory leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, Case.nearest, .{});
     try testing.checkAllAllocationFailures(testing.allocator, Case.nested, .{});
     try testing.checkAllAllocationFailures(testing.allocator, Case.lists, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, Case.zoned, .{});
 }
 
 test "damaged queries do not crash" {
@@ -1394,6 +1418,7 @@ test {
     _ = @import("codec.zig");
     _ = @import("boxed.zig");
     _ = @import("list.zig");
+    _ = @import("zone.zig");
     _ = @import("compress.zig");
     _ = @import("parquet_write.zig");
     _ = @import("json.zig");
