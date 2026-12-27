@@ -91,11 +91,12 @@ pub const Format = enum {
     csv,
     parquet,
     json,
+    arrow,
 
     /// Null if the name does not tell.
     fn of(path: []const u8) ?Format {
         const name = if (isGzip(path)) path[0 .. path.len - 3] else path;
-        for ([_]struct { []const u8, Format }{ .{ ".csv", .csv }, .{ ".tsv", .csv }, .{ ".parquet", .parquet }, .{ ".json", .json }, .{ ".jsonl", .json }, .{ ".ndjson", .json } }) |x|
+        for ([_]struct { []const u8, Format }{ .{ ".csv", .csv }, .{ ".tsv", .csv }, .{ ".parquet", .parquet }, .{ ".json", .json }, .{ ".jsonl", .json }, .{ ".ndjson", .json }, .{ ".arrow", .arrow }, .{ ".arrows", .arrow }, .{ ".feather", .arrow } }) |x|
             if (std.ascii.endsWithIgnoreCase(name, x[0])) return x[1];
         return null;
     }
@@ -1686,9 +1687,11 @@ pub const Parser = struct {
         if (how.array and how.format != .json) return p.diag.fail("ARRAY is for JSON files", .{});
         if (to) {
             if (how.compression) |c| switch (c) {
-                .uncompressed, .none, .gzip => {},
+                .uncompressed, .none => {},
+                .gzip => if (how.format == .arrow) return p.diag.fail("Arrow files can only be compressed with zstd or lz4", .{}),
+                .zstd, .lz4 => if (how.format != .parquet and how.format != .arrow) return p.diag.fail("the compression {s} is only for Parquet and Arrow files", .{@tagName(c)}),
                 else => if (how.format != .parquet) return p.diag.fail("the compression {s} is only for Parquet files", .{@tagName(c)}),
-            } else if (how.format != .parquet and isGzip(path)) how.compression = .gzip;
+            } else if (how.format == .arrow and isGzip(path)) return p.diag.fail("Arrow files can only be compressed with zstd or lz4", .{}) else if (how.format != .parquet and isGzip(path)) how.compression = .gzip;
             const all_ = try p.all(try p.named_(name));
             if (columns.len > 0) {
                 const items = try p.arena.alloc(SelectItem, columns.len);
@@ -2703,15 +2706,16 @@ pub const Parser = struct {
             item.* = .{ .query = .{ .select = query, .alias = as, .columns = try p.columnNames() } };
         } else if (p.token.tag == .string) {
             const path = try p.string();
-            const format = Format.of(path) orelse return p.diag.fail("only files that end in .csv, .tsv, .json or .parquet can be read by name. read_csv('{s}'), read_json('{s}') and read_parquet('{s}') read others", .{ path, path, path });
+            const format = Format.of(path) orelse return p.diag.fail("only files that end in .csv, .tsv, .json, .parquet or .arrow can be read by name. read_csv('{s}'), read_json('{s}') and read_parquet('{s}') read others", .{ path, path, path });
             const as = try p.alias() orelse std.fs.path.stem(if (isGzip(path)) path[0 .. path.len - 3] else path);
             item.* = .{ .file = .{ .paths = try p.arena.dupe([]const u8, &.{path}), .format = format, .alias = as, .columns = try p.columnNames() } };
         } else {
             const name = try p.identifier();
             const is = std.ascii.eqlIgnoreCase;
             if (p.at("(")) for ([_]struct { []const u8, Format }{
-                .{ "read_csv", .csv },   .{ "read_csv_auto", .csv },   .{ "read_parquet", .parquet }, .{ "parquet_scan", .parquet },
-                .{ "read_json", .json }, .{ "read_json_auto", .json }, .{ "read_ndjson", .json },     .{ "read_ndjson_auto", .json },
+                .{ "read_csv", .csv },     .{ "read_csv_auto", .csv },   .{ "read_parquet", .parquet }, .{ "parquet_scan", .parquet },
+                .{ "read_json", .json },   .{ "read_json_auto", .json }, .{ "read_ndjson", .json },     .{ "read_ndjson_auto", .json },
+                .{ "read_arrow", .arrow },
             }) |x| if (is(name, x[0])) return p.readFiles(name, x[1], item);
             if (p.at("(") and is(name, "unnest")) {
                 try p.expect("(");
@@ -2806,7 +2810,7 @@ pub const Parser = struct {
                 // Whatever it is, the file shows it.
                 const kind = try p.textOption(value, at_);
                 if (!is(kind, "auto") and !is(kind, "array") and !is(kind, "newline_delimited") and !is(kind, "unstructured")) return p.diag.failAt(at_, "the format {s} is not supported yet", .{kind});
-            } else if (format != .parquet and is(option, "columns")) {
+            } else if ((format == .csv or format == .json) and is(option, "columns")) {
                 read.columns = try p.typesOption(value, at_, true);
                 if (read.columns.len == 0) return p.diag.failAt(at_, "there have to be some columns", .{});
             } else if (format == .parquet and is(option, "binary_as_string")) {

@@ -16,6 +16,7 @@ pub fn compress(arena: Allocator, how: codec.Codec, in: []const u8) Allocator.Er
     try out.ensureTotalCapacity(arena, in.len / 2 + 64);
     switch (how) {
         .none => unreachable,
+        .lz4_frame => try lz4Frame(arena, in, &out),
         .snappy => try snappy(arena, in, &out),
         .lz4 => try lz4(arena, in, &out),
         .zstd => try zstd(arena, in, &out),
@@ -104,6 +105,27 @@ fn snappy(arena: Allocator, in: []const u8, out: *std.ArrayList(u8)) Allocator.E
         }
     }
     try literal(arena, out, in[at..]);
+}
+
+/// Blocks of up to 4 MiB that know nothing of each other, with a head.
+fn lz4Frame(arena: Allocator, in: []const u8, out: *std.ArrayList(u8)) Allocator.Error!void {
+    const head = [_]u8{ 0x60, 0x70 };
+    try out.appendSlice(arena, &.{ 0x04, 0x22, 0x4d, 0x18 });
+    try out.appendSlice(arena, &head);
+    try out.append(arena, @truncate(std.hash.XxHash32.hash(0, &head) >> 8));
+    var number: [4]u8 = undefined;
+    var at: usize = 0;
+    while (at < in.len) {
+        const part = in[at..][0..@min(in.len - at, 4 << 20)];
+        at += part.len;
+        const small = try compress(arena, .lz4, part);
+        const plain = small.len >= part.len;
+        const block = if (plain) part else small;
+        std.mem.writeInt(u32, &number, @as(u32, @intCast(block.len)) | @as(u32, @intFromBool(plain)) << 31, .little);
+        try out.appendSlice(arena, &number);
+        try out.appendSlice(arena, block);
+    }
+    try out.appendNTimes(arena, 0, 4);
 }
 
 /// One block without a frame, which Parquet calls LZ4_RAW.

@@ -11,13 +11,15 @@ pub const Codec = enum {
     gzip,
     lz4,
     zstd,
+    /// LZ4 in blocks, with a head.
+    lz4_frame,
 
     /// Whether `packed_` bytes can become so many. To ask before there is memory for them.
     pub fn canGive(c: Codec, packed_: usize, size: usize) bool {
         const most: usize = switch (c) {
             .none => 1,
             .snappy => 64,
-            .lz4 => 256,
+            .lz4, .lz4_frame => 256,
             .gzip => 1100,
             .zstd => 1 << 17,
         };
@@ -39,6 +41,7 @@ pub const Decoder = struct {
             },
             .snappy => try snappy(in, out),
             .lz4 => try lz4(in, out),
+            .lz4_frame => try lz4Frame(in, out),
             .zstd => try d.zstd.decompress(in, out),
             .gzip => try d.inflate.gzip(in, out),
         }
@@ -166,6 +169,11 @@ fn snappy(in: []const u8, out: []u8) Error!void {
 }
 
 fn lz4(in: []const u8, out: []u8) Error!void {
+    if (try lz4Block(in, out, 0) != out.len) return error.Damaged;
+}
+
+/// Goes on at a place in `out`, and gives the one after the last byte.
+fn lz4Block(in: []const u8, out: []u8, done: usize) Error!usize {
     const Length = struct {
         fn more(from: []const u8, i: *usize, start: usize) Error!usize {
             var n = start;
@@ -180,7 +188,7 @@ fn lz4(in: []const u8, out: []u8) Error!void {
         }
     };
     var i: usize = 0;
-    var at: usize = 0;
+    var at = done;
     while (i < in.len) {
         const token = in[i];
         i += 1;
@@ -197,6 +205,35 @@ fn lz4(in: []const u8, out: []u8) Error!void {
         if (distance == 0 or distance > at or n > out.len - at) return error.Damaged;
         repeat(out, at, distance, n);
         at += n;
+    }
+    return at;
+}
+
+fn lz4Frame(in: []const u8, out: []u8) Error!void {
+    if (in.len < 7 or std.mem.readInt(u32, in[0..4], .little) != 0x184d2204 or in[4] >> 6 != 1) return error.Damaged;
+    const flags = in[4];
+    // The size of all, and the number of a dictionary, which nobody could know here.
+    if (flags & 1 != 0) return error.Damaged;
+    var i: usize = @as(usize, 7) + if (flags & 8 != 0) @as(usize, 8) else 0;
+    var at: usize = 0;
+    while (true) {
+        if (i > in.len or in.len - i < 4) return error.Damaged;
+        const size = std.mem.readInt(u32, in[i..][0..4], .little);
+        i += 4;
+        if (size == 0) break;
+        const n: usize = size & 0x7fff_ffff;
+        if (n > in.len - i) return error.Damaged;
+        const part = in[i..][0..n];
+        if (size >> 31 == 0) {
+            // Blocks can repeat what was in those before.
+            at = try lz4Block(part, out, at);
+        } else {
+            if (n > out.len - at) return error.Damaged;
+            @memcpy(out[at..][0..n], part);
+            at += n;
+        }
+        i += n;
+        if (flags & 16 != 0) i += 4;
     }
     if (at != out.len) return error.Damaged;
 }
@@ -865,6 +902,23 @@ test "Snappy and LZ4" {
         try std.testing.expectError(error.Damaged, snappy(bad, &out));
     for ([_][]const u8{ "", &.{0xF0}, &.{ 0x29, 'a', 'b', 3, 0 }, &.{ 0x29, 'a', 'b', 2 }, &.{ 0x2F, 'a', 'b', 2, 0, 255 } }) |bad|
         try std.testing.expectError(error.Damaged, lz4(bad, &out));
+}
+
+test lz4Frame {
+    var out: [20]u8 = undefined;
+    // The second block repeats what the first one has.
+    const head = [_]u8{ 0x04, 0x22, 0x4d, 0x18, 0x40, 0x40, 0 };
+    const good = head ++ [_]u8{ 2, 0, 0, 0x80, 'a', 'b' } ++ [_]u8{ 9, 0, 0, 0, 0x09, 2, 0, 0x50, 'b', 'a', 'b', 'a', 'b' } ++ [_]u8{ 0, 0, 0, 0 };
+    try lz4Frame(&good, &out);
+    try std.testing.expectEqualStrings("ab" ** 10, &out);
+    for (0..good.len) |n| try std.testing.expectError(error.Damaged, lz4Frame(good[0..n], &out));
+    var random: std.Random.DefaultPrng = .init(5);
+    const r = random.random();
+    for (0..20000) |_| {
+        var bad = good;
+        for (0..r.intRangeAtMost(usize, 1, 3)) |_| bad[r.uintLessThan(usize, bad.len)] = r.int(u8);
+        lz4Frame(&bad, &out) catch {};
+    }
 }
 
 test repeat {

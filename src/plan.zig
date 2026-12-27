@@ -897,7 +897,7 @@ pub const Engine = struct {
         return view;
     }
 
-    fn zone(e: *const Engine) *const zoning.Zone {
+    pub fn zone(e: *const Engine) *const zoning.Zone {
         return if (e.zones) |z| z.session else &zoning.utc;
     }
 

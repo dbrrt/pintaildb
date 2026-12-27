@@ -7,6 +7,7 @@ const json = @import("json.zig");
 const plan = @import("plan.zig");
 const table = @import("table.zig");
 const parquet = @import("parquet.zig");
+const arrow = @import("arrow.zig");
 const functions = @import("function.zig");
 const Allocator = std.mem.Allocator;
 const Engine = plan.Engine;
@@ -284,6 +285,7 @@ pub fn read(e: *Engine, item: *const sql.From, where: ?*const Expr) Error!*const
         .csv => .{ .item = item, .table = try readCsv(e, paths, extras, &x.read) },
         .parquet => try openParquet(e, item, paths, extras, where),
         .json => .{ .item = item, .table = try readJson(e, paths, extras, &x.read) },
+        .arrow => .{ .item = item, .table = try readArrow(e, paths, extras, &x.read) },
     };
     e.files.appendAssumeCapacity(file);
     return e.viewOf(&e.files.items[e.files.items.len - 1].table);
@@ -482,6 +484,41 @@ fn readJson(e: *Engine, paths: []const []const u8, extras: []const Extra, wanted
     errdefer result.deinit(e.gpa);
     try table.append(e.gpa, &result, try e.convert(&found, schema.types.items, schema.names.items));
     e.note(since, "read {d} rows of {d} files", .{ rows, paths.len });
+    return result;
+}
+
+fn readArrow(e: *Engine, paths: []const []const u8, extras: []const Extra, wanted: *const sql.Read) Error!Table {
+    const arena = e.arena;
+    const since = e.start();
+    const loaded = try arena.alloc(arrow.Loaded, paths.len);
+    var done: usize = 0;
+    defer for (loaded[0..done]) |*l| l.deinit();
+    var schema: Schema = .{};
+    for (loaded, paths, 0..) |*l, path, i| {
+        const file = try Text.open(e.gpa, e.io, e.diag, path);
+        defer file.close(e.gpa, e.io);
+        l.* = try arrow.read(e.gpa, arena, e.pool, e.diag, file.source, path);
+        done += 1;
+        for (l.table.columns, 0..) |*c, k| {
+            if (c.type.isZoned()) c.type = e.zone().typeOf();
+            for (l.table.columns[0..k]) |other| if (same(c.name, other.name)) return e.diag.fail("the column {s} is twice in {s}", .{ c.name, path });
+            if (schema.find(c.name)) |at| {
+                const known = &schema.types.items[at];
+                if (known.isUnknown()) known.* = c.type else if (!c.type.isUnknown() and !known.same(c.type)) known.* = wider(known.*, c.type);
+            } else if (i == 0 or wanted.by_name) try schema.add(arena, c.name, c.type);
+        }
+        if (!wanted.by_name) for (schema.names.items) |name| if (l.table.find(name) == null)
+            return e.diag.fail("{s} has no column {s}, which {s} has. union_by_name = true gives NULL for it", .{ path, name, paths[0] });
+    }
+    // Nothing says what the type is, so it is that of a NULL in a table.
+    for (schema.types.items) |*t| if (t.isUnknown()) {
+        t.* = .{ .kind = .bigint, .bits = 32 };
+    };
+    try schema.addExtras(arena, extras);
+    var result = try emptyTable(e.gpa, schema.names.items, schema.types.items);
+    errdefer result.deinit(e.gpa);
+    for (loaded, 0..) |*l, i| try table.append(e.gpa, &result, try arrange(e, &l.table, schema.names.items, schema.types.items, extras, i));
+    e.note(since, "read {d} rows of {d} files", .{ result.rows, paths.len });
     return result;
 }
 
@@ -771,6 +808,8 @@ fn wider(a: Type, b: Type) Type {
         if (a.kind == .double or b.kind == .double or @max(whole(a), whole(b)) + scale > 18) return .{ .kind = .double };
         return .{ .kind = .decimal, .scale = scale, .precision = @max(whole(a), whole(b)) + scale };
     }
+    if (a.isZoned() and (b.kind == .date or b.kind == .timestamp)) return a;
+    if (b.isZoned() and (a.kind == .date or a.kind == .timestamp)) return b;
     const times = (a.kind == .date or a.kind == .timestamp) and (b.kind == .date or b.kind == .timestamp);
     return if (times) .{ .kind = .timestamp } else text;
 }
@@ -835,6 +874,8 @@ fn copyBothWays(gpa: Allocator, folder: []const u8) !void {
         \\SELECT count(*) FROM t;
         \\SELECT s FROM '@/t.parquet' WHERE k > 1;
         \\SELECT k, s, filename FROM read_csv('@/parts/*/*.csv', filename = true);
+        \\COPY t TO '@/t.arrow' (COMPRESSION zstd);
+        \\SELECT k, s, filename FROM read_arrow(['@/t.arrow', '@/t.arrow'], filename = true);
         \\COPY t TO '@/t.json';
         \\SELECT k, s, '{"a": [1, 2]}' ->> '$.a[0]' FROM '@/t.json';
         \\SELECT s FROM read_json('@/t.json', columns = {'s': 'VARCHAR', 'x': 'DATE'}, filename = true);

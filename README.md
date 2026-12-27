@@ -97,8 +97,7 @@ Milliseconds, and megabytes for peak memory. The DuckDB column after each thread
 scaupdb is young, at version 0.0.1. Good to know before you start:
 
 - The columns that a query reads have to fit in memory
-- No transactions yet
-- Parquet files can be read, but not written, and reading them is still slower than in DuckDB
+- Reading Parquet files is still slower than in DuckDB
 - Texts in the database file are not compressed yet
 
 [Limits](docs/reference/limits.mdx) has the full list.

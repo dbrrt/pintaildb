@@ -179,6 +179,17 @@ If `WHERE` compares a column with a constant, groups of rows are left out when t
 
 Files can be uncompressed or use Snappy, gzip, zstd or LZ4. [Limits](/reference/limits#not-supported-yet) lists the columns that cannot be read yet. `parquet_schema('sales.parquet')` shows the columns of a file, and `parquet_metadata('sales.parquet')` its groups of rows with their sizes and ranges.
 
+## Arrow files
+
+```sql
+SELECT city, sum(sold) FROM 'sales.arrow' GROUP BY city;
+COPY sales TO 'sales.arrow' (COMPRESSION zstd);
+```
+
+Names that end in `.arrow`, `.arrows` or `.feather` are Arrow files, and `read_arrow` reads others. Files and streams are read alike, also with dictionaries and with LZ4 or zstd. All columns of the file are read into memory. `COPY ... TO` writes files, for example for pandas or Polars, with 122,880 rows in each batch unless `ROW_GROUP_SIZE` says something else.
+
+DuckDB needs an extension for Arrow files. Without it, `COPY ... TO 'sales.arrow'` writes CSV there.
+
 ## JSON files
 
 ```sql
@@ -216,7 +227,7 @@ COPY (SELECT city, sum(sold) AS sold FROM sales GROUP BY city) TO 'cities.csv' (
 
 This writes a header, unless you say `HEADER false`. `NULL` becomes an empty field, or the text of the option `NULL`, and an empty string becomes `""`. The file appears when it is complete, and replaces one of the same name.
 
-The end of the name says what is written: `.csv`, `.parquet`, `.json`, `.jsonl` or `.ndjson`, and `.gz` behind it packs the file. `FORMAT` says it for other names.
+The end of the name says what is written: `.csv`, `.parquet`, `.arrow`, `.json`, `.jsonl` or `.ndjson`, and `.gz` behind the name of a text file packs it. `FORMAT` says it for other names.
 
 ```sql
 COPY sales TO 'sales.parquet' (COMPRESSION zstd, ROW_GROUP_SIZE 100000);
@@ -226,8 +237,8 @@ COPY sales TO 'by_year' (FORMAT parquet, PARTITION_BY (year, month));
 
 | Option | What it does |
 | --- | --- |
-| `COMPRESSION` | For Parquet `snappy` (the default), `zstd`, `gzip`, `lz4` or `uncompressed`. For the other formats `gzip` or `none` |
-| `ROW_GROUP_SIZE n` | Rows in each group of a Parquet file. The default is 122,880 |
+| `COMPRESSION` | For Parquet `snappy` (the default), `zstd`, `gzip`, `lz4` or `uncompressed`. For Arrow `zstd`, `lz4` or `none`, which is the default. For the other formats `gzip` or `none` |
+| `ROW_GROUP_SIZE n` | Rows in each group of a Parquet file, or in each batch of an Arrow file. The default is 122,880 |
 | `ARRAY` | Writes one JSON array. Without it, each row is one line |
 | `PARTITION_BY` | Writes a folder for each value of these columns, such as `year=2024`. The folder has to be empty, unless you say `OVERWRITE_OR_IGNORE`, which replaces files of the same name and keeps all others |
 

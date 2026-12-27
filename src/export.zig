@@ -15,30 +15,54 @@ const Io = std.Io;
 pub fn copyTo(db: *Database, arena: Allocator, select: *const sql.Select, how: *const sql.Write) !void {
     var e = try db.engine(arena);
     var t = try e.select(select);
-    if (how.format == .parquet) t = try forParquet(&e, t);
+    t = try fitting(&e, t, how.format, false);
     if (how.partition_by.len > 0) return partitions(db, &e, t, how);
     try toFile(db, t, how, how.path);
 }
 
-/// Parquet files get some types in the form of others.
-fn forParquet(e: *plan.Engine, t: *const Table) !*const Table {
+/// Parquet and Arrow files get some types in the form of others. If the values have to come `back`
+/// from there, that is text, which a table reads as its own type again.
+fn fitting(e: *plan.Engine, t: *const Table, format: sql.Format, back: bool) !*const Table {
+    const what = switch (format) {
+        .parquet => "Parquet",
+        .arrow => "Arrow",
+        .json => if (back) "JSON" else return t,
+        .csv => return t,
+    };
     const types = try e.arena.alloc(table.Type, t.columns.len);
     const names = try e.arena.alloc([]const u8, t.columns.len);
     for (types, names, t.columns) |*to, *name, c| {
         name.* = c.name;
         to.* = c.type;
+        if (format == .json) {
+            // JSON has a map as an object, whose keys have lost their type, and numbers with a point
+            // are read as DOUBLE, which has 15 digits.
+            if (hasMap(c.type) or c.type.is(.wide) or (c.type.kind == .decimal and c.type.precision > 15)) to.* = .{ .kind = .varchar };
+            continue;
+        }
         if (!c.type.isBoxed()) continue;
         switch (c.type.form) {
             .text, .blob => {},
-            // As in DuckDB.
-            .wide => if (c.type.precision > 38) {
-                to.* = .{ .kind = .double };
-            } else return e.diag.fail("the column {s} is {s}, which Parquet files cannot get yet. A cast to DOUBLE or VARCHAR helps", .{ c.name, try c.type.name(e.arena) }),
-            .uuid, .member => to.* = .{ .kind = .varchar },
-            else => return e.diag.fail("the column {s} is {s}, which Parquet files cannot get yet. A cast to VARCHAR helps", .{ c.name, try c.type.name(e.arena) }),
+            else => if (back) {
+                to.* = .{ .kind = .varchar };
+            } else switch (c.type.form) {
+                // As in DuckDB.
+                .wide => if (format == .arrow and c.type.precision <= 38) {} else if (c.type.precision > 38) {
+                    to.* = .{ .kind = .double };
+                } else return e.diag.fail("the column {s} is {s}, which {s} files cannot get yet. A cast to DOUBLE or VARCHAR helps", .{ c.name, try c.type.name(e.arena), what }),
+                .uuid, .member => to.* = .{ .kind = .varchar },
+                else => return e.diag.fail("the column {s} is {s}, which {s} files cannot get yet. A cast to VARCHAR helps", .{ c.name, try c.type.name(e.arena), what }),
+            },
         }
     }
     return e.convert(t, types, names);
+}
+
+fn hasMap(t: table.Type) bool {
+    if (t.is(.map)) return true;
+    const parts = t.parts orelse return false;
+    for (parts.types) |x| if (hasMap(x)) return true;
+    return false;
 }
 
 fn toFile(db: *Database, t: *const Table, how: *const sql.Write, path: []const u8) !void {
@@ -193,7 +217,11 @@ fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!v
             }
             try w.print(") AS {s}{s}", .{ if (d.kind == .table_macro) "TABLE " else "", d.text });
         },
-        .type => try w.print(" AS {s}", .{d.text}),
+        .type => {
+            try w.writeAll("CREATE TYPE ");
+            try writeName(w, d.name);
+            try w.print(" AS {s}", .{d.text});
+        },
         .prepared, .variable => return,
     }
     try w.writeAll(";\n");
@@ -237,7 +265,7 @@ pub fn exportAll(db: *Database, arena: Allocator, path: []const u8, format: sql.
         if (t.store) |s| from.table.name = try std.fmt.allocPrint(arena, "{s}.{s}", .{ s.name, t.name });
         const q = try arena.create(sql.Select);
         q.* = .{ .items = &.{.{ .star = null }}, .from = try arena.dupe(*const sql.From, &.{from}) };
-        try toFile(db, try e.select(q), &.{ .path = file, .format = format }, file);
+        try toFile(db, try fitting(&e, try e.select(q), format, true), &.{ .path = file, .format = format }, file);
         try w.writeAll("COPY ");
         try writeTableName(w, t.name);
         try w.writeAll(" FROM ");

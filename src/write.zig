@@ -7,6 +7,7 @@ const zones = @import("zone.zig");
 const table = @import("table.zig");
 const Write = @import("sql.zig").Write;
 const parquet = @import("parquet_write.zig");
+const arrow = @import("arrow.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
@@ -480,7 +481,7 @@ pub fn file(gpa: Allocator, io: std.Io, pool: *Pool, t: *const table.Table, how:
     defer out.deinit(io);
     var to: Target = .{ .io = io, .file = out.file, .packed_ = .init(gpa) };
     defer to.packed_.deinit();
-    const gzip = how.compression == .gzip and how.format != .parquet;
+    const gzip = how.compression == .gzip and how.format != .parquet and how.format != .arrow;
     const window = try gpa.alloc(u8, if (gzip) std.compress.flate.max_window_len * 2 else 0);
     defer gpa.free(window);
     var compress: std.compress.flate.Compress = undefined;
@@ -489,7 +490,11 @@ pub fn file(gpa: Allocator, io: std.Io, pool: *Pool, t: *const table.Table, how:
         compress = std.compress.flate.Compress.init(&to.packed_.writer, window, .gzip, .default) catch return error.OutOfMemory;
         to.compress = &compress;
     }
-    if (how.format == .parquet) try parquet.write(gpa, pool, t, how, &to) else try writeAll(gpa, pool, t, how, &to);
+    switch (how.format) {
+        .parquet => try parquet.write(gpa, pool, t, how, &to),
+        .arrow => try arrow.write(gpa, pool, t, how, &to),
+        .csv, .json => try writeAll(gpa, pool, t, how, &to),
+    }
     if (gzip) {
         compress.finish() catch return error.OutOfMemory;
         try to.flush();

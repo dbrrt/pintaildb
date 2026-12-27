@@ -22,7 +22,8 @@ Each of these gives an error.
 | Time zones | `TIME WITH TIME ZONE`, `%z` and `%Z` in `strftime`, `generate_series` of times with a zone, `time_bucket` of months for them, and the name of a zone inside of a text, other than `UTC` |
 | Types | `UBIGINT` values above 63 bits, and arrays of a fixed length |
 | Lists | `lambda` and <code>[x FOR x IN l]</code>, `unnest` of structs, inside of `unnest`, next to `QUALIFY`, or in `FROM` of a list made from several tables, `range` of dates as a list, and `list_zip` |
-| Files | Arrow files, options of `read_json` other than `columns`, `filename`, `format`, `hive_partitioning` and `union_by_name`, quotes in CSV other than `"`, `OVERWRITE` for folders |
+| Files | Options of `read_json` other than `columns`, `filename`, `format`, `hive_partitioning` and `union_by_name`, quotes in CSV other than `"`, `OVERWRITE` for folders |
+| Columns of Arrow files | Lists, structs and maps, durations and intervals, integers above 63 bits, decimals of 256 bits, half floats, binaries of a fixed size, times with nanoseconds that are not 0, and dictionaries that a stream replaces |
 | Columns of Parquet files | Lists, structs and maps, `UUID`, `DECIMAL` above 18 digits, integers above 63 bits, times with nanoseconds that are not 0, and compression with Brotli. The other columns of such a file can be read. `INTERVAL` and `DECIMAL` above 18 digits cannot be written, and `HUGEINT` is written as `DOUBLE` |
 
 The columns that a query reads have to fit in memory, and so do its groups and join tables. Long texts in a database file are not compressed yet, and only one process can open it for writing. The parts of a name are not split at points inside of quotes, so the name of a new table cannot contain a point.
@@ -42,6 +43,7 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | Times, `UUID`, timestamps with a time zone, and integers above 64 bits in JSON | Text | Finds a type for them |
 | `read_json` with a `format` that the file does not have | Reads the file as it is | An error |
 | `EXPLAIN` without `ANALYZE` | The parts of the query in the order in which they run, with no estimates, because the plan is made while the query runs | A plan with estimates |
+| `COPY ... TO 'x.arrow'` | Writes an Arrow file | Writes CSV, unless its extension for Arrow is loaded |
 | `parquet_metadata` and `parquet_schema` | The most used columns | More columns |
 | The time zone of a new session | UTC, on every machine | The one of the system |
 | `TRY_CAST` of `'2026-01-31 12:00:00 Asia/Tokyo'` to `TIMESTAMPTZ` | `NULL` | Knows the zone |

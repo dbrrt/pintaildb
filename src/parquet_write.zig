@@ -374,6 +374,7 @@ const Chunk = struct {
             .gzip => 2,
             .zstd => 6,
             .lz4 => 7,
+            .lz4_frame => unreachable, // is for Arrow files
         });
         try t.long(5, @intCast(c.to - c.from));
         try t.long(6, @intCast(c.plain_size));

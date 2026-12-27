@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["duckdb==2.0.1", "pyarrow==27.0.0"]
+# dependencies = ["duckdb==2.0.1", "pyarrow==27.0.0", "pytz"]
 # ///
 """Writes random Parquet files with pyarrow and DuckDB, and compares what scaupdb and DuckDB read.
 
@@ -14,7 +14,7 @@ CODECS = ["NONE", "SNAPPY", "GZIP", "ZSTD", "LZ4"]
 INTS, TEXTS, WIDE = ["DELTA_BINARY_PACKED", "BYTE_STREAM_SPLIT"], ["DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"], ["BYTE_STREAM_SPLIT"]
 KINDS = {
     "i8": (pa.int8(), []), "i16": (pa.int16(), []), "i32": (pa.int32(), INTS), "i64": (pa.int64(), INTS), "u8": (pa.uint8(), []), "u32": (pa.uint32(), []), "u64": (pa.uint64(), []),
-    "f64": (pa.float64(), WIDE), "ok": (pa.bool_(), ["RLE"]), "day": (pa.date32(), INTS), "us": (pa.timestamp("us"), INTS), "ms": (pa.timestamp("ms"), INTS),
+    "f64": (pa.float64(), WIDE), "ok": (pa.bool_(), ["RLE"]), "day": (pa.date32(), INTS), "us": (pa.timestamp("us"), INTS), "ms": (pa.timestamp("ms"), INTS), "utc": (pa.timestamp("us", "UTC"), INTS),
     "small": (pa.decimal128(5, 2), WIDE), "price": (pa.decimal128(18, 3), WIDE), "s": (pa.string(), TEXTS),
 }
 
@@ -42,6 +42,8 @@ def value(r, kind, few):
         return n % 2 == 1
     if kind == "day":
         return datetime.date(1970, 1, 1) + datetime.timedelta(n % 40000 * sign)
+    if kind == "utc":
+        return value(r, "us", few).replace(tzinfo=datetime.timezone.utc)
     if kind in ("us", "ms"):
         return datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=n % 10**15 * sign * (1 if kind == "us" else 1000) // (1 if kind == "us" else 1000) // 1000 * 1000)
     if kind == "small":
@@ -66,7 +68,7 @@ def make(r, path):
     table = pa.table(columns)
     how = dict(compression=r.choice(CODECS), row_group_size=r.choice([500, 3000, 100000]))
     if r.random() < 0.3:
-        con = duckdb.connect()
+        con = duckdb.connect(config={"TimeZone": "UTC"})
         con.register("t", table)
         name = {"NONE": "UNCOMPRESSED", "LZ4": "LZ4_RAW"}.get(how["compression"], how["compression"])
         version = r.choice(["V1", "V2"])
@@ -81,7 +83,7 @@ def make(r, path):
         encodings = {k: v for k, v in encodings.items() if k not in ("small", "price")}
         how["use_deprecated_int96_timestamps"] = r.random() < 0.3
         if how["use_deprecated_int96_timestamps"]:
-            encodings = {k: v for k, v in encodings.items() if k not in ("us", "ms")}
+            encodings = {k: v for k, v in encodings.items() if k not in ("us", "ms", "utc")}
     try:
         pq.write_table(table, path, column_encoding=encodings or None, **how)
     except (pa.ArrowException, OSError) as e:
@@ -103,7 +105,7 @@ def main():
         names = r.sample(list(KINDS), 4)
         for query in ["SELECT * FROM {}", f"SELECT {', '.join(names)} FROM {{}}", "SELECT count(*), min(i64), max(i64), count(s), min(s), max(day), sum(small) FROM {}", "SELECT s, count(*), max(us) FROM {} GROUP BY s ORDER BY s", f"SELECT i32 FROM {{}} WHERE {r.choice(names)} IS NOT NULL AND i32 > 2"]:
             query = query.format(f"'{path}'")
-            rows = duckdb.connect().execute(query).fetchall()
+            rows = duckdb.connect(config={"TimeZone": "UTC"}).execute(query).fetchall()
             out = subprocess.run([a.binary, "--threads", "3", "-c", query], capture_output=True, text=True, timeout=60)
             if out.returncode:
                 return f"{how}\n  {query}\n  {out.stderr.strip()[-600:]}"

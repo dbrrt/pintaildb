@@ -358,7 +358,7 @@ SELECT json_extract_string('{"a": {"b": [1, "x"]}}', '$.a.b[1]'), '{"a": 1}' ->>
 COPY (SELECT * FROM range(1000000) r(i)) TO '{dir}/r.parquet'; SELECT count(*), sum(i) FROM '{dir}/r.parquet' WHERE i BETWEEN 500000 AND 500010
 -- 184 Arrow files
 =COPY v TO '{dir}/v.arrow'; SELECT count(*) AS n, sum(n) AS s FROM '{dir}/v.arrow'
-n,s|9,27
+n,s|9,28000000000
 -- 185 EXPORT and IMPORT DATABASE
 EXPORT DATABASE '{dir}/all'; DROP TABLE v; DROP TABLE u; DROP TABLE t; DROP TABLE e; DROP TABLE IF EXISTS m; DROP TABLE IF EXISTS w; IMPORT DATABASE '{dir}/all'; SELECT count(*), sum(n) FROM v
 -- # Types

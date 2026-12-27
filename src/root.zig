@@ -1419,6 +1419,7 @@ test {
     _ = @import("boxed.zig");
     _ = @import("list.zig");
     _ = @import("zone.zig");
+    _ = @import("arrow.zig");
     _ = @import("compress.zig");
     _ = @import("parquet_write.zig");
     _ = @import("json.zig");
