@@ -430,9 +430,9 @@ SELECT DISTINCT ON (a) a, row_number() OVER (ORDER BY b) AS n FROM (SELECT 1 AS 
 SELECT count(*) FROM (SELECT * FROM range(40) t(x) TABLESAMPLE bernoulli(50%) REPEATABLE (2) EXCEPT SELECT * FROM range(40) t(x) TABLESAMPLE bernoulli(50%) REPEATABLE (2))
 -- 214 A join on the right of an outer join. met
 SELECT * FROM range(2) a(x) LEFT JOIN (range(2) b(y) JOIN range(2) c(z) ON y = z) ON x = y ORDER BY ALL
--- 215 ASOF JOIN of several tables
+-- 215 ASOF JOIN of several tables. met
 SELECT * FROM (SELECT 1 AS a) t ASOF JOIN (SELECT 1 AS a) u ON t.a >= u.a ASOF JOIN (SELECT 1 AS a) v ON t.a >= v.a
--- 216 POSITIONAL JOIN of several tables
+-- 216 POSITIONAL JOIN of several tables. met
 SELECT * FROM range(2) a(x) POSITIONAL JOIN range(2) b(y) POSITIONAL JOIN range(2) c(z)
 -- 217 LATERAL that gives more than one row
 SELECT * FROM range(2) a(x), LATERAL (SELECT x + a.x AS y FROM range(2) r(x)) z ORDER BY ALL
@@ -440,7 +440,7 @@ SELECT * FROM range(2) a(x), LATERAL (SELECT x + a.x AS y FROM range(2) r(x)) z 
 PIVOT (SELECT 1 AS a, 'x' AS b, 3 AS v UNION ALL SELECT 1, 'y', 4) ON a, b USING sum(v)
 -- 219 UNPIVOT of expressions. met
 SELECT * FROM (SELECT 1 AS id, 2 AS a) UNPIVOT (z FOR k IN (a + 1))
--- 220 RIGHT or FULL JOIN after SEMI or ANTI JOIN
+-- 220 RIGHT or FULL JOIN after SEMI or ANTI JOIN. met
 SELECT * FROM (SELECT 1 AS a) t SEMI JOIN (SELECT 1 AS a) u ON t.a = u.a FULL JOIN (SELECT 2 AS a) v ON true
 -- 221 substring with a negative length. met
 SELECT substring('abcd', 1, -1), substring('abcd', 2, -2)

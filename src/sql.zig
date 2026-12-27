@@ -2632,6 +2632,11 @@ pub const Parser = struct {
             }
             if (!natural and !asof and try p.accept("positional")) {
                 try p.expect("join");
+                if (left.* == .join) {
+                    const wrapped = try p.arena.create(From);
+                    wrapped.* = .{ .query = .{ .select = try p.all(left.*), .alias = "", .columns = &.{} } };
+                    left = wrapped;
+                }
                 const right = try p.fromPrimary();
                 const joined = try p.arena.create(From);
                 joined.* = .{ .join = .{ .kind = .positional, .left = left, .right = right, .on = null } };
@@ -2711,7 +2716,6 @@ pub const Parser = struct {
             .from = try p.arena.dupe(*const From, &.{right}),
             .where = on,
         };
-        if (p.at("right") or p.at("full")) return p.diag.fail("a RIGHT or FULL JOIN after SEMI or ANTI JOIN is not supported yet", .{});
         try p.conditions.append(p.arena, try p.negateIf(negated, try p.new(.{ .exists = inner })));
     }
 

@@ -1667,9 +1667,11 @@ pub const Block = struct {
     /// get a column with the number of the row, which `*` does not show.
     fn nearJoin(b: *Block, j: @FieldType(sql.From, "join"), first: usize) Error!void {
         const e = b.e;
-        if (b.relations.items.len != first + 1) return b.fail("only one table can be on the left side of this join yet", .{});
+        const left_n = b.relations.items.len - first;
+        if (left_n == 0) return b.fail("only one table can be on the left side of this join yet", .{});
         try b.addFrom(j.right);
-        if (b.relations.items.len != first + 2) return b.fail("only one table can be on the right side of this join yet", .{});
+        if (b.relations.items.len != first + left_n + 1) return b.fail("only one table can be on the right side of this join yet", .{});
+        if (left_n > 1) return b.nearJoinMany(j, first, left_n);
         const relations = b.relations.items[first..][0..2];
         var on_ = j.on;
         if (j.using.len > 0) {
@@ -1711,12 +1713,47 @@ pub const Block = struct {
         relations[1].on = on;
     }
 
+    /// ASOF or POSITIONAL JOIN after the left side is already more than one table.
+    fn nearJoinMany(b: *Block, j: @FieldType(sql.From, "join"), first: usize, left_n: usize) Error!void {
+        const e = b.e;
+        if (j.kind == .positional) return b.fail("only one table can be on the left side of this join yet", .{});
+        if (j.using.len > 0) return b.fail("ASOF JOIN with USING is not supported yet", .{});
+        const left = try e.arena.create(Block);
+        left.* = .{ .e = e, .names = b.names };
+        for (b.relations.items[first..][0..left_n]) |r| _ = try left.addRelation(r);
+        try left.settle(true);
+        const settled = left.settled orelse return b.fail("only one table can be on the left side of this join yet", .{});
+        const right = b.relations.items[first + left_n].table;
+        const none = vector.absent;
+        const others = try e.arena.alloc(u32, settled.rows);
+        try b.nearestOn(j.on.?, left, first + left_n, others);
+        for (b.relations.items[first..][0..left_n], 0..) |*r, i| {
+            r.table = try e.gather(r.table, settled.ids[i][0..settled.rows], false);
+        }
+        const right_ids = try e.arena.alloc(u32, settled.rows);
+        for (right_ids, others) |*id, row| id.* = if (row == none) none else row;
+        b.relations.items[first + left_n].table = try e.gather(right, right_ids, false);
+        const on = try operation(e.arena, .eq, try b.placeOf(.{ .relation = first, .column = b.relations.items[first].table.columns.len - 1 }), try b.placeOf(.{ .relation = first + left_n, .column = b.relations.items[first + left_n].table.columns.len - 1 }));
+        if (j.kind != .asof_left) try b.on.append(e.arena, on) else {
+            b.relations.items[first + left_n].kind = .left;
+            b.relations.items[first + left_n].optional = true;
+            b.relations.items[first + left_n].on = on;
+        }
+    }
+
     /// For each row of the left side the row of the right one that is nearest to it.
     fn nearest(b: *Block, on: *const Expr, first: usize, found: []u32) Error!void {
+        const sides_: [2]*Block = .{ try b.e.blockOf(b.relations.items[first].table), try b.e.blockOf(b.relations.items[first + 1].table) };
+        for (sides_, b.relations.items[first..][0..2]) |side, r| side.relations.items[0].name = r.name;
+        try b.nearestOn(on, sides_[0], first + 1, found);
+        sides_[0].relations.items[0].name = b.relations.items[first].name;
+    }
+
+    fn nearestOn(b: *Block, on: *const Expr, left: *Block, right_at: usize, found: []u32) Error!void {
         const e = b.e;
         const arena = e.arena;
-        const sides_: [2]*Block = .{ try e.blockOf(b.relations.items[first].table), try e.blockOf(b.relations.items[first + 1].table) };
-        for (sides_, b.relations.items[first..][0..2]) |side, r| side.relations.items[0].name = r.name;
+        const sides_: [2]*Block = .{ left, try e.blockOf(b.relations.items[right_at].table) };
+        sides_[1].relations.items[0].name = b.relations.items[right_at].name;
         var conditions: std.ArrayList(*const Expr) = .empty;
         try conjunctsOf(arena, on, &conditions);
         var nodes: [2]std.ArrayList(NodeIndex) = .{ .empty, .empty };
