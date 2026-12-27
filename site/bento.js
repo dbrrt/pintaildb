@@ -12,12 +12,17 @@ if (menu && headerEl) {
   const close = () => {
     headerEl.classList.remove("open");
     menu.setAttribute("aria-expanded", "false");
+    menu.textContent = "Menu";
   };
   menu.onclick = () => {
     const open = headerEl.classList.toggle("open");
     menu.setAttribute("aria-expanded", open ? "true" : "false");
+    menu.textContent = open ? "Close" : "Menu";
   };
   headerEl.querySelectorAll("nav a").forEach((link) => link.addEventListener("click", close));
+  addEventListener("keydown", (event) => {
+    if (event.key === "Escape") close();
+  });
 }
 
 const button = document.querySelector(".bench button");

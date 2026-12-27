@@ -72,6 +72,7 @@ h3 { font-size: 1.05rem; letter-spacing: -.02em; font-weight: 520; }
   border: 1px solid currentColor; border-radius: 999px;
   background: transparent; color: inherit; font: inherit;
 }
+.menu:focus-visible { outline-color: currentColor; }
 
 .hero {
   margin-top: calc(var(--nav) * -1);
@@ -357,20 +358,39 @@ footer { margin-top: 3.4rem; background: #0d0d12; color: rgba(255,255,255,.7); }
   .feature.reverse .feature-copy, .feature.reverse .feature-card { order: 0; }
   .hero .actions, .works { justify-content: flex-start; }
   .result { border-left: 0; border-top: 1px solid var(--line); }
-  .menu { display: inline-flex; margin-left: auto; }
+  .menu { display: inline-flex; align-items: center; margin-left: auto; }
   .home .top:not(.solid) .menu { color: #fff; }
+  .top.open {
+    background: color-mix(in srgb, var(--panel) 96%, transparent);
+    border-bottom-color: var(--line);
+  }
   .top nav {
-    display: none; width: 100%; padding: .4rem 0 .9rem;
-    flex-direction: column; align-items: flex-start;
+    display: none; width: 100%; padding: .35rem 0 1rem;
+    flex-direction: column; align-items: stretch; gap: 0;
   }
   .top.open nav { display: flex; }
+  .top nav a {
+    display: flex; align-items: center; min-height: 44px;
+    padding: .2rem 0; font-size: 1.05rem;
+    border-top: 1px solid var(--line);
+  }
+  .top nav a:first-child { border-top: 0; }
   .foot nav { justify-content: start; }
   .close-card { padding: 2.6rem 1.2rem 2.7rem; }
   .home .top:not(.solid).open {
-    background: rgba(16, 52, 108, .92);
+    background: rgba(16, 52, 108, .96);
+    border-bottom-color: rgba(255,255,255,.12);
     backdrop-filter: blur(16px);
   }
+  .home .top:not(.solid).open nav a { border-top-color: rgba(255,255,255,.12); }
   .nav-cta { display: inline-flex; }
+  .top nav a.nav-cta {
+    justify-content: center; min-height: 44px; margin-top: .7rem;
+    border-top: 0;
+  }
+  .home .top:not(.solid).open .nav-cta {
+    background: #fff; color: var(--ink) !important;
+  }
   .strip ul { justify-content: flex-start; }
   .window { border-radius: 20px 20px 0 0; }
   .feature-card { min-height: 260px; }
