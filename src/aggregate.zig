@@ -38,6 +38,8 @@ pub const Function = struct {
         middle,
         /// A number of 128 bits, as bytes.
         wide,
+        /// A list of the values.
+        list,
     } = .double,
     /// NULLs are values too.
     nulls: bool = false,
@@ -50,16 +52,17 @@ pub const Function = struct {
     run: *const fn (*Context, *const Input) Error!Value,
 
     pub fn givesText(f: *const Function) bool {
-        return f.gives == .text or f.gives == .wide;
+        return f.gives == .text or f.gives == .wide or f.gives == .list;
     }
 };
 
 /// The place in the list.
 pub fn find(name: []const u8) ?usize {
     const other = .{
-        .{ "arbitrary", "first" },               .{ "max_by", "arg_max" },     .{ "min_by", "arg_min" },         .{ "argmax", "arg_max" },         .{ "argmin", "arg_min" },
-        .{ "group_concat", "string_agg" },       .{ "listagg", "string_agg" }, .{ "quantile", "quantile_disc" }, .{ "geometric_mean", "geomean" }, .{ "percentile_cont", "quantile_cont" },
-        .{ "percentile_disc", "quantile_disc" }, .{ "favg", "avg" },           .{ "fsum", "fsum" },              .{ "kahan_sum", "fsum" },         .{ "sumkahan", "fsum" },
+        .{ "arbitrary", "first" },               .{ "max_by", "arg_max" },                .{ "min_by", "arg_min" },     .{ "argmax", "arg_max" },         .{ "argmin", "arg_min" },
+        .{ "array_agg", "list" },                .{ "group_concat", "string_agg" },       .{ "listagg", "string_agg" }, .{ "quantile", "quantile_disc" }, .{ "geometric_mean", "geomean" },
+        .{ "percentile_cont", "quantile_cont" }, .{ "percentile_disc", "quantile_disc" }, .{ "favg", "avg" },           .{ "fsum", "fsum" },              .{ "kahan_sum", "fsum" },
+        .{ "sumkahan", "fsum" },
     };
     var wanted = name;
     inline for (other) |o| if (std.ascii.eqlIgnoreCase(name, o[0])) {
@@ -80,6 +83,7 @@ pub const list = [_]Function{
     .{ .name = "quantile_cont", .gives = .middle, .needs = .any, .compares = 0, .constant = .fraction, .run = middle },
     .{ .name = "quantile_disc", .gives = .same, .needs = .any, .compares = 0, .constant = .fraction, .run = quantile },
     .{ .name = "string_agg", .gives = .text, .needs = .any, .constant = .separator, .run = join },
+    .{ .name = "list", .gives = .list, .needs = .any, .nulls = true, .run = listAll },
     .{ .name = "product", .run = product },
     .{ .name = "geomean", .run = geomean },
     .{ .name = "bit_and", .gives = .same, .needs = .whole, .run = bitAnd },
@@ -302,6 +306,33 @@ fn join(c: *Context, in: *const Input) Error!Value {
         try out.appendSlice(c.keep, in.args[0].strings.?.items[@intCast(raw(in.args[0], id))]);
     }
     return if (any) .{ .text = out.items } else .null;
+}
+
+fn listAll(c: *Context, in: *const Input) Error!Value {
+    var out: std.ArrayList(u8) = .empty;
+    var rows: Rows = .{ .in = in };
+    const x = in.args[0];
+    const t = x.type;
+    var any = false;
+    // With DISTINCT, NULL has no code of its own.
+    var missing = false;
+    if (in.distinct) for (in.ids) |id| {
+        if (in.filter) |f| if (!valid(f, id) or raw(f, id) == 0) continue;
+        missing = missing or !valid(x, id);
+        any = true;
+    };
+    var some = rows.in.*;
+    some.nulls = !in.distinct;
+    rows.in = &some;
+    while (try rows.next(c)) |id| {
+        any = true;
+        const cell: boxed.Cell = if (!valid(x, id)) .null else if (x.strings) |s| .{ .bytes = s.items[@intCast(raw(x, id))] } else .{ .int = raw(x, id) };
+        try boxed.append(c.keep, &out, t, cell);
+    }
+    if (missing) try boxed.append(c.keep, &out, t, .null);
+    if (!any) return .null;
+    try boxed.finish(c.keep, &out);
+    return .{ .text = out.items };
 }
 
 fn product(c: *Context, in: *const Input) Error!Value {
@@ -553,7 +584,7 @@ test "any values give a result" {
     const double: Column = .{ .name = "", .type = .{ .kind = .double }, .values = .{ .w64 = &doubles } };
     const ids = [_]u32{ 0, 1, 2, 3, 4, 5 };
     for (list) |f| for ([_]*const Column{ &whole, &double }) |x| for (0..ids.len + 1) |n| for ([_]bool{ false, true }) |distinct| {
-        if (f.gives == .text or (f.needs == .whole and x == &double)) continue;
+        if (f.gives == .text or f.gives == .list or (f.needs == .whole and x == &double)) continue;
         const in: Input = .{ .ids = ids[0..n], .args = &.{ x, &whole }, .nulls = f.nulls, .distinct = distinct, .fraction = 0.3 };
         const v = f.run(&c, &in) catch |e| {
             try std.testing.expect(e == error.Refused);

@@ -16,6 +16,7 @@ const rewrite = @import("rewrite.zig").rewrite;
 const Allocator = std.mem.Allocator;
 const boxed = @import("boxed.zig");
 const functions = @import("function.zig");
+const nesting = @import("list.zig");
 const unicode = @import("unicode.zig");
 const aggregation = @import("aggregate.zig");
 const regex = @import("regex.zig");
@@ -783,7 +784,7 @@ pub const Engine = struct {
         const limit = q.limit orelse return all;
         if (q.from.len != 1 or q.from[0].* != .table or !std.ascii.eqlIgnoreCase(q.from[0].table.name, name)) return all;
         if (q.distinct or q.where != null or q.group_by.len > 0 or q.sets != null or q.group_all or q.having != null or q.qualify != null or q.order_by.len > 0) return all;
-        for (q.items) |item| if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr) or hasQuery(item.expr.expr))) return all;
+        for (q.items) |item| if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr) or hasQuery(item.expr.expr) or sql.hasUnnest(item.expr.expr))) return all;
         return q.offset +| limit;
     }
 
@@ -853,7 +854,11 @@ pub const Engine = struct {
         const b = try e.arena.create(Block);
         b.* = .{ .e = e, .names = names };
         b.where = q.where;
-        for (q.from) |item| try b.addFrom(item);
+        for (q.from) |item| {
+            try b.addFrom(item);
+            if (b.row_condition) |x| try b.on.append(e.arena, x);
+            b.row_condition = null;
+        }
         if (q.from.len == 0) {
             // SELECT 1 has one row.
             const one = try e.arena.create(Table);
@@ -1267,7 +1272,8 @@ pub fn hasWindow(e: *const Expr) bool {
 /// it is better if the other conditions have dropped rows before.
 /// Whether a function may be computed for each row, and not in vectors or for each string.
 fn perRow(name: []const u8, args: []const *const Expr) bool {
-    for ([_][]const u8{ "concat", "concat_ws", "random", "nextval", "to_days", "to_months", "to_years", "to_hours", "to_minutes", "to_seconds", "to_weeks" }) |known| if (std.ascii.eqlIgnoreCase(known, name)) return true;
+    for ([_][]const u8{ "concat", "concat_ws", "random", "nextval", "to_days", "to_months", "to_years", "to_hours", "to_minutes", "to_seconds", "to_weeks", "unnest", "list_aggregate", "array_aggregate" }) |known| if (std.ascii.eqlIgnoreCase(known, name)) return true;
+    if (nesting.find(name)) |op| if (!nesting.isShared(op, name)) return true;
     var varying: usize = 0;
     for (args) |a| varying += @intFromBool(!isConstant(a));
     var text = false;
@@ -1280,6 +1286,17 @@ fn perRow(name: []const u8, args: []const *const Expr) bool {
         if (!text and varying > 0) return true;
     }
     return false;
+}
+
+fn hasColumns(e: *const Expr) bool {
+    var finder: struct {
+        found: bool = false,
+        fn visit(s: *@This(), x: *const Expr) Error!void {
+            if (x.* == .column or x.* == .place) s.found = true else try walk(x, s, visit);
+        }
+    } = .{};
+    finder.visit(e) catch {};
+    return finder.found;
 }
 
 fn isConstant(e: *const Expr) bool {
@@ -1349,6 +1366,8 @@ pub const Block = struct {
     qualifying: bool = false,
     /// The relations that something still reads after the conditions without subqueries.
     referenced: Set = std.math.maxInt(Set),
+    /// Joins the relation that was added last to the one whose lists it has.
+    row_condition: ?*const Expr = null,
     busy: bool = false,
 
     fn fail(b: *Block, comptime fmt: []const u8, args: anytype) error{Sql} {
@@ -1494,7 +1513,11 @@ pub const Block = struct {
         switch (item.*) {
             .table => |t| _ = try b.addRelation(.{ .name = t.alias, .table = try e.rename(try e.lookup(t.name, b.names), t.columns), .kind = .inner }),
             .file => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try files.read(e, item, b.where), x.columns), .kind = .inner }),
-            .query => |q| _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.subquery(q.select, b.names), q.columns), .kind = .inner }),
+            .query => |q| {
+                const lateral = q.select.unnests and hasColumns(q.select.items[0].expr.expr);
+                if (lateral) return b.unnestNext(q.select.items[0].expr.expr.call.args[0], q.alias, q.columns);
+                _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.subquery(q.select, b.names), q.columns), .kind = .inner });
+            },
             .values => |v| _ = try b.addRelation(.{ .name = v.alias, .table = try e.rename(try e.constants(v.rows), v.columns), .kind = .inner }),
             .series => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.series(x), x.columns), .kind = .inner }),
             .set => |x| {
@@ -1524,7 +1547,12 @@ pub const Block = struct {
                 const outer = j.kind == .right or j.kind == .full;
                 if (outer and first > 0) return b.fail("a RIGHT or FULL JOIN must come first in FROM", .{});
                 try b.addFrom(j.right);
-                const on = if (special) try b.joinCondition(j, first) else j.on;
+                var on = if (special) try b.joinCondition(j, first) else j.on;
+                if (b.row_condition) |x| {
+                    if (outer) return b.fail("unnest on the right side of a RIGHT or FULL JOIN cannot read the left side", .{});
+                    on = if (on) |y| try operation(e.arena, .@"and", x, y) else x;
+                    b.row_condition = null;
+                }
                 if (j.kind == .inner) {
                     if (on) |x| try b.on.append(e.arena, x);
                     return;
@@ -1536,6 +1564,33 @@ pub const Block = struct {
                 if (outer) try b.outerJoin(j.kind == .full);
             },
         }
+    }
+
+    /// unnest(x) in FROM, where x is a column of a table before it, or made of its columns. Both
+    /// get the number of the row, by which they are joined.
+    fn unnestNext(b: *Block, list: *const Expr, alias: []const u8, names: []const []const u8) Error!void {
+        const e = b.e;
+        var reads: References = .{ .block = b };
+        try reads.visit(list);
+        if (@popCount(reads.set) == 0) {
+            _ = try b.value(list); // says which column there is not
+            return b.fail("unnest in FROM needs a list of a table before it", .{});
+        }
+        if (@popCount(reads.set) > 1) return b.fail("unnest in FROM can only read one table yet", .{});
+        const i: usize = @ctz(reads.set);
+        const r = &b.relations.items[i];
+        const inner = try e.blockOf(r.table);
+        inner.relations.items[0].name = r.name;
+        const t = try inner.collect(&.{try inner.value(list)}, &.{"unnest"});
+        const rows = try explode(e, t, &.{true});
+        const own = r.table.columns.len;
+        const numbered = try e.gather(r.table, try b.positions(r.table.rows), true);
+        const name: []const []const u8 = if (names.len > 0) names else try e.arena.dupe([]const u8, &.{alias});
+        if (name.len != 1) return b.fail("unnest gives one column", .{});
+        rows.columns[0].name = name[0];
+        b.relations.items[i].table = numbered;
+        const k = try b.addRelation(.{ .name = alias, .table = rows, .kind = .inner });
+        b.row_condition = try operation(e.arena, .eq, try b.placeOf(.{ .relation = i, .column = own }), try b.placeOf(.{ .relation = k, .column = 1 }));
     }
 
     /// Joins that find at most one row for each row of the left side, by its number. Both sides
@@ -1671,6 +1726,14 @@ pub const Block = struct {
             };
         }
         return found;
+    }
+
+    /// `a.b` can also be the field b of a column a.
+    fn fieldOf(b: *Block, name: @FieldType(Expr, "column")) Error!?*const Expr {
+        const of: @FieldType(Expr, "column") = .{ .name = name.table orelse return null };
+        const place = try b.resolve(of) orelse return null;
+        if (!b.relations.items[place.relation].table.columns[place.column].type.is(.record)) return null;
+        return try b.e.node_(.{ .call = .{ .name = "struct_extract", .args = try b.e.arena.dupe(*const Expr, &.{ try b.e.node_(.{ .column = of }), try b.e.node_(.{ .string = name.name }) }) } });
     }
 
     /// The time when the query started, in UTC.
@@ -1870,6 +1933,7 @@ pub const Block = struct {
                     return b.call("coalesce", &.{ try b.placeOf(m.shown), try b.placeOf(m.hidden) });
                 const place = try b.resolve(c) orelse {
                     if (c.table == null) if (try b.nowNamed(c.name)) |node| return node;
+                    if (try b.fieldOf(c)) |e_| return b.value(e_);
                     const item = (if (c.table == null) namedItem(b.items, c.name) else null) orelse
                         return b.noColumn(c);
                     if (hasWindow(item) and !b.qualifying) return b.fail("a window function is not allowed here", .{});
@@ -1939,6 +2003,7 @@ pub const Block = struct {
             .call => |c| if (std.ascii.eqlIgnoreCase(c.name, "grouping") or std.ascii.eqlIgnoreCase(c.name, "grouping_id")) return try b.groupingOf(g, c.args),
             .columns, .null, .boolean, .number, .double, .date, .timestamp, .string, .interval, .scalar, .exists, .in_query, .window => return null,
             .column => |c| if (try g.block.resolve(c) == null) {
+                if (try g.block.fieldOf(c)) |e_| return try b.bind(e_);
                 if (c.table == null) if (namedItem(g.items, c.name)) |item| if (!sql.equal(item, e)) return try b.bind(item);
                 return g.block.noColumn(c);
             },
@@ -1952,7 +2017,7 @@ pub const Block = struct {
             return null;
         }
         const node = g.block.value(e) catch |err| {
-            if (e.* == .column) return err;
+            if (e.* == .column or err == error.OutOfMemory) return err;
             return null;
         };
         for (g.keys.items, 0..) |k, i| if (k == node) return try b.columnNode(0, i);
@@ -2213,6 +2278,20 @@ pub const Block = struct {
 
     /// a || b for values that are no texts. Null if all of them are, or can be.
     fn joinValues(b: *Block, nodes: []const NodeIndex) Error!?NodeIndex {
+        const nested_ = for (nodes) |node| {
+            if (b.at(node).type.is(.list)) break true;
+        } else false;
+        if (nested_) {
+            // Unlike list_concat, which leaves NULL out.
+            for (nodes) |node| if (b.at(node).op == .null) return try b.nullNode(b.at(node).type);
+            var all = nodes[0];
+            for (nodes[1..]) |node| {
+                const missing = try b.either(try b.isNull(all), try b.isNull(node));
+                var values = [2]NodeIndex{ try b.nullNode(b.at(node).type), try b.nestedOf(.concat, &.{ all, node }) };
+                all = try b.case(&.{missing}, &values);
+            }
+            return all;
+        }
         const blobs = for (nodes) |node| {
             if (b.at(node).op != .null and b.at(node).type.is(.blob)) break true;
         } else false;
@@ -2928,6 +3007,8 @@ pub const Block = struct {
         const is = std.ascii.eqlIgnoreCase;
         if (args.len == 0) if (try b.nowNamed(name)) |node| return node;
         if (name.ptr == sql.row_in.ptr) return b.fail("(a, b) IN (SELECT ...) is only supported as a condition of WHERE, without NOT, yet", .{});
+        if (sql.isUnnest(&.{ .call = .{ .name = name, .args = args } })) return b.e.diag.failAt(name, "unnest is only supported in the SELECT list and in FROM", .{});
+        if (try b.nested(name, args)) |node| return node;
         if (args.len == 0 and is(name, "random")) return b.randomNumbers();
         if (args.len == 0 and (is(name, "uuid") or is(name, "gen_random_uuid"))) return b.runFunction(&functions.random_uuid, &.{ try b.randomNumbers(), try b.randomNumbers() });
         if (args.len == 1 and is(name, "age")) return b.runFunction(&functions.list[functions.find(name, 2, 0).?], &.{ try b.time((try b.nowNamed("current_date")).?, .to_timestamp), try b.time(try b.value(args[0]), .to_timestamp) });
@@ -3091,6 +3172,236 @@ pub const Block = struct {
         return b.function(name, args);
     }
 
+    // --- Lists, structs and maps
+
+    /// The functions of `list.zig`. Null if the name or the values are not theirs.
+    fn nested(b: *Block, name: []const u8, args: []const *const Expr) Error!?NodeIndex {
+        const arena = b.e.arena;
+        const is = std.ascii.eqlIgnoreCase;
+        if (is(name, "list_aggregate") or is(name, "array_aggregate") or is(name, "list_aggr") or is(name, "array_aggr")) {
+            if (args.len < 2) return b.e.diag.failAt(name, "{s} does not take {d} values", .{ name, args.len });
+            const what = b.textOf(try b.value(args[1])) orelse return b.fail("{s} needs the name of an aggregate", .{name});
+            const op = nesting.aggregateNamed(what) orelse return b.fail("{s} with {s} is not supported yet", .{ name, what });
+            const nodes = try arena.alloc(NodeIndex, args.len - 1);
+            nodes[0] = try b.value(args[0]);
+            for (nodes[1..], args[2..]) |*node, arg| node.* = try b.value(arg);
+            return try b.nestedOf(op, nodes);
+        }
+        const op = nesting.find(name) orelse return null;
+        if (op == .pack) {
+            const named = !is(name, "row");
+            const n = if (named) args.len / 2 else args.len;
+            const nodes = try arena.alloc(NodeIndex, n);
+            const types = try arena.alloc(Type, n);
+            const fields = try arena.alloc([]const u8, if (named) n else 0);
+            for (fields, 0..) |*field, i| {
+                field.* = args[i * 2].string;
+                for (fields[0..i]) |other| if (is(other, field.*)) return b.fail("the field {s} is there twice", .{other});
+            }
+            for (nodes, types, 0..) |*node, *t, i| {
+                node.* = try b.value(args[if (named) i * 2 + 1 else i]);
+                t.* = b.typeOrUnknown(node.*);
+            }
+            if (n == 0) return b.fail("a STRUCT needs a field", .{});
+            return try b.runTo(nesting.functionOf(.pack), nodes, try nesting.recordOf(arena, fields, types), true);
+        }
+        const nodes = try arena.alloc(NodeIndex, args.len);
+        if (nesting.isShared(op, name)) {
+            if (args.len == 0) return null;
+            const first = try b.value(args[0]);
+            const t = b.at(first).type;
+            if (b.at(first).op != .null and !t.is(.list) and !t.is(.map) and !t.is(.record)) {
+                if (op == .extract and args.len == 2) return try b.function("substring", &.{ args[0], args[1], try b.e.node_(.{ .number = .{ .value = 1, .scale = 0 } }) });
+                if (op == .slice and args.len == 3) {
+                    const given = b.constantOf(try b.value(args[1])) orelse 0;
+                    const from = if (given == nesting.no_start) 1 else given;
+                    const end = b.constantOf(try b.value(args[2])) orelse 0;
+                    if (!t.isText() or from < 1 or end < 0) return b.fail("a part of {s} needs two constant positions from its start", .{t.word()});
+                    return try b.function("substring", &.{ args[0], try b.e.node_(.{ .number = .{ .value = from, .scale = 0 } }), try b.e.node_(.{ .number = .{ .value = @max(end -| from +| 1, 0), .scale = 0 } }) });
+                }
+                if (op != .concat) return if (op == .length and is(name, "len")) try b.function("length", args) else if (op == .length or op == .contains) null else b.fail("{s} of {s} is not supported", .{ name, t.word() });
+                const any = for (args[1..]) |arg| {
+                    if (b.at(try b.value(arg)).type.is(.list)) break true;
+                } else false;
+                if (!any) return null;
+            }
+            if (b.at(first).op == .null and (op == .length or op == .concat or op == .contains)) return null;
+        }
+        for (nodes, args) |*node, arg| node.* = try b.value(arg);
+        if (op == .make and nodes.len > most_arguments) {
+            // Several lists, joined to one.
+            try b.oneType(nodes);
+            var all: ?NodeIndex = null;
+            var from: usize = 0;
+            while (from < nodes.len) : (from += most_arguments) {
+                const some = try b.nestedOf(.make, nodes[from..@min(from + most_arguments, nodes.len)]);
+                all = if (all) |x| try b.nestedOf(.concat, &.{ x, some }) else some;
+            }
+            return all;
+        }
+        return try b.nestedOf(op, nodes);
+    }
+
+    fn typeOrUnknown(b: *Block, node: NodeIndex) Type {
+        const n = b.at(node);
+        return if (n.op == .null) .{ .kind = .bigint, .bits = 0 } else n.type;
+    }
+
+    /// Casts values to the type that all of them can have.
+    fn oneType(b: *Block, nodes: []NodeIndex) Error!void {
+        var t = b.typeOrUnknown(nodes[0]);
+        for (nodes[1..]) |node| t = try b.jointType(t, null, node);
+        for (nodes) |*node| if (b.at(node.*).op != .null) {
+            node.* = try b.castTo(node.*, t, true);
+        };
+    }
+
+    /// `t` and the type of a value. A constant text becomes what the others are.
+    fn jointType(b: *Block, t: Type, first: ?NodeIndex, node: NodeIndex) Error!Type {
+        const other = b.typeOrUnknown(node);
+        if (!t.isUnknown() and b.textOf(node) != null and other.isText()) return t;
+        if (first) |f| if (b.textOf(f) != null and !other.isUnknown()) return other;
+        return try boxed.common(b.e.arena, t, other) orelse b.fail("{s} and {s} have no type that both fit in", .{ t.word(), other.word() });
+    }
+
+    fn nestedOf(b: *Block, op: nesting.Op, given: []const NodeIndex) Error!NodeIndex {
+        const arena = b.e.arena;
+        const f = nesting.functionOf(op);
+        const whole: Type = .{ .kind = .bigint };
+        const text: Type = .{ .kind = .varchar };
+        const least: usize, const most: usize = switch (op) {
+            .make => .{ 0, most_arguments },
+            .concat => .{ 1, most_arguments },
+            .pack => unreachable,
+            .map, .extract, .field, .contains, .has_any, .has_all, .position, .append, .prepend, .split, .has_key => .{ 2, 2 },
+            .slice => .{ 3, 4 },
+            .sort, .range, .series => .{ 1, 3 },
+            .to_text => .{ 1, 2 },
+            .split_pattern => .{ 2, 3 },
+            .matches => .{ 2, 4 },
+            .sort_down, .length, .reverse, .distinct, .unique, .flatten, .sum, .avg, .min, .max, .count, .product, .first, .last, .keys, .values, .entries => .{ 1, 1 },
+        };
+        if (given.len < least or given.len > most) return b.fail("{s} does not take {d} values", .{ f.name, given.len });
+        const nodes = try arena.dupe(NodeIndex, given);
+        const at_: usize = if (op == .prepend) 1 else 0;
+        const from_list = switch (op) {
+            .make, .range, .series, .split, .split_pattern, .matches => false,
+            else => true,
+        };
+        var t: Type = if (nodes.len > 0) b.typeOrUnknown(nodes[at_]) else whole;
+        if (from_list and !t.isUnknown()) {
+            const fits = switch (op) {
+                .extract => t.is(.list) or t.is(.map) or t.is(.record),
+                .field => t.is(.record),
+                .length => t.is(.list) or t.is(.map),
+                .keys, .values, .entries, .has_key => t.is(.map),
+                .concat => true,
+                else => t.is(.list),
+            };
+            if (!fits) return b.fail("{s} of {s} is not supported", .{ f.name, t.word() });
+        }
+        var element = nesting.elementOf(t);
+        const to: Type = switch (op) {
+            .pack => unreachable,
+            .make => make: {
+                if (nodes.len > 0) try b.oneType(nodes);
+                break :make try nesting.listOf(arena, for (nodes) |node| {
+                    if (b.at(node).op != .null) break b.at(node).type;
+                } else .{ .kind = .bigint, .bits = 0 });
+            },
+            .map => map: {
+                const other = b.typeOrUnknown(nodes[1]);
+                if (!other.is(.list)) return b.fail("a map needs a list of keys and a list of values", .{});
+                break :map try nesting.mapOf(arena, element, nesting.elementOf(other));
+            },
+            .extract => extract: {
+                if (t.isUnknown()) return b.nullNode(whole);
+                if (t.is(.record)) return b.nestedOf(.field, nodes);
+                if (t.is(.map)) {
+                    const pair = element.parts.?.types;
+                    nodes[1] = try b.castTo(nodes[1], pair[0], true);
+                    break :extract pair[1];
+                }
+                if (b.at(nodes[1]).op != .null and b.at(nodes[1]).type.kind != .bigint) return b.fail("the position in a list must be a whole number", .{});
+                break :extract element;
+            },
+            .field => field: {
+                if (t.isUnknown()) return b.nullNode(whole);
+                const parts = t.parts.?;
+                const i = if (b.textOf(nodes[1])) |name| for (parts.names, 0..) |n, i| {
+                    if (std.ascii.eqlIgnoreCase(n, name)) break i;
+                } else return b.e.diag.missing("field", name, parts.names) else number: {
+                    const n = b.constantOf(nodes[1]) orelse return b.fail("a field needs a constant name", .{});
+                    if (b.at(nodes[1]).type.kind != .bigint or n < 1 or n > parts.types.len) return b.fail("the struct has {d} fields", .{parts.types.len});
+                    break :number @as(usize, @intCast(n - 1));
+                };
+                nodes[1] = try b.constantNode(whole, @intCast(i));
+                break :field parts.types[i];
+            },
+            .slice, .range, .series => slice: {
+                for (nodes[if (op == .slice) 1 else 0..]) |node| if (b.at(node).op != .null and b.at(node).type.kind != .bigint) return b.fail("{s} needs whole numbers", .{f.name});
+                break :slice if (op == .slice) t else try nesting.listOf(arena, whole);
+            },
+            .contains, .position, .append, .prepend => find: {
+                const x = &nodes[1 - at_];
+                element = try b.jointType(element, null, x.*);
+                const all = try nesting.listOf(arena, element);
+                if (b.at(nodes[at_]).op != .null) nodes[at_] = try b.castTo(nodes[at_], all, true);
+                if (b.at(x.*).op != .null) x.* = try b.castTo(x.*, element, true);
+                break :find switch (op) {
+                    .contains => .{ .kind = .boolean },
+                    .position => whole,
+                    else => all,
+                };
+            },
+            .has_any, .has_all, .concat => all: {
+                for (nodes[1..]) |node| {
+                    const other = b.typeOrUnknown(node);
+                    t = try boxed.common(arena, t, other) orelse return b.fail("{s} and {s} cannot be used together", .{ t.word(), other.word() });
+                }
+                if (t.isUnknown()) return b.nullNode(t);
+                if (!t.is(.list)) return b.fail("{s} of {s} is not supported", .{ f.name, t.word() });
+                for (nodes) |*node| if (b.at(node.*).op != .null) {
+                    node.* = try b.castTo(node.*, t, true);
+                };
+                break :all if (op == .concat) t else .{ .kind = .boolean };
+            },
+            .has_key => key: {
+                if (t.isUnknown()) return b.nullNode(.{ .kind = .boolean });
+                nodes[1] = try b.castTo(nodes[1], element.parts.?.types[0], true);
+                break :key .{ .kind = .boolean };
+            },
+            .sort, .sort_down, .reverse, .distinct => sort: {
+                for (nodes[1..]) |*node| node.* = try b.textual(node.*);
+                break :sort t;
+            },
+            .length, .unique, .count => whole,
+            .flatten => if (element.is(.list)) element else if (element.isUnknown()) t else return b.fail("flatten needs a list of lists", .{}),
+            .to_text => join: {
+                for (nodes[1..]) |*node| node.* = try b.textual(node.*);
+                break :join text;
+            },
+            .sum, .avg, .product => sum: {
+                if (!element.isUnknown() and !boxed.isNumeric(element)) return b.fail("{s} of {s} is not supported", .{ f.name, element.word() });
+                if (op != .sum or element.kind == .double) break :sum .{ .kind = .double };
+                break :sum if (element.scale > 0 or (element.is(.wide) and element.precision < 39) or element.kind == .decimal) .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = element.scale } else .huge;
+            },
+            .min, .max, .first, .last => element,
+            .split, .split_pattern, .matches => split: {
+                for (nodes, 0..) |*node, i| if (op != .matches or i != 2) {
+                    node.* = try b.textual(node.*);
+                } else if (b.at(node.*).type.kind != .bigint) return b.fail("the group must be a whole number", .{});
+                break :split try nesting.listOf(arena, text);
+            },
+            .keys, .values => half: {
+                if (t.isUnknown()) return b.nullNode(t);
+                break :half try nesting.listOf(arena, element.parts.?.types[@intFromBool(op == .values)]);
+            },
+            .entries => try nesting.listOf(arena, element),
+        };
+        return b.runTo(f, nodes, if (to.isUnknown()) whole else to, true);
+    }
+
     fn otherAggregate(b: *Block, m: *const Expr.More) Error!*const Other {
         const arena = b.e.arena;
         const f = &aggregation.list[m.function];
@@ -3143,8 +3454,9 @@ pub const Block = struct {
                 .date => .{ .kind = .timestamp },
                 else => t,
             },
+            .list => try nesting.listOf(arena, b.typeOrUnknown(args[0])),
         } };
-        if (args.len > 0 and f.gives != .text and f.gives != .wide) info.strings = b.at(args[0]).strings;
+        if (args.len > 0 and !f.givesText()) info.strings = b.at(args[0]).strings;
         const other = try arena.create(Other);
         other.* = .{
             .function = f,
@@ -5447,8 +5759,8 @@ const References = struct {
         switch (e.*) {
             .place => |p| f.set |= single(p.relation),
             .column => |c| for (f.block.relations.items, 0..) |r, i| {
-                if (c.table) |t| if (!std.ascii.eqlIgnoreCase(t, r.name)) continue;
-                if (r.table.find(c.name)) |k| {
+                const of = if (c.table == null or std.ascii.eqlIgnoreCase(c.table.?, r.name)) c.name else c.table.?;
+                if (r.table.find(of)) |k| {
                     f.set |= single(i);
                     if (i == 0 and f.columns.len > 0) f.columns[k] = true;
                 }
@@ -5932,6 +6244,165 @@ const Filler = struct {
     }
 };
 
+/// Runs a query with `unnest` in its list: first without it, and then with a row for each element.
+const Exploding = struct {
+    e: *Engine,
+    /// What the query computes before that.
+    items: std.ArrayList(sql.SelectItem) = .empty,
+    is_list: std.ArrayList(bool) = .empty,
+    /// For each item that was given, how it is made of them.
+    made: std.ArrayList(*const Expr) = .empty,
+
+    fn add(x: *Exploding, item: sql.SelectItem) Error!void {
+        try x.made.append(x.e.arena, try x.replaced(item.expr.expr));
+    }
+
+    fn column(x: *Exploding, e: *const Expr, is_list: bool) Error!*const Expr {
+        const i = for (x.items.items, x.is_list.items, 0..) |have, l, i| {
+            if (l == is_list and sql.equal(have.expr.expr, e)) break i;
+        } else new: {
+            try x.items.append(x.e.arena, .{ .expr = .{ .expr = e, .name = "", .named = false } });
+            try x.is_list.append(x.e.arena, is_list);
+            break :new x.items.items.len - 1;
+        };
+        return x.e.node_(.{ .place = .{ .relation = 0, .column = i } });
+    }
+
+    fn replaced(x: *Exploding, e: *const Expr) Error!*const Expr {
+        if (sql.isUnnest(e)) {
+            if (e.call.args.len != 1) return x.e.diag.fail("unnest takes one list", .{});
+            if (sql.hasUnnest(e.call.args[0])) return x.e.diag.fail("unnest inside of unnest is not supported yet", .{});
+            return x.column(e.call.args[0], true);
+        }
+        if (!sql.hasUnnest(e)) return if (isConstant(e)) e else x.column(e, false);
+        const new = switch (e.*) {
+            .binary => |y| Expr{ .binary = .{ .op = y.op, .left = try x.replaced(y.left), .right = try x.replaced(y.right) } },
+            .cast => |y| Expr{ .cast = .{ .value = try x.replaced(y.value), .type = y.type, .strict = y.strict } },
+            .not => |y| Expr{ .not = try x.replaced(y) },
+            .is_null => |y| Expr{ .is_null = try x.replaced(y) },
+            .call => |y| call: {
+                const args = try x.e.arena.alloc(*const Expr, y.args.len);
+                for (args, y.args) |*to, arg| to.* = try x.replaced(arg);
+                break :call Expr{ .call = .{ .name = y.name, .args = args } };
+            },
+            else => return x.e.diag.fail("unnest inside of such an expression is not supported yet", .{}),
+        };
+        return x.e.node_(new);
+    }
+
+    fn finish(x: *Exploding, t: *const Table, shown: []const sql.SelectItem) Error!*const Table {
+        const arena = x.e.arena;
+        const rows = try explode(x.e, t, x.is_list.items);
+        const b = try x.e.blockOf(rows);
+        const nodes = try arena.alloc(NodeIndex, shown.len);
+        const names = try arena.alloc([]const u8, shown.len);
+        for (nodes, names, x.made.items, shown) |*node, *name, e, item| {
+            node.* = try b.value(e);
+            name.* = item.expr.name;
+        }
+        return b.collect(nodes, names);
+    }
+};
+
+/// A table in which some columns have the elements of their lists. The other columns repeat their
+/// value, and a list that is shorter than another one of its row ends with NULLs.
+fn explode(e: *Engine, t: *const Table, is_list: []const bool) Error!*const Table {
+    const arena = e.arena;
+    const elements = try arena.alloc([]const []const boxed.Cell, t.columns.len);
+    const counts = try arena.alloc(usize, t.rows);
+    @memset(counts, 0);
+    for (elements, t.columns, is_list) |*to, *c, l| {
+        to.* = &.{};
+        if (!l) continue;
+        if (!c.type.is(.list) and !allNulls(c, t.rows)) return e.diag.fail("unnest of {s} is not supported", .{c.type.word()});
+        try e.fetch(c, t.rows);
+        const all = try arena.alloc([]const boxed.Cell, t.rows);
+        for (all, counts, 0..) |*cells, *n, row| {
+            cells.* = &.{};
+            if (!c.type.is(.list) or (c.valid != null and !table.getBit(c.valid.?, row))) continue;
+            const code: usize = switch (c.values) {
+                inline else => |items| @intCast(items[row]),
+            };
+            cells.* = try boxed.elementsOf(arena, c.type, c.strings.?.items[code]);
+            n.* = @max(n.*, cells.len);
+        }
+        to.* = all;
+    }
+    var total: usize = 0;
+    for (counts) |n| total += n;
+    if (total >= vector.absent) return error.OutOfMemory;
+    const ids = try arena.alloc(u32, total);
+    var at: usize = 0;
+    for (counts, 0..) |n, row| {
+        @memset(ids[at..][0..n], @intCast(row));
+        at += n;
+    }
+    // The numbers that `gather` adds are of use to those who join.
+    const others = try e.gather(t, ids, true);
+    const result = try arena.create(Table);
+    result.* = .{ .name = "", .columns = try arena.dupe(table.Column, others.columns), .rows = total };
+    const last = &result.columns[t.columns.len];
+    last.values = .{ .w64 = try arena.alloc(i64, total) };
+    for (last.values.w64, ids) |*to, id| to.* = id;
+    last.min = 0;
+    last.max = @intCast(t.rows);
+    for (result.columns[0..t.columns.len], t.columns, elements, is_list) |*to, c, all, l| {
+        if (!l) continue;
+        const cells = try arena.alloc(boxed.Cell, total);
+        at = 0;
+        for (counts, all) |n, own| {
+            @memcpy(cells[at..][0..own.len], own);
+            @memset(cells[at + own.len ..][0 .. n - own.len], .null);
+            at += n;
+        }
+        to.* = try columnOf(arena, nesting.elementOf(c.type), cells);
+        to.name = c.name;
+    }
+    return result;
+}
+
+fn allNulls(c: *const table.Column, rows: usize) bool {
+    const valid = c.valid orelse return rows == 0;
+    for (0..rows) |i| if (table.getBit(valid, i)) return false;
+    return true;
+}
+
+fn columnOf(arena: Allocator, given: Type, cells: []const boxed.Cell) Error!table.Column {
+    const t: Type = if (given.isUnknown()) .{ .kind = .bigint } else given;
+    var c: table.Column = .{ .name = "", .type = t };
+    const values = try arena.alloc(i64, cells.len);
+    const valid = try arena.alloc(u64, table.bitWords(cells.len));
+    @memset(valid, std.math.maxInt(u64));
+    const texts = try arena.alloc([]const u8, if (t.kind == .varchar) cells.len else 0);
+    var nulls = false;
+    for (cells, values, 0..) |cell, *v, i| {
+        v.* = 0;
+        if (texts.len > 0) {
+            texts[i] = "";
+            v.* = @intCast(i);
+        }
+        switch (cell) {
+            .null => {
+                nulls = true;
+                table.clearBit(valid, i);
+            },
+            .int => |x| v.* = x,
+            .bytes => |x| texts[i] = x,
+        }
+    }
+    if (cells.len > 0) c.min, c.max = std.mem.minMax(i64, values);
+    c.values = .{ .w64 = values };
+    if (nulls) c.valid = valid;
+    if (t.kind == .varchar) {
+        const strings = try arena.create(Strings);
+        const equal = try arena.create(table.Equal);
+        equal.* = .unknown;
+        strings.* = .{ .items = if (texts.len > 0) texts else &.{""}, .repeats = equal, .temporary = true };
+        c.strings = strings;
+    }
+    return c;
+}
+
 /// The bits of the integer type that a column was declared with. Queries compute with 64.
 fn widthOf(block: *Block, e: *const Expr) Error!u8 {
     const place: ?Block.Place = switch (e.*) {
@@ -6031,6 +6502,26 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
         key.* = .{ .column = index, .descending = o.descending, .nulls_first = o.nulls_first };
     }
 
+    const explodes = for (items.items) |item| {
+        if (sql.hasUnnest(item.expr.expr)) break true;
+    } else false;
+    const shown = items.items;
+    var exploding: Exploding = .{ .e = e };
+    if (explodes) {
+        if (q.qualify != null) return e.diag.fail("unnest next to QUALIFY is not supported yet", .{});
+        for (shown) |item| try exploding.add(item);
+        items = .empty;
+        try items.appendSlice(arena, exploding.items.items);
+        const all = try arena.create(sql.Select);
+        all.* = q.*;
+        all.distinct = false;
+        all.limit = null;
+        all.percent = null;
+        all.offset = 0;
+        q = all;
+    }
+    const directions: []const run.OrderKey = if (explodes) &.{} else order;
+
     var grouped = q.group_by.len > 0 or q.sets != null or q.having != null or (q.qualify != null and hasAggregate(q.qualify.?));
     for (items.items) |item| grouped = grouped or hasAggregate(item.expr.expr);
     const names = try arena.alloc([]const u8, items.items.len);
@@ -6038,7 +6529,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
     const nodes = try arena.alloc(NodeIndex, items.items.len);
     var result: *const Table = undefined;
     if (grouped) {
-        result = try group(e, block, q, items.items, order, nodes, names);
+        result = try group(e, block, q, items.items, directions, nodes, names);
     } else {
         for (nodes, items.items) |*node, item| node.* = try block.value(item.expr.expr);
         if (q.qualify) |x| try block.addQualify(x);
@@ -6046,7 +6537,13 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
             result = try e.rename(try grouped_(e, block, nodes, &.{}, &.{}, null, &.{}), names);
         } else result = try block.collect(nodes, names);
     }
-    if (q.distinct and (grouped or nodes.len > run.max_keys)) result = try distinct(e, result);
+    if (explodes) {
+        result = try exploding.finish(result, shown);
+        items = .empty;
+        try items.appendSlice(arena, shown);
+        q = given;
+    }
+    if (q.distinct and (explodes or grouped or nodes.len > run.max_keys)) result = try distinct(e, result);
     const limit: ?usize = if (q.percent) |p| @intFromFloat(@as(f64, @floatFromInt(result.rows)) * p / 100) else q.limit;
     if (order.len > 0 or limit != null or q.offset > 0) result = try run.sort(e.gpa, arena, result, order, q.offset, limit, e.pool);
     for (@constCast(result.columns)[0..visible], items.items[0..visible]) |*c, item| c.declared = try widthOf(block, item.expr.expr);

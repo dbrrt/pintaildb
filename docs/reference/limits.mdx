@@ -19,7 +19,8 @@ Each of these gives an error.
 | Functions | All but the ones in [Expressions and functions](/reference/expressions) |
 | Changing data | `RETURNING` with `ON CONFLICT DO UPDATE` or `MERGE`, foreign keys, savepoints, `ATTACH` inside of a transaction; renaming, dropping or changing columns of a table with `CHECK`; `MERGE` with several clauses, of which one changes a key |
 | Database files | `DEFAULT`, `CHECK`, `UNIQUE` and `PRIMARY KEY`, and views, macros, sequences, named types and schemas. They work in memory |
-| Types | `TIMESTAMPTZ`, `UBIGINT` values above 63 bits, and queries with lists, structs and maps. Columns can have these types, and are filled from text |
+| Types | `TIMESTAMPTZ`, `UBIGINT` values above 63 bits, and arrays of a fixed length |
+| Lists | `lambda` and <code>[x FOR x IN l]</code>, `unnest` of structs, inside of `unnest`, next to `QUALIFY`, or in `FROM` of a list made from several tables, `range` of dates as a list, and `list_zip` |
 | Files | Arrow files, options of `read_json` other than `columns`, `filename`, `format`, `hive_partitioning` and `union_by_name`, quotes in CSV other than `"`, `OVERWRITE` for folders |
 | Columns of Parquet files | Lists, structs and maps, `UUID`, `DECIMAL` above 18 digits, integers above 63 bits, times with nanoseconds that are not 0, and compression with Brotli. The other columns of such a file can be read. `INTERVAL` and `DECIMAL` above 18 digits cannot be written, and `HUGEINT` is written as `DOUBLE` |
 
@@ -36,7 +37,7 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | `1e3` in CSV for an integer column | An error | Reads 1000 |
 | `read_csv` of dates such as `25/01/2024`, of timestamps with a time zone, of integers above 64 bits, and of numbers after a space | The column is text | Finds a type for them |
 | `read_csv` of lines with different numbers of fields, or with comments | An error | One text column, or skips the comments |
-| Objects and lists inside of a JSON file | Text in JSON | `STRUCT` and lists |
+| Objects and lists inside of a JSON file | Text in JSON, unless `columns` says something else | `STRUCT` and lists |
 | Times, `UUID`, timestamps with a time zone, and integers above 64 bits in JSON | Text | Finds a type for them |
 | `read_json` with a `format` that the file does not have | Reads the file as it is | An error |
 | `EXPLAIN` without `ANALYZE` | The parts of the query in the order in which they run, with no estimates, because the plan is made while the query runs | A plan with estimates |
@@ -53,6 +54,7 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | Constant text and a date or timestamp in one `coalesce` or `VALUES` | The text is read as a date or timestamp | An error |
 | Intervals above 100,000 years, and adding intervals to dates further away than that | An error | Works up to year 294246 |
 | A product of decimals of up to 18 digits that needs more than 64 bits | An error. A cast of one side to `DECIMAL(38,2)` helps | Uses up to 128 bits |
+| `list(DISTINCT x)` without an order | In the order in which the values come, with `NULL` last | In any order |
 | `GROUP BY` and `DISTINCT` of intervals such as 1 month and 30 days, which are equal | Two groups | One group |
 | Arithmetic on small integers, such as `INTEGER * INTEGER` or `UTINYINT + UTINYINT` | Computes with 64 bits | An error if the result does not fit the type |
 | `avg` of decimals | Rounded once: the average of equal numbers is that number | The last digit can differ, for example if the query also has a `sum` of the same column |

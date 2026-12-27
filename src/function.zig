@@ -44,7 +44,7 @@ pub const Context = struct {
 
     const Compiled = enum { none, search, whole };
 
-    fn refuse(c: *Context, problem: []const u8) Error {
+    pub fn refuse(c: *Context, problem: []const u8) Error {
         c.problem = problem;
         return error.Refused;
     }
@@ -1143,6 +1143,27 @@ fn regexpExtract(c: *Context, a: []const Value) Error!Value {
     if (!s.find(a[0].text, 0)) return .{ .text = "" };
     const g: usize = @intCast(group * 2);
     return .{ .text = if (s.found[g + 1] == regex.Searcher.none) "" else a[0].text[s.found[g]..s.found[g + 1]] };
+}
+
+/// Where the matches of a pattern are, one after the other. Null if the group is not in it.
+pub fn matchesOf(c: *Context, text: []const u8, pattern: []const u8, options: []const u8, group: usize) Error![]const ?[2]usize {
+    const s = try c.compiled(pattern, options, false);
+    if (group >= s.regex.groups) return c.refuse("the regular expression has no such group");
+    var out: std.ArrayList(?[2]usize) = .empty;
+    var from: usize = 0;
+    while (from <= text.len and s.find(text, from)) {
+        const start = s.found[0];
+        const end = s.found[1];
+        const a, const b = .{ s.found[group * 2], s.found[group * 2 + 1] };
+        try out.append(c.arena, if (b == regex.Searcher.none) null else .{ a, b });
+        if (end > start) {
+            from = end;
+        } else {
+            if (start >= text.len) break;
+            from = start + unicode.decode(text[start..])[1];
+        }
+    }
+    return out.items;
 }
 
 fn regexpReplace(c: *Context, a: []const Value) Error!Value {

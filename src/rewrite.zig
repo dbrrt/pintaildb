@@ -886,6 +886,8 @@ const Rewriter = struct {
         }
         if (q.distinct or q.group_all or q.items.len != keep.len) return false;
         for (q.items) |item| if (item != .expr) return false;
+        // How many rows there are depends on these.
+        for (q.items, keep) |item, *k| k.* = k.* or sql.hasUnnest(item.expr.expr);
         for (q.group_by) |e| if (e.* == .number) return false;
         for (q.order_by) |o| if (o.expr.* == .number) return false;
         // Other parts of the query can use the names of its columns.
@@ -956,6 +958,9 @@ const Names = struct {
         for (n.list.items) |c| if (std.ascii.eqlIgnoreCase(c.name, name)) {
             const t = c.table orelse return true;
             if (std.ascii.eqlIgnoreCase(t, alias)) return true;
+        } else if (c.table) |t| {
+            // It can also be a field of a struct.
+            if (std.ascii.eqlIgnoreCase(t, name)) return true;
         };
         return false;
     }
@@ -989,8 +994,9 @@ const Names = struct {
     fn source(n: *Names, item: *const From) Error!void {
         switch (item.*) {
             .table, .series, .file, .values => {},
+            .query => |x| if (x.select.unnests) try n.query(x.select),
             // Subqueries in FROM do not see the tables next to them.
-            .query, .set, .summary, .pivot, .system => {},
+            .set, .summary, .pivot, .system => {},
             .join => |x| {
                 try n.source(x.left);
                 try n.source(x.right);

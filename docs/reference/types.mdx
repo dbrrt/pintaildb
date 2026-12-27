@@ -33,6 +33,25 @@ A product has the digits after the point of both sides together: `DECIMAL(10,2)`
 
 Numbers of up to 18 digits fit in 64 bits. `HUGEINT` and decimals above 18 digits are stored as bytes, so they need more memory and computing with them is slower. Use them only where the values need it.
 
+## Lists, structs and maps
+
+| Type | Holds | In a query |
+| --- | --- | --- |
+| `INTEGER[]`, and `[]` after any other type | A list of any length | `[1, 2, 3]` |
+| `STRUCT(a INTEGER, b VARCHAR)` | Values with names | `{'a': 1, 'b': 'x'}` |
+| `MAP(VARCHAR, INTEGER)` | A value for each key | `MAP {'x': 1}` |
+
+They can be inside of each other. `l[1]` is the first element, `l[-1]` the last one, `l[2:3]` a part of the list, `s.a` a field, and `m['x']` the value of a key. What is not there gives `NULL`.
+
+`unnest` gives a row for each element, in the `SELECT` list or in `FROM`:
+
+```sql
+SELECT id, unnest(tags) AS tag FROM posts;
+SELECT p.id, t.tag FROM posts p, unnest(p.tags) AS t(tag) WHERE t.tag <> 'draft';
+```
+
+In the other direction, `list(x ORDER BY y)` makes a list of the values of a group. The [functions of lists](/reference/expressions#lists-structs-and-maps) do the rest.
+
 ## Names for types
 
 ```sql

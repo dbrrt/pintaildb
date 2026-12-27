@@ -108,6 +108,23 @@ Regular expressions have the syntax of RE2, without classes such as `\p{Greek}`.
 | `octet_length(b)` | The number of bytes |
 | `gen_random_uuid()`, `uuid()` | A new random `UUID` for each row |
 
+### Lists, structs and maps
+
+| Function | Returns |
+| --- | --- |
+| `len(l)`, `l[i]`, `l[a:b]`, `l[a:b:step]` | The number of elements, one of them, and a part. Positions start at 1, and negative ones count from the end |
+| `x IN l`, `x = ANY(l)`, `list_contains(l, x)`, `list_position(l, x)` | Whether `x` is in the list, and where |
+| `list_has_any(a, b)`, `list_has_all(a, b)` | Whether `a` has any or all elements of `b` |
+| <code>a \|\| b</code>, `list_concat(a, b)`, `list_append(l, x)`, `list_prepend(x, l)`, `flatten(l)` | Longer lists |
+| `list_sort(l, 'DESC')`, `list_reverse(l)`, `list_distinct(l)`, `list_unique(l)` | The list in order, backwards, without duplicates, and the number of different values |
+| `list_sum(l)`, `list_avg(l)`, `list_min(l)`, `list_max(l)`, `list_product(l)`, `list_count(l)`, `list_first(l)`, `list_last(l)`, `list_aggregate(l, 'sum')` | One value from all elements |
+| `range(a, b, step)`, `generate_series(a, b, step)` | Whole numbers, without and with the end |
+| `string_split(x, ',')`, `regexp_split_to_array(x, p)`, `regexp_extract_all(x, p, group)`, `array_to_string(l, ',')` | Text to a list, and back |
+| `struct_pack(a := 1)`, `row(1, 'x')`, `struct_extract(s, 'a')` | A struct with or without names, and a field |
+| `map(keys, values)`, `map_keys(m)`, `map_values(m)`, `map_entries(m)`, `map_contains(m, k)`, `cardinality(m)` | A map, and what is in it |
+
+Most of them have the other names of DuckDB too, such as `array_append` and `list_has`.
+
 ### Dates and times
 
 | Function | Returns |

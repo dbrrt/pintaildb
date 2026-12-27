@@ -1031,6 +1031,13 @@ test "conditions and columns of subqueries" {
     try expectQuery("SELECT count(*) AS c FROM (SELECT n FROM t LIMIT 0) x WHERE n = 1", "c\n0\n");
 }
 
+test "lists, structs and maps" {
+    try expectQuery("SELECT k, list(n ORDER BY n) AS l, list(n ORDER BY n)[1] AS f FROM t GROUP BY k ORDER BY k", "k,l,f\na,\"[1, 3]\",1\nb,[2],2\n");
+    try expectQuery("SELECT {'a': 1, 'b': [1, NULL]}.b[1] AS a, MAP {'x': 2}['x'] AS b, [1, 2, 3][2:] AS c, 2 IN [1, 2] AS d", "a,b,c,d\n1,2,\"[2, 3]\",true\n");
+    try expectQuery("SELECT unnest([1, 2]) AS a, unnest(['x']) AS b ORDER BY a", "a,b\n1,x\n2,NULL\n");
+    try expectQuery("SELECT concat('a', 1, NULL) AS a, concat([1], [2]) AS b, contains('abc', 'b') AS c, contains([1], 2) AS d", "a,b,c,d\na1,\"[1, 2]\",true,false\n");
+}
+
 test "text that is made from the codes of a column" {
     try expectQuery("SELECT x.a FROM (SELECT concat('p', k) AS a FROM t) x ORDER BY a LIMIT 1", "a\npa\n");
     try expectQuery("SELECT a, z FROM (SELECT concat('p', k) AS a, 0 AS z FROM t UNION ALL SELECT concat('q', k), 1 FROM t) x WHERE z = 1 ORDER BY a LIMIT 1", "a,z\nqa,1\n");
@@ -1317,6 +1324,12 @@ test "running out of memory leaks nothing" {
             try check(gpa, 1, people_csv, "SELECT k, sum(price * n) AS s FROM t WHERE n < 3 GROUP BY k ORDER BY k", &out);
         }
 
+        fn lists(gpa: Allocator) !void {
+            var buffer: [4096]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            try check(gpa, 1, people_csv, "SELECT t.k, list(u.x ORDER BY u.x), {'a': max(n), 'b': [k, NULL]} FROM t, unnest([t.n, 1]) AS u(x) GROUP BY t.k", &out);
+        }
+
         fn nested(gpa: Allocator) !void {
             var buffer: [256]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buffer);
@@ -1339,6 +1352,7 @@ test "running out of memory leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, Case.changed, .{});
     try testing.checkAllAllocationFailures(testing.allocator, Case.nearest, .{});
     try testing.checkAllAllocationFailures(testing.allocator, Case.nested, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, Case.lists, .{});
 }
 
 test "damaged queries do not crash" {
@@ -1348,6 +1362,7 @@ test "damaged queries do not crash" {
         "SELECT * FROM t PIVOT (max(price), min(n) AS m FOR k IN ('a', 'b') GROUP BY day) LIMIT 50%",
         "FROM (UNPIVOT (SELECT n, price FROM t) ON n, price INTO NAME k VALUE v) SELECT k: v, (1, n) = (n, 1)",
         "SELECT DISTINCT ON (k) k, l.m, n > ANY (SELECT 1) FROM t ASOF JOIN t AS u ON t.n >= u.n, LATERAL (SELECT t.n + 1 AS m) l",
+        "SELECT k, unnest(list(n))[1:2], {'a': [n, 2], b: MAP {'x': k}}.b['x'], n IN [1, 2] FROM t, unnest([n, 1]) AS u(x) GROUP BY ALL",
     };
     var random: std.Random.DefaultPrng = .init(2);
     const r = random.random();
@@ -1376,6 +1391,7 @@ test {
     _ = @import("pack.zig");
     _ = @import("codec.zig");
     _ = @import("boxed.zig");
+    _ = @import("list.zig");
     _ = @import("compress.zig");
     _ = @import("parquet_write.zig");
     _ = @import("json.zig");

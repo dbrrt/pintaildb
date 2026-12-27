@@ -312,10 +312,28 @@ pub const From = union(enum) {
         natural: bool = false,
     },
 };
+/// Whether some of an expression gives a row for each element of a list.
+pub fn hasUnnest(e: *const Expr) bool {
+    var finder: struct {
+        found: bool = false,
+        fn visit(f: *@This(), x: *const Expr) Error!void {
+            if (isUnnest(x)) f.found = true else try @import("plan.zig").walk(x, f, visit);
+        }
+    } = .{};
+    finder.visit(e) catch {};
+    return finder.found;
+}
+
+pub fn isUnnest(e: *const Expr) bool {
+    return e.* == .call and std.ascii.eqlIgnoreCase(e.call.name, "unnest");
+}
+
 /// A `recursive` one can read its own rows.
 pub const With = struct { name: []const u8, columns: []const []const u8, select: *const Select, recursive: bool = false };
 pub const Select = struct {
     with: []const With = &.{},
+    /// It is an unnest(x) in FROM, which can read the table before it.
+    unnests: bool = false,
     distinct: bool = false,
     items: []const SelectItem,
     from: []const *const From = &.{},
@@ -2663,6 +2681,15 @@ pub const Parser = struct {
                 .{ "read_csv", .csv },   .{ "read_csv_auto", .csv },   .{ "read_parquet", .parquet }, .{ "parquet_scan", .parquet },
                 .{ "read_json", .json }, .{ "read_json_auto", .json }, .{ "read_ndjson", .json },     .{ "read_ndjson_auto", .json },
             }) |x| if (is(name, x[0])) return p.readFiles(name, x[1], item);
+            if (p.at("(") and is(name, "unnest")) {
+                try p.expect("(");
+                const q = try p.arena.create(Select);
+                q.* = .{ .items = try p.arena.dupe(SelectItem, &.{.{ .expr = .{ .expr = try p.callOf(name, &.{try p.expr()}), .name = "unnest", .named = false } }}), .unnests = true };
+                try p.expect(")");
+                const as = try p.alias() orelse "unnest";
+                item.* = .{ .query = .{ .select = q, .alias = as, .columns = try p.columnNames() } };
+                return item;
+            }
             if (p.at("(") and (is(name, "range") or is(name, "generate_series"))) return p.series(name, item);
             if (p.at("(") and is(name, "duckdb_tables") or p.at("(") and is(name, "duckdb_views")) {
                 try p.expect("(");
@@ -2926,10 +2953,13 @@ pub const Parser = struct {
             } else if (try p.accept("similar")) {
                 try p.expect("to");
                 left = try p.callOf("regexp_full_match", &.{ left, try p.others() });
+            } else if (p.at("in") and !p.follows('(')) {
+                try p.advance();
+                left = try p.callOf("list_contains", &.{ try p.others(), left });
             } else if (try p.accept("in")) {
                 try p.expect("(");
                 if (p.startsSelect()) {
-                    const query = try p.select();
+                    const query = try p.asTable(try p.select());
                     left = if (rowOf(left)) |row| try p.rowInQuery(row, query) else try p.new(.{ .in_query = .{ .value = left, .query = query } });
                 } else if (rowOf(left)) |row| {
                     var any: ?*const Expr = null;
@@ -2957,8 +2987,13 @@ pub const Parser = struct {
                         const all_ = p.at("all");
                         try p.advance();
                         try p.expect("(");
-                        if (!p.startsSelect()) return p.unexpected("a subquery");
-                        const query = try p.select();
+                        if (!p.startsSelect()) {
+                            if (all_ or op[1] != .eq) return p.unexpected("a subquery");
+                            const list = try p.expr();
+                            try p.expect(")");
+                            return p.callOf("list_contains", &.{ list, left });
+                        }
+                        const query = try p.asTable(try p.select());
                         try p.expect(")");
                         return p.quantified(op[1], left, query, all_);
                     }
@@ -3118,14 +3153,96 @@ pub const Parser = struct {
                 e = if (t.kind == .date and e.* == .string) try p.date(e.string) else try p.new(.{ .cast = .{ .value = e, .type = t } });
             } else if (try p.accept("!")) {
                 e = try p.callOf("factorial", &.{e});
+            } else if (p.at("[")) {
+                e = try p.partOf(e);
+            } else if (try p.accept(".")) {
+                e = try p.callOf("struct_extract", &.{ e, try p.new(.{ .string = try p.identifier() }) });
             } else return e;
         }
     }
 
+    /// x[1] or x[1:2].
+    fn partOf(p: *Parser, of: *const Expr) Error!*const Expr {
+        try p.nest();
+        defer p.depth -= 1;
+        try p.expect("[");
+        const first = if (p.at(":")) try p.new(.{ .number = .{ .value = std.math.minInt(i64), .scale = 0 } }) else try p.expr();
+        if (try p.accept("]")) return p.callOf("list_extract", &.{ of, first });
+        try p.expect(":");
+        const minus = p.at("-") and p.follows(':');
+        if (minus) try p.advance();
+        const last = if (minus or p.at("]") or p.at(":")) try p.new(.{ .number = .{ .value = std.math.maxInt(i64), .scale = 0 } }) else try p.expr();
+        const step = if (try p.accept(":")) try p.expr() else null;
+        try p.expect("]");
+        return if (step) |s| p.callOf("list_slice", &.{ of, first, last, s }) else p.callOf("list_slice", &.{ of, first, last });
+    }
+
+    /// {'a': 1, b: 2}
+    fn record(p: *Parser) Error!*const Expr {
+        try p.nest();
+        defer p.depth -= 1;
+        try p.expect("{");
+        var args: std.ArrayList(*const Expr) = .empty;
+        while (true) {
+            const name = if (p.token.tag == .string) try p.string() else try p.identifier();
+            try p.expect(":");
+            try args.appendSlice(p.arena, &.{ try p.new(.{ .string = name }), try p.expr() });
+            if (!try p.accept(",")) break;
+        }
+        try p.expect("}");
+        return p.callOf("struct_pack", args.items);
+    }
+
+    /// The part of a map after its name: {k: v}
+    fn mapOf(p: *Parser) Error!*const Expr {
+        try p.nest();
+        defer p.depth -= 1;
+        try p.expect("{");
+        var keys: std.ArrayList(*const Expr) = .empty;
+        var values: std.ArrayList(*const Expr) = .empty;
+        while (!p.at("}")) {
+            try keys.append(p.arena, try p.expr());
+            try p.expect(":");
+            try values.append(p.arena, try p.expr());
+            if (!try p.accept(",")) break;
+        }
+        try p.expect("}");
+        return p.callOf("map", &.{ try p.callOf("list_value", keys.items), try p.callOf("list_value", values.items) });
+    }
+
+    /// A query that gives several rows for one of its own can only be read like a table.
+    fn asTable(p: *Parser, q: *const Select) Error!*const Select {
+        for (q.items) |*item| {
+            var i: usize = 0;
+            while (item.part(i)) |e| : (i += 1) if (hasUnnest(e)) {
+                const from = try p.arena.create(From);
+                from.* = .{ .query = .{ .select = q, .alias = "", .columns = &.{} } };
+                const result = try p.arena.create(Select);
+                result.* = .{ .items = try p.arena.dupe(SelectItem, &.{.{ .star = null }}), .from = try p.arena.dupe(*const From, &.{from}) };
+                return result;
+            };
+        }
+        return q;
+    }
+
     fn primary(p: *Parser) Error!*const Expr {
+        if (p.at("{")) return p.record();
+        if (p.at("[")) {
+            try p.nest();
+            defer p.depth -= 1;
+            try p.advance();
+            var items: std.ArrayList(*const Expr) = .empty;
+            while (!p.at("]")) {
+                try items.append(p.arena, try p.expr());
+                if (p.at("for")) return p.diag.failAt(p.token.text, "[x FOR x IN list] is not supported yet", .{});
+                if (!try p.accept(",")) break;
+            }
+            try p.expect("]");
+            return p.callOf("list_value", items.items);
+        }
         if (try p.accept("(")) {
             if (p.startsSelect()) {
-                const query = try p.select();
+                const query = try p.asTable(try p.select());
                 try p.expect(")");
                 return p.new(.{ .scalar = query });
             }
@@ -3169,6 +3286,7 @@ pub const Parser = struct {
                 if (try p.accept("true")) return p.new(.{ .boolean = true });
                 if (try p.accept("false")) return p.new(.{ .boolean = false });
                 const name = try p.identifier();
+                if (p.at("{") and std.ascii.eqlIgnoreCase(name, "map")) return p.mapOf();
                 if (!p.at("(") and !p.at(".")) if (try p.paramNamed(name)) |e| return e;
                 if (p.defaults and !p.at("(") and !p.at(".") and std.ascii.eqlIgnoreCase(name, "default")) return p.callOf(default_value, &.{});
                 if (p.at("(") and std.ascii.eqlIgnoreCase(name, "getvariable")) {
@@ -3460,7 +3578,7 @@ pub const Parser = struct {
     fn call(p: *Parser, name: []const u8) Error!*const Expr {
         const is = std.ascii.eqlIgnoreCase;
         if (is(name, "columns")) return p.columnsCall(name);
-        if (is(name, "exists")) return p.new(.{ .exists = try p.select() });
+        if (is(name, "exists")) return p.new(.{ .exists = try p.asTable(try p.select()) });
         const strict = is(name, "cast");
         if (strict or is(name, "try_cast")) {
             const value = try p.expr();
@@ -3505,7 +3623,17 @@ pub const Parser = struct {
             if (side.len > 0) return p.unexpected("FROM");
             return if (try p.accept(",")) p.callOf(name, &.{ first.?, try p.expr() }) else p.callOf(name, &.{first.?});
         }
+        if (is(name, "map") and p.at(")")) return p.callOf(name, &.{ try p.callOf("list_value", &.{}), try p.callOf("list_value", &.{}) });
+        if (is(name, "struct_pack")) while (true) {
+            // struct_pack(a := 1)
+            const field = try p.identifier();
+            if (!try p.assigns()) return p.unexpected(":=");
+            try args.appendSlice(p.arena, &.{ try p.new(.{ .string = field }), try p.expr() });
+            if (try p.accept(",")) continue;
+            return p.callOf(name, args.items);
+        };
         if (!p.at(")")) while (true) {
+            if (p.at("lambda") and !p.follows(',') and !p.follows(')')) return p.diag.failAt(p.token.text, "lambda functions are not supported yet", .{});
             try args.append(p.arena, try p.expr());
             // substring(x FROM 1 FOR 2)
             if (is(name, "substring") and (try p.accept("from") or try p.accept("for"))) continue;
