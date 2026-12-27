@@ -93,7 +93,7 @@
 .play .time, .play .cap { margin-top: .65rem; color: var(--muted); font-size: 13px; }
 .play + footer, body:has(.play) footer { margin-top: 2.4rem; }
 
-nav a[aria-current="page"] { color: var(--ink); font-weight: 560; }
+.top nav a[aria-current="page"] { color: var(--ink); font-weight: 560; }
 
 @media (max-width: 40rem) {
   .play { padding-top: 1.6rem; }
