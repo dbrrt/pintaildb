@@ -253,6 +253,37 @@ pub const Column = struct {
     parquet: ?parquet.Lazy = null,
     /// In queries, the column of the table, if its values were not read from the file yet.
     base: ?*Column = null,
+    /// Set if this is only a part of `base`.
+    window: ?Window = null,
+
+    /// Rows from `first` on, which begins a group, of `all`.
+    pub const Window = struct { first: usize, all: usize };
+
+    /// Leaves only some rows. `first` begins a group.
+    pub fn cut(c: *Column, first: usize, rows: usize, all_rows: usize) void {
+        switch (c.values) {
+            inline else => |*all| all.* = all.*[first..][0..rows],
+        }
+        if (c.valid) |*v| v.* = v.*[first / 64 ..][0..bitWords(rows)];
+        // In a view, this is only a copy. The groups are others now.
+        defer c.saved = .{};
+        if (rows == 0) return;
+        // The range has to be exact. What the file knows does not count what is behind NULL.
+        var min: i64 = std.math.maxInt(i64);
+        var max: i64 = std.math.minInt(i64);
+        var at: usize = first;
+        while (at < first + rows) : (at += storage.group_rows) {
+            const r = if (c.valid == null) c.saved.rangeOf(all_rows, at / storage.group_rows) else null;
+            if (r == null) break;
+            min = @min(min, r.?[0]);
+            max = @max(max, r.?[1]);
+        } else {
+            c.min = min;
+            c.max = max;
+            return;
+        }
+        c.min, c.max = c.values.range();
+    }
 
     pub fn declaredType(c: *const Column) Type {
         var t = c.type;

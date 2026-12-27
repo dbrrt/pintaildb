@@ -114,15 +114,15 @@ fn snappy(in: []const u8, out: []u8) Error!void {
                 at += n;
                 continue;
             }
-            var distance: usize = undefined;
-            if (tag & 3 == 1) {
-                n = (tag >> 2 & 7) + 4;
-                distance = @as(usize, tag >> 5) << 8 | in[i + 1];
-                i += 2;
-            } else if (tag & 3 == 2) {
-                distance = std.mem.readInt(u16, in[i + 1 ..][0..2], .little);
-                i += 3;
-            } else break;
+            if (tag & 3 == 3) break;
+            // Which of the two kinds comes next is hard to guess, so there is no branch for it.
+            const far = tag & 3 == 2;
+            const next: usize = std.mem.readInt(u16, in[i + 1 ..][0..2], .little);
+            const near = @as(usize, tag >> 5) << 8 | (next & 0xff);
+            const mask = @as(usize, 0) -% @intFromBool(far);
+            const distance = (next & mask) | (near & ~mask);
+            n = (n & mask) | (((tag >> 2 & 7) + 4) & ~mask);
+            i += 2 + @as(usize, @intFromBool(far));
             if (distance == 0 or distance > at) return error.Damaged;
             if (distance >= 8) {
                 out[at..][0..8].* = out[at - distance ..][0..8].*;

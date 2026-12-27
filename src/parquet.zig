@@ -219,6 +219,14 @@ pub const File = struct {
         return result;
     }
 
+    pub fn canRead(f: *const File, index: u32) bool {
+        return f.leaves[index].problem == null;
+    }
+
+    pub fn typeOf(f: *const File, index: u32) table.Type {
+        return f.leaves[index].type;
+    }
+
     /// Leaves out groups whose rows are all outside of what a query wants from a column. Has to
     /// come before anything is read. `min` and `max` have the type of the column.
     pub fn keep(f: *File, index: u32, min: ?i64, max: ?i64) void {
@@ -341,6 +349,42 @@ pub const File = struct {
             break;
         } else unreachable;
         c.parquet = null;
+    }
+
+    /// Reads several columns at once, so that no thread waits at the end of each. Leaves out those
+    /// that fail, for `load` to say why.
+    pub fn loadMany(f: *File, columns: []const *Column, indexes: []const u32, pool: *Pool) Allocator.Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(f.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const loads = try arena.alloc(Load, indexes.len);
+        for (loads, indexes) |*l, index| l.* = .{ .file = f, .leaf = &f.leaves[index], .arena = .init(f.gpa), .range = f.rangeOfLeaf(index) };
+        defer for (loads) |*l| l.deinit();
+        for (loads, indexes) |*l, index| {
+            l.start(index, pool) catch return error.OutOfMemory;
+            l.whole = loads.len * l.parts.len >= 2 * l.workers.len;
+        }
+        const Reader = struct {
+            loads: []Load,
+            at: usize,
+
+            fn read(r: *@This()) void {
+                for (r.loads, 0..) |*l, i| {
+                    const w = &l.workers[r.at];
+                    // One column after the other uses the same memory.
+                    if (i > 0) std.mem.swap(Memory, &w.memory, &r.loads[i - 1].workers[r.at].memory);
+                    w.readParts();
+                }
+            }
+        };
+        const readers = try arena.alloc(Reader, pool.size());
+        for (readers, 0..) |*r, i| r.* = .{ .loads = loads, .at = i };
+        pool.parallel(Reader, readers, Reader.read);
+        for (loads, columns) |*l, c| {
+            l.check() catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
+            l.finish(c, pool) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
+            c.parquet = null;
+        }
     }
 
     /// Between which values the footer says that all integers of a column are.
@@ -749,9 +793,18 @@ const Part = struct {
     /// The dictionary: numbers, or strings with the text they point into.
     numbers: []i64 = &.{},
     narrow: Values = .empty,
+    /// Where the smallest and the largest of these numbers are.
+    ends: [2]u32 = .{ 0, 0 },
     texts: [][]const u8 = &.{},
     text: []u8 = &.{},
     map: Map = .{ .first = 0 },
+
+    /// The range of the whole dictionary, if a page has both ends of it. A dictionary may have
+    /// numbers that no row has, and the range of a column has to be exact.
+    fn rangeOfPage(p: *const Part, codes: []const u32) ?[2]i64 {
+        for (p.ends) |at| if (std.mem.indexOfScalar(u32, codes, at) == null) return null;
+        return .{ p.numbers[p.ends[0]], p.numbers[p.ends[1]] };
+    }
 };
 
 const Page = struct {
@@ -812,6 +865,10 @@ const Load = struct {
     fn work(l: *Load, pool: *Pool, comptime f: fn (*Worker) void) Failure!void {
         l.next.store(0, .monotonic);
         pool.parallel(Worker, l.workers, f);
+        return l.check();
+    }
+
+    fn check(l: *Load) Failure!void {
         for (l.workers) |*w| if (w.err) |e| {
             l.problem = w.problem;
             return e;
@@ -819,6 +876,13 @@ const Load = struct {
     }
 
     fn run(l: *Load, c: *Column, index: u32, pool: *Pool) Failure!void {
+        try l.start(index, pool);
+        try l.work(pool, Worker.readParts);
+        try l.finish(c, pool);
+    }
+
+    /// Everything before the chunks are read.
+    fn start(l: *Load, index: u32, pool: *const Pool) Allocator.Error!void {
         const gpa = l.file.gpa;
         const arena = l.arena.allocator();
         const parts = try arena.alloc(Part, l.file.groups.len);
@@ -834,7 +898,13 @@ const Load = struct {
         if (l.range) |r| l.merged = try .alloc(gpa, l.file.rows, r[0], r[1]);
         // With enough of them, a thread does one chunk after the other, and uses its memory again.
         l.whole = parts.len >= 2 * workers.len;
-        try l.work(pool, Worker.readParts);
+    }
+
+    /// Everything after that.
+    fn finish(l: *Load, c: *Column, pool: *Pool) Failure!void {
+        const gpa = l.file.gpa;
+        const arena = l.arena.allocator();
+        const parts = l.parts;
         var pages: std.ArrayList(*Page) = .empty;
         for (parts) |*p| for (p.pages.items) |*page| try pages.append(arena, page);
         l.pages = pages.items;
@@ -933,22 +1003,29 @@ const Load = struct {
     }
 };
 
-const Worker = struct {
-    load: *Load,
-    gpa: Allocator,
+/// What a thread uses again for each chunk, and for each page.
+const Memory = struct {
     decoder: ?*codec.Decoder = null,
-    /// Memory that is used again for each page.
+    raw: std.ArrayList(u8) = .empty,
     buffer: std.ArrayList(u8) = .empty,
     wide: std.ArrayList(i64) = .empty,
     codes: std.ArrayList(u32) = .empty,
+};
+
+const Worker = struct {
+    load: *Load,
+    gpa: Allocator,
+    memory: Memory = .{},
     err: ?Failure = null,
     problem: []const u8 = "",
 
     fn deinit(w: *Worker) void {
-        if (w.decoder) |d| w.gpa.destroy(d);
-        w.buffer.deinit(w.gpa);
-        w.wide.deinit(w.gpa);
-        w.codes.deinit(w.gpa);
+        const m = &w.memory;
+        if (m.decoder) |d| w.gpa.destroy(d);
+        m.raw.deinit(w.gpa);
+        m.buffer.deinit(w.gpa);
+        m.wide.deinit(w.gpa);
+        m.codes.deinit(w.gpa);
     }
 
     fn unsupported(w: *Worker, what: []const u8) Failure {
@@ -986,10 +1063,10 @@ const Worker = struct {
     }
 
     fn unpack(w: *Worker, with: codec.Codec, in: []const u8, out: []u8) Failure!void {
-        if (w.decoder == null) {
-            w.decoder = try w.gpa.create(codec.Decoder);
+        if (w.memory.decoder == null) {
+            w.memory.decoder = try w.gpa.create(codec.Decoder);
         }
-        try w.decoder.?.decompress(with, in, out);
+        try w.memory.decoder.?.decompress(with, in, out);
     }
 
     /// Reads a column chunk, its dictionary, and where its pages are.
@@ -1012,7 +1089,12 @@ const Worker = struct {
         const start = if (chunk.dictionary > 0 and chunk.dictionary < chunk.data) chunk.dictionary else chunk.data;
         const size = w.load.file.source.size();
         if (start > size or chunk.size > size - start) return error.Damaged;
-        p.bytes = try w.gpa.alloc(u8, @intCast(chunk.size));
+        // Strings that are not compressed stay where they are.
+        const passing = w.load.whole and !(p.codec == .none and leaf.type.kind == .varchar);
+        p.bytes = if (passing) try sized(w.gpa, u8, &w.memory.raw, @intCast(chunk.size)) else try w.gpa.alloc(u8, @intCast(chunk.size));
+        defer if (passing) {
+            p.bytes = &.{};
+        };
         try w.load.file.source.read(@intCast(start), p.bytes);
 
         var t: Thrift = .{ .data = p.bytes };
@@ -1049,6 +1131,7 @@ const Worker = struct {
                         try w.settle(p.numbers);
                         if (p.numbers.len > 0) {
                             const min, const max = std.mem.minMax(i64, p.numbers);
+                            for (&p.ends, [_]i64{ min, max }) |*at, v| at.* = @intCast(std.mem.indexOfScalar(i64, p.numbers, v).?);
                             p.narrow = try .alloc(w.gpa, p.numbers.len, min, max);
                             p.narrow.copyFrom(0, .{ .w64 = p.numbers });
                         }
@@ -1059,9 +1142,6 @@ const Worker = struct {
         }
         if (!w.load.whole) return;
         for (p.pages.items) |*page| try w.readPage(page);
-        if (p.codec == .none and leaf.type.kind == .varchar) return; // strings are still there
-        w.gpa.free(p.bytes);
-        p.bytes = &.{};
     }
 
     fn readPage(w: *Worker, page: *Page) Failure!void {
@@ -1085,7 +1165,7 @@ const Worker = struct {
             if (!part.codec.canGive(body.len, size)) return error.Damaged;
             // Strings stay where they are, so their text needs memory of its own.
             const plain = strings and head.encoding != 2 and head.encoding != 8;
-            const out = if (plain) try w.gpa.alloc(u8, size) else try sized(w.gpa, u8, &w.buffer, size);
+            const out = if (plain) try w.gpa.alloc(u8, size) else try sized(w.gpa, u8, &w.memory.buffer, size);
             if (plain) page.text = out;
             try w.unpack(part.codec, body, out);
             data = out;
@@ -1118,7 +1198,8 @@ const Worker = struct {
             return w.readTexts(page, data);
         }
         if (head.encoding == 2 or head.encoding == 8) return w.readCodes(page, data);
-        const wide = try sized(w.gpa, i64, &w.wide, n);
+        if (try w.readPlain(page, data)) return;
+        const wide = try sized(w.gpa, i64, &w.memory.wide, n);
         try w.readValues(page, data, wide[0..m]);
         const min, const max = rangeOf(i64, wide[0..m]);
         page.min = min;
@@ -1130,6 +1211,41 @@ const Worker = struct {
         }
         page.values = try .alloc(w.gpa, n, min, max);
         page.values.copyFrom(0, .{ .w64 = wide });
+    }
+
+    /// Integers without a NULL that only have to be copied. False if they are something else.
+    fn readPlain(w: *Worker, page: *Page, data: []const u8) Failure!bool {
+        const leaf = w.load.leaf;
+        const r = w.load.range orelse return false;
+        const n = page.head.values;
+        if (page.valid != null or page.head.encoding != 0 or leaf.unsigned or leaf.unit != 1) return false;
+        const limits = switch (leaf.type.kind) {
+            .bigint, .decimal => leaf.type.range(),
+            else => return false,
+        };
+        switch (leaf.physical) {
+            inline .int32, .int64 => |physical| {
+                const T = if (physical == .int32) i32 else i64;
+                if (data.len / @sizeOf(T) < n) return error.Damaged;
+                var min: T = std.math.maxInt(T);
+                var max: T = std.math.minInt(T);
+                switch (w.load.merged) {
+                    inline else => |all| for (all[page.first_row..][0..n], 0..) |*o, i| {
+                        const v = std.mem.readInt(T, data[i * @sizeOf(T) ..][0..@sizeOf(T)], .little);
+                        min = @min(min, v);
+                        max = @max(max, v);
+                        // Those that do not fit are found below.
+                        o.* = if (@bitSizeOf(@TypeOf(o.*)) < @bitSizeOf(T)) @truncate(v) else v;
+                    },
+                }
+                if (min < limits[0] or max > limits[1]) return error.Damaged;
+                if (min < r[0] or max > r[1]) return error.WrongRange;
+                page.min = min;
+                page.max = max;
+                return true;
+            },
+            else => return false,
+        }
     }
 
     /// Makes room for the rows that are NULL, which get some value that is there.
@@ -1152,7 +1268,7 @@ const Worker = struct {
         const n = page.head.values;
         const part = page.part;
         if (data.len == 0 or data[0] > 32) return error.Damaged;
-        const codes = try sized(w.gpa, u32, &w.codes, n);
+        const codes = try sized(w.gpa, u32, &w.memory.codes, n);
         try hybrid(data[1..], @intCast(data[0]), codes[0..page.count]);
         const strings = w.load.leaf.type.kind == .varchar;
         const count = if (strings) part.texts.len else part.numbers.len;
@@ -1168,9 +1284,9 @@ const Worker = struct {
             return;
         }
         if (w.load.range) |r| {
-            for (part.numbers) |v| if (v < r[0] or v > r[1]) return error.WrongRange;
-            page.min, page.max = switch (w.load.merged) {
-                inline else => |all| range: {
+            for (part.ends) |at| if (part.numbers[at] < r[0] or part.numbers[at] > r[1]) return error.WrongRange;
+            switch (w.load.merged) {
+                inline else => |all| {
                     const T = std.meta.Elem(@TypeOf(all));
                     const out = all[page.first_row..][0..n];
                     switch (part.narrow) {
@@ -1178,9 +1294,9 @@ const Worker = struct {
                             o.* = @intCast(numbers[code]);
                         },
                     }
-                    break :range rangeOf(T, out);
+                    page.min, page.max = part.rangeOfPage(codes) orelse rangeOf(T, out);
                 },
-            };
+            }
             return;
         }
         switch (part.narrow) {
@@ -1190,7 +1306,7 @@ const Worker = struct {
                 for (out, codes) |*o, code| o.* = numbers[code];
             },
         }
-        page.min, page.max = switch (page.values) {
+        page.min, page.max = part.rangeOfPage(codes) orelse switch (page.values) {
             inline else => |items| rangeOf(std.meta.Elem(@TypeOf(items)), items),
         };
     }
@@ -1211,7 +1327,7 @@ const Worker = struct {
                 if (leaf.physical != .boolean or data.len < 4) return error.Damaged;
                 const length = std.mem.readInt(u32, data[0..4], .little);
                 if (length > data.len - 4) return error.Damaged;
-                const codes = try sized(w.gpa, u32, &w.codes, out.len);
+                const codes = try sized(w.gpa, u32, &w.memory.codes, out.len);
                 try hybrid(data[4..][0..length], 1, codes);
                 for (out, codes) |*o, code| o.* = code;
             },
@@ -1249,9 +1365,9 @@ const Worker = struct {
         var where = data;
         switch (std.enums.fromInt(Encoding, page.head.encoding) orelse return w.unsupported("its encoding is")) {
             .plain => try plainTexts(data, page.texts),
-            .delta_length => try lengthTexts(data, try sized(w.gpa, i64, &w.wide, page.count), page.texts),
+            .delta_length => try lengthTexts(data, try sized(w.gpa, i64, &w.memory.wide, page.count), page.texts),
             .delta_bytes => {
-                const text = try w.prefixTexts(data, try sized(w.gpa, i64, &w.wide, page.count), page.texts);
+                const text = try w.prefixTexts(data, try sized(w.gpa, i64, &w.memory.wide, page.count), page.texts);
                 w.gpa.free(page.text);
                 page.text = text;
                 where = text;
@@ -1522,23 +1638,38 @@ fn deltas(data: []const u8, out: []i64) error{Damaged}!usize {
 
 /// Runs of one value, mixed with packed ones.
 fn hybrid(data: []const u8, width: u6, out: []u32) error{Damaged}!void {
+    // Runs can be as short as 8 values, so all that comes before the first one is done only once.
+    return switch (width) {
+        inline 0...25 => |w| hybridOf(w, w, data, out),
+        else => hybridOf(null, width, data, out),
+    };
+}
+
+fn hybridOf(comptime known: ?comptime_int, given: u6, data: []const u8, out: []u32) error{Damaged}!void {
+    const width: usize = known orelse given;
+    const short = 16;
     var t: Thrift = .{ .data = data };
     var i: usize = 0;
     while (i < out.len) {
-        const head = try t.varint();
+        const head: u64 = if (t.at < data.len and data[t.at] < 128) head: {
+            t.at += 1;
+            break :head data[t.at - 1];
+        } else try t.varint();
         if (head >> 1 == 0) return error.Damaged;
         if (head & 1 == 0) {
-            const bytes = try t.bytes((@as(usize, width) + 7) / 8);
+            const bytes = try t.bytes((width + 7) / 8);
             var v: u32 = 0;
             for (bytes, 0..) |b, k| v |= @as(u32, b) << @intCast(8 * k);
             const n: usize = @intCast(@min(head >> 1, out.len - i));
-            @memset(out[i..][0..n], v);
+            // What is too much is written again after this.
+            if (n <= short and out.len - i >= short) out[i..][0..short].* = @splat(v) else @memset(out[i..][0..n], v);
             i += n;
             continue;
         }
         const n: usize = @intCast(@min(std.math.mul(u64, head >> 1, 8) catch return error.Damaged, out.len - i));
         // The last run can end early.
         const size = @min(std.math.mul(u64, head >> 1, width) catch return error.Damaged, data.len - t.at);
+        const start = t.at;
         const bytes = try t.bytes(size);
         if (n * width > bytes.len * 8) return error.Damaged;
         const to = out[i..][0..n];
@@ -1547,29 +1678,28 @@ fn hybrid(data: []const u8, width: u6, out: []u32) error{Damaged}!void {
             @memset(to, 0);
             continue;
         }
-        const mask: u64 = (@as(u64, 1) << width) - 1;
-        if (width <= 25) {
-            const done = switch (width) {
-                inline 1...25 => |w| unpackMany(w, bytes, to),
-                else => unreachable,
-            };
-            for (to[done..], done..) |*o, k| o.* = @intCast(bitsAt(bytes, k * width, width));
+        if (known) |w| {
+            // It can look at what comes after the run.
+            const done = unpackMany(w, data[start..], to);
+            for (to[done..], done..) |*o, k| o.* = @intCast(bitsAt(bytes, k * width, w));
             continue;
         }
+        const mask: u64 = (@as(u64, 1) << given) - 1;
         // As long as 8 bytes can be read at once.
         const quick = if (bytes.len < 8) 0 else @min(n, (bytes.len - 8) * 8 / width);
         for (to[0..quick], 0..) |*o, k| {
             const at = k * width;
             o.* = @intCast(std.mem.readInt(u64, bytes[at / 8 ..][0..8], .little) >> @intCast(at % 8) & mask);
         }
-        for (to[quick..], quick..) |*o, k| o.* = @intCast(bitsAt(bytes, k * width, width));
+        for (to[quick..], quick..) |*o, k| o.* = @intCast(bitsAt(bytes, k * width, given));
     }
 }
 
 /// Unpacks 8 at a time while there are 32 bytes to read. Returns how many.
-fn unpackMany(comptime width: comptime_int, bytes: []const u8, out: []u32) usize {
+inline fn unpackMany(comptime width: comptime_int, bytes: []const u8, out: []u32) usize {
     // Each integer lies within 4 bytes, which one shuffle puts into its place.
     const mask: [32]i32 = comptime mask: {
+        @setEvalBranchQuota(10_000);
         var m: [32]i32 = undefined;
         for (0..8) |i| for (0..4) |b| {
             m[i * 4 + b] = i * width / 8 + b;
@@ -1601,6 +1731,55 @@ test unpackMany {
         var out: [100]u32 = undefined;
         for (out[0..unpackMany(width, &bytes, &out)], 0..) |v, i| try testing.expectEqual(bitsAt(&bytes, i * width, width), v);
     }
+}
+
+test hybrid {
+    const gpa = testing.allocator;
+    var random: std.Random.DefaultPrng = .init(7);
+    const r = random.random();
+    for (0..33) |width| for (0..20) |_| {
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(gpa);
+        var want: std.ArrayList(u32) = .empty;
+        defer want.deinit(gpa);
+        const limit: u64 = @as(u64, 1) << @intCast(width);
+        for (0..r.intRangeAtMost(usize, 1, 12)) |_| {
+            if (r.boolean()) {
+                const n = r.intRangeAtMost(usize, 1, 40);
+                const v: u32 = @intCast(r.uintLessThan(u64, limit));
+                try data.append(gpa, @intCast(n << 1));
+                for (0..(width + 7) / 8) |k| try data.append(gpa, @truncate(v >> @intCast(8 * k)));
+                try want.appendNTimes(gpa, v, n);
+            } else {
+                const eights = r.intRangeAtMost(usize, 1, 9);
+                try data.append(gpa, @intCast(eights << 1 | 1));
+                var bits: u64 = 0;
+                var have: usize = 0;
+                for (0..8 * eights) |_| {
+                    const v = r.uintLessThan(u64, limit);
+                    try want.append(gpa, @intCast(v));
+                    bits |= v << @intCast(have);
+                    have += width;
+                    while (have >= 8) : (have -= 8) {
+                        try data.append(gpa, @truncate(bits));
+                        bits >>= 8;
+                    }
+                }
+            }
+        }
+        // The last run may have more than the page.
+        const n = want.items.len - r.uintLessThan(usize, @min(8, want.items.len));
+        const out = try gpa.alloc(u32, n);
+        defer gpa.free(out);
+        try hybrid(data.items, @intCast(width), out);
+        try testing.expectEqualSlices(u32, want.items[0..n], out);
+        // Damaged data gives an error or other values, and nothing outside is touched.
+        const bad = try gpa.dupe(u8, data.items);
+        defer gpa.free(bad);
+        for (0..3) |_| bad[r.uintLessThan(usize, bad.len)] = r.int(u8);
+        hybrid(bad, @intCast(width), out) catch {};
+        hybrid(bad[0 .. bad.len / 2], @intCast(width), out) catch {};
+    };
 }
 
 /// One bit per row, 0 for NULL. Returns how many rows are not NULL.
@@ -1642,7 +1821,7 @@ const testing = std.testing;
 const fixtures = [_][]const u8{ @embedFile("testdata/zstd.parquet"), @embedFile("testdata/snappy.parquet"), @embedFile("testdata/gzip.parquet"), @embedFile("testdata/lz4.parquet"), @embedFile("testdata/none.parquet") };
 
 /// Reads all columns of a file, and gives back a hash of their values.
-fn readAll(gpa: Allocator, data: []const u8, threads: usize, diag: *Diagnostic) Error!u64 {
+fn readAll(gpa: Allocator, data: []const u8, threads: usize, together: bool, diag: *Diagnostic) Error!u64 {
     const pool = try Pool.create(gpa, testing.io, threads);
     defer pool.destroy();
     const f = try File.open(gpa, .{ .text = data }, "test", diag);
@@ -1650,8 +1829,24 @@ fn readAll(gpa: Allocator, data: []const u8, threads: usize, diag: *Diagnostic) 
     var t = try f.makeTable(gpa);
     defer t.deinit(gpa);
     var hash: std.hash.Wyhash = .init(0);
+    if (together) {
+        var columns: std.ArrayList(*Column) = .empty;
+        defer columns.deinit(gpa);
+        var leaves: std.ArrayList(u32) = .empty;
+        defer leaves.deinit(gpa);
+        for (t.columns) |*c| if (f.canRead(c.parquet.?.leaf)) {
+            try columns.append(gpa, c);
+            try leaves.append(gpa, c.parquet.?.leaf);
+        };
+        try f.loadMany(columns.items, leaves.items, pool);
+    }
     for (t.columns) |*c| {
-        try f.load(c, c.parquet.?.leaf, pool, diag);
+        if (c.parquet) |x| try f.load(c, x.leaf, pool, diag);
+        if (t.rows > 0 and c.valid == null) {
+            // Queries read these instead of the values.
+            const min, const max = c.values.range();
+            std.debug.assert(min == c.min and max == c.max or c.type.kind == .varchar);
+        }
         hash.update(c.name);
         for (0..t.rows) |i| {
             if (c.valid) |v| if (!table.getBit(v, i)) {
@@ -1670,8 +1865,10 @@ fn readAll(gpa: Allocator, data: []const u8, threads: usize, diag: *Diagnostic) 
 
 test "every codec and encoding gives the same values" {
     var diag: Diagnostic = .{};
-    const first = try readAll(testing.allocator, fixtures[0], 1, &diag);
-    for (fixtures) |data| for ([_]usize{ 1, 3 }) |threads| try testing.expectEqual(first, try readAll(testing.allocator, data, threads, &diag));
+    const first = try readAll(testing.allocator, fixtures[0], 1, false, &diag);
+    for (fixtures) |data| for ([_]usize{ 1, 3 }) |threads| for ([_]bool{ false, true }) |together| {
+        try testing.expectEqual(first, try readAll(testing.allocator, data, threads, together, &diag));
+    };
 }
 
 test "damaged Parquet files do not crash" {
@@ -1686,23 +1883,23 @@ test "damaged Parquet files do not crash" {
             const from = if (round % 2 == 0) 0 else data.len - 8 - std.mem.readInt(u32, data[data.len - 8 ..][0..4], .little);
             for (0..r.intRangeAtMost(usize, 1, 3)) |_| copy[r.intRangeLessThan(usize, from, data.len)] = r.int(u8);
             var diag: Diagnostic = .{};
-            _ = readAll(testing.allocator, copy, 1, &diag) catch |e| switch (e) {
+            _ = readAll(testing.allocator, copy, 1, round % 4 < 2, &diag) catch |e| switch (e) {
                 error.Sql, error.OutOfMemory => continue,
             };
         }
         for ([_]usize{ 0, 4, 11, 12, data.len / 2, data.len - 1 }) |n| {
             var diag: Diagnostic = .{};
-            try testing.expectError(error.Sql, readAll(testing.allocator, data[0..n], 1, &diag));
+            try testing.expectError(error.Sql, readAll(testing.allocator, data[0..n], 1, true, &diag));
         }
     }
 }
 
 test "running out of memory while reading a Parquet file leaks nothing" {
     const Case = struct {
-        fn once(gpa: Allocator, data: []const u8) !void {
+        fn once(gpa: Allocator, data: []const u8, together: bool) !void {
             var diag: Diagnostic = .{};
-            _ = try readAll(gpa, data, 1, &diag);
+            _ = try readAll(gpa, data, 1, together, &diag);
         }
     };
-    for (fixtures[0..2]) |data| try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{data});
+    for (fixtures[0..2]) |data| for ([_]bool{ false, true }) |together| try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{ data, together });
 }

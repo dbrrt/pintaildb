@@ -24,7 +24,7 @@ pub const Recycler = struct {
 
     const max_kept = 256 << 20;
     /// With the real sizes of the blocks.
-    const List = struct { free: [32][]u8 = undefined, count: usize = 0 };
+    const List = struct { free: [128][]u8 = undefined, count: usize = 0 };
 
     pub fn deinit(r: *Recycler) void {
         for (&r.lists) |*list| {

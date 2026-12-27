@@ -117,11 +117,23 @@ def main():
                 bad = next((n for n, (x, y) in enumerate(zip(mine, theirs)) if x != y), min(len(mine), len(theirs)))
                 return f"{how}\n  {query}\n  row {bad} of {len(theirs)}: {mine[bad:bad + 1]} for {theirs[bad:bad + 1]}"
 
+    def unused():
+        """The range of a column is not that of its dictionary, if no row has the ends of that."""
+        path = pathlib.Path(folder, "unused.parquet")
+        pq.write_table(pa.table({"n": pa.array([-50, 3, 7, 900] + [3, 7] * 2000, pa.int64())}), path, compression="NONE", write_statistics=False)
+        # Nobody writes this, so the first eight positions, of 2 bits, change from 0 1 2 3 to 1 1 2 2.
+        data = path.read_bytes()
+        assert data.count(b"\xe4\x99") == 1
+        path.write_bytes(data.replace(b"\xe4\x99", b"\xa5\x99"))
+        out = subprocess.run([a.binary, "-c", f"SELECT min(n), max(n), count(n) FROM '{path}'"], capture_output=True, text=True, timeout=60).stdout.split()[-1:]
+        if out != ["3,7,4004"]:
+            return f"a dictionary with numbers that no row has: {out} for 3,7,4004"
+
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(6) as pool:
-        wrong = [w for w in pool.map(check, range(a.files)) if w]
+        wrong = [w for w in [unused(), *pool.map(check, range(a.files))] if w]
     for w in wrong[:5]:
         print("WRONG:", w)
-    print(f"{a.files - len(wrong)} of {a.files} files are equal")
+    print(f"{a.files + 1 - len(wrong)} of {a.files + 1} files are equal")
     sys.exit(bool(wrong))
 
 

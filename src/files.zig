@@ -6,6 +6,7 @@ const csv = @import("csv.zig");
 const json = @import("json.zig");
 const plan = @import("plan.zig");
 const table = @import("table.zig");
+const storage = @import("store.zig");
 const parquet = @import("parquet.zig");
 const arrow = @import("arrow.zig");
 const functions = @import("function.zig");
@@ -681,8 +682,63 @@ fn openParquet(e: *Engine, item: *const sql.From, paths: []const []const u8, ext
     return .{ .item = item, .where = where, .table = result, .parquet = files };
 }
 
-/// Drops groups of rows for which a condition cannot be true, by the ranges in the footer.
-fn leaveOut(e: *Engine, f: *parquet.File, alias: []const u8, where: *const Expr) Error!void {
+/// The groups of a stored table that a query needs.
+const Groups = struct {
+    view: *const table.Table,
+    first: usize,
+    end: usize,
+
+    fn find(g: *const Groups, name: []const u8) ?u32 {
+        for (g.view.columns, 0..) |c, i| if (same(c.name, name)) return switch (c.type.kind) {
+            .bigint, .decimal, .date, .timestamp, .time => @intCast(i),
+            else => null,
+        };
+        return null;
+    }
+
+    fn typeOf(g: *const Groups, i: u32) Type {
+        return g.view.columns[i].type;
+    }
+
+    /// Drops groups at both ends. Those between them stay, so that what is left is one piece.
+    fn keep(g: *Groups, i: u32, min: ?i64, max: ?i64) void {
+        const saved = &g.view.columns[i].saved;
+        while (g.first < g.end and isOutside(saved.rangeOf(g.view.rows, g.first), min, max)) g.first += 1;
+        while (g.first < g.end and isOutside(saved.rangeOf(g.view.rows, g.end - 1), min, max)) g.end -= 1;
+    }
+
+    fn isOutside(range: ?[2]i64, min: ?i64, max: ?i64) bool {
+        const r = range orelse return false;
+        return (min != null and r[1] < min.?) or (max != null and r[0] > max.?);
+    }
+};
+
+/// The part of a stored table, as `viewOf` gives it, outside of which a condition is never true.
+pub fn narrow(e: *Engine, view: *const table.Table, alias: []const u8, where: *const Expr) Error!*const table.Table {
+    const size = storage.group_rows;
+    if (view.rows <= size) return view;
+    // What a query has made knows nothing of its groups.
+    for (view.columns) |c| {
+        if (c.saved.segments.items.len > 0) break;
+    } else return view;
+    const all = (view.rows + size - 1) / size;
+    var groups: Groups = .{ .view = view, .first = 0, .end = all };
+    try leaveOut(e, &groups, alias, where);
+    if (groups.end - groups.first == all) return view;
+    const first = groups.first * size;
+    const rows = @min(groups.end * size, view.rows) -| first;
+    const part = try e.arena.create(table.Table);
+    part.* = view.*;
+    part.rows = rows;
+    part.columns = try e.arena.dupe(table.Column, view.columns);
+    for (part.columns) |*c| {
+        if (c.base == null) c.cut(if (rows == 0) 0 else first, rows, view.rows) else c.window = .{ .first = first, .all = view.rows };
+    }
+    return part;
+}
+
+/// Drops groups of rows for which a condition cannot be true, by their ranges.
+fn leaveOut(e: *Engine, f: anytype, alias: []const u8, where: *const Expr) Error!void {
     switch (where.*) {
         .binary => |x| {
             if (x.op == .@"and") {
@@ -699,12 +755,12 @@ fn leaveOut(e: *Engine, f: *parquet.File, alias: []const u8, where: *const Expr)
             }
             const low = x.op == .eq or (x.op == .gt or x.op == .ge) != swapped;
             const high = x.op == .eq or (x.op == .lt or x.op == .le) != swapped;
-            const v = try limitOf(e, other, f.leaves[leaf].type) orelse return;
+            const v = try limitOf(e, other, f.typeOf(leaf)) orelse return;
             f.keep(leaf, if (low) v[0] else null, if (high) v[1] else null);
         },
         .between => |x| {
             const leaf = leafOf(f, alias, x.value) orelse return;
-            const t = f.leaves[leaf].type;
+            const t = f.typeOf(leaf);
             if (try limitOf(e, x.low, t)) |v| f.keep(leaf, v[0], null);
             if (try limitOf(e, x.high, t)) |v| f.keep(leaf, null, v[1]);
         },
@@ -712,7 +768,7 @@ fn leaveOut(e: *Engine, f: *parquet.File, alias: []const u8, where: *const Expr)
     }
 }
 
-fn leafOf(f: *const parquet.File, alias: []const u8, e: *const Expr) ?u32 {
+fn leafOf(f: anytype, alias: []const u8, e: *const Expr) ?u32 {
     if (e.* != .column) return null;
     if (e.column.table) |t| if (!same(t, alias)) return null;
     return f.find(e.column.name);

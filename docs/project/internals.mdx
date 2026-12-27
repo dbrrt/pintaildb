@@ -52,7 +52,7 @@ A quoted field can hold line breaks. When the first one appears, the load starts
 
 ## Parquet files
 
-Opening a file reads only its footer. A column is decoded when a query first needs it, on all threads. The footer also says how large the values are, so that they can go straight into a column of the right width. If it is wrong, the column is read again without that help.
+Opening a file reads only its footer. All columns that a query names are decoded together: a thread takes one part of a column after the other, and does not wait for the rest. Parts whose values, by the ranges in the footer, cannot fulfil a condition are not read at all. The footer also says how large the values are, so that they can go straight into a column of the right width. If it is wrong, the column is read again without that help.
 
 The standard library can decompress zstd and gzip too, but needs a large buffer for the first, and stops the program on some damaged input. So these have decoders here, which check everything they read.
 
@@ -61,6 +61,8 @@ The standard library can decompress zstd and gzip too, but needs a large buffer 
 A file consists of blocks of 4 KiB. The first two hold the same header, which leads to the catalog: the tables, their columns, and where the segments of each column are. A segment has the values of up to 131,072 rows, or some strings. If all values are equal, the catalog has the value and there is no segment.
 
 Values are packed in blocks of 1024. A block has its smallest value and the distance of each value from it, all with the same number of bits. If the distances from one value to the next need fewer bits, as in a sorted column, the block has those instead. The value behind a `NULL` is that of the row before, which takes no space.
+
+The catalog has the range of each segment. If a condition compares a column with a constant, a query starts at the first segment that can fulfil it, and ends at the last. In a table sorted by date, a query for one year reads only that year. Once such queries have read as much of a column as it has, it is read as a whole, and stays in memory.
 
 Nothing that the header leads to is ever overwritten. A statement writes the segments that it changed to free blocks, then a new catalog, and waits until both are on the disk. Then it writes the headers, one after the other. A crash leaves the old header or the new one, and each leads to complete data. If a statement fails, the tables are read again from what the file has.
 

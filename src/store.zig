@@ -28,7 +28,7 @@ const version = 4;
 const oldest = 2;
 const block_size = 4096;
 /// A multiple of 64, so that a segment starts with a whole word of `valid`.
-const group_rows = 1 << 17;
+pub const group_rows = 1 << 17;
 /// A segment of strings ends when it has this many strings, or bytes.
 const text_count = 1 << 16;
 const text_bytes = 1 << 20;
@@ -78,6 +78,16 @@ pub const Saved = struct {
     texts: std.ArrayList(TextSegment) = .empty,
     /// Whether the strings may repeat, for a column that is not loaded.
     plain: bool = false,
+    /// How many segments queries have read that needed only some of them.
+    partly: usize = 0,
+
+    /// Between which values those of a group are, in a table with so many rows, or null if that is
+    /// not known, such as after rows were added to it.
+    pub fn rangeOf(s: *const Saved, rows: usize, group: usize) ?[2]i64 {
+        if (group >= s.segments.items.len) return null;
+        const x = s.segments.items[group];
+        return if (x.rows != rowsIn(rows, group)) null else .{ x.min, x.max };
+    }
 
     pub fn deinit(s: *Saved, gpa: Allocator) void {
         s.segments.deinit(gpa);
@@ -521,6 +531,40 @@ pub const Store = struct {
         } else if (strings > std.math.maxInt(i32) or (rows > 0 and (c.min < 0 or c.max >= @max(strings, 1)))) return error.Damaged;
     }
 
+    /// Reads the values of some rows, which begin and end with a group. Not for strings.
+    pub fn loadPart(s: *Store, arena: Allocator, c: *const Column, first: usize, rows: usize, pool: *Pool, diag: *Diagnostic) Error!struct { values: table.Values, valid: ?[]u64, min: i64, max: i64 } {
+        const segments = c.saved.segments.items[first / group_rows ..][0..groupsOf(rows)];
+        var min: i64 = std.math.maxInt(i64);
+        var max: i64 = std.math.minInt(i64);
+        var nulls = false;
+        const jobs = try arena.alloc(Loader.Job, segments.len);
+        for (jobs, segments, 0..) |*j, x, i| {
+            j.* = .{ .values = .{ .segment = x, .first = i * group_rows } };
+            min = @min(min, x.min);
+            max = @max(max, x.max);
+            nulls = nulls or x.nulls;
+        }
+        const values: table.Values = try .alloc(arena, rows, min, max);
+        const valid: ?[]u64 = if (nulls) try arena.alloc(u64, table.bitWords(rows)) else null;
+        try s.runLoaders(arena, c, jobs, values, valid, pool, diag);
+        return .{ .values = values, .valid = valid, .min = min, .max = max };
+    }
+
+    fn runLoaders(s: *Store, arena: Allocator, c: *const Column, jobs: []const Loader.Job, values: table.Values, valid: ?[]u64, pool: *Pool, diag: *Diagnostic) Error!void {
+        var next: std.atomic.Value(usize) = .init(0);
+        const loaders = try arena.alloc(Loader, @max(1, @min(jobs.len, pool.size())));
+        @memset(loaders, .{ .store = s, .jobs = jobs, .next = &next, .values = values, .valid = valid });
+        defer for (loaders) |*x| {
+            x.buffer.deinit(s.gpa);
+            x.lengths.deinit(s.gpa);
+        };
+        pool.parallel(Loader, loaders, Loader.run);
+        for (loaders) |x| if (x.err) |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => diag.fail("the database {s} is damaged: the column {s} cannot be read", .{ s.path, c.name }),
+        };
+    }
+
     /// Reads the values of a column. If this fails, the column stays as it was.
     pub fn load(s: *Store, c: *Column, rows: usize, pool: *Pool, diag: *Diagnostic) Error!void {
         const gpa = s.gpa;
@@ -554,18 +598,7 @@ pub const Store = struct {
             j.* = .{ .texts = .{ .segment = x, .piece = piece, .to = all[at..][0..x.count] } };
             at += x.count;
         }
-        var next: std.atomic.Value(usize) = .init(0);
-        const loaders = try arena.alloc(Loader, @max(1, @min(jobs.len, pool.size())));
-        @memset(loaders, .{ .store = s, .jobs = jobs, .next = &next, .values = values, .valid = valid });
-        defer for (loaders) |*x| {
-            x.buffer.deinit(gpa);
-            x.lengths.deinit(gpa);
-        };
-        pool.parallel(Loader, loaders, Loader.run);
-        for (loaders) |x| if (x.err) |e| return switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => diag.fail("the database {s} is damaged: the column {s} cannot be read", .{ s.path, c.name }),
-        };
+        try s.runLoaders(arena, c, jobs, values, valid, pool, diag);
 
         // Without any strings, no row can have one.
         if (c.type.kind == .varchar and count == 0) for (0..rows) |i| if (valid == null or table.getBit(valid.?, i))
@@ -1003,6 +1036,49 @@ const Place = struct {
         try testing.expect(before.len > 20);
     }
 };
+
+test "a query that needs only some groups of a table" {
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    const gpa = testing.allocator;
+    gpa.free(try p.run(gpa, 4, "CREATE TABLE t AS SELECT i::BIGINT AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE i // 1000 END AS n, (i * 37 % 1000)::VARCHAR AS s, i / 4.0 AS m, i * 0.5e0 AS f, DATE '2020-01-01' + (i / 5000)::INTEGER AS d FROM range(700000) r(i)"));
+    // The first of each pair can leave out groups, the second one says the same and cannot.
+    const pairs = [_][2][]const u8{
+        .{ "id >= 262144 AND id < 393216", "id + 0 >= 262144 AND id + 0 < 393216" },
+        .{ "id > 650000", "id + 0 > 650000" },
+        .{ "id = 131072", "id + 0 = 131072" },
+        .{ "131071 >= id", "131071 >= id + 0" },
+        .{ "id > 900000", "id + 0 > 900000" },
+        .{ "n BETWEEN 300 AND 310", "n + 0 BETWEEN 300 AND 310" },
+        .{ "m < 5.255", "m + 0 < 5.255" },
+        .{ "d >= DATE '2020-04-20' AND s > '5'", "d + 0 >= DATE '2020-04-20' AND s > '5'" },
+        .{ "id < 5 OR id > 699990", "id + 0 < 5 OR id + 0 > 699990" },
+    };
+    const changes = [_][]const u8{
+        "",
+        // The last group gets more rows, with values that its range in the file does not have.
+        "INSERT INTO t SELECT i, i, 'new', i, i, DATE '2021-01-01' FROM range(-3, 3) r(i);",
+        "UPDATE t SET id = 1000000 WHERE id = 5; UPDATE t SET n = 305 WHERE id = 600000;",
+        "DELETE FROM t WHERE id BETWEEN 100000 AND 300000;",
+        "ALTER TABLE t ADD COLUMN extra BIGINT;",
+    };
+    for (changes) |change| for ([_]bool{ false, true }) |all_loaded| {
+        var texts: [2][]u8 = undefined;
+        for (&texts, 0..) |*text, k| {
+            var script: std.ArrayList(u8) = .empty;
+            defer script.deinit(gpa);
+            try script.appendSlice(gpa, "BEGIN;");
+            if (all_loaded) try script.appendSlice(gpa, "SELECT count(n), count(s), sum(id), sum(m), sum(f), max(d) FROM t;");
+            try script.appendSlice(gpa, change);
+            for (pairs) |pair| try script.print(gpa, "SELECT count(*), count(n), sum(id), sum(n), min(s), max(s), count(DISTINCT s), sum(m), sum(f), min(d), max(d) FROM t WHERE {0s}; SELECT min(id), max(id), min(n), max(n) FROM t WHERE {0s}; SELECT * FROM t WHERE {0s} ORDER BY id, n LIMIT 3; WITH c AS (SELECT * FROM t WHERE {0s}) SELECT count(*), min(id) FROM c WHERE id > 131080; SELECT count(*), sum(other) FROM (SELECT id AS other FROM t) a LEFT JOIN t ON other = id + 1 WHERE {0s};", .{pair[k]});
+            try script.appendSlice(gpa, "ROLLBACK");
+            text.* = try p.run(gpa, 3, script.items);
+        }
+        defer for (texts) |text| gpa.free(text);
+        try testing.expectEqualStrings(texts[1], texts[0]);
+        try testing.expect(texts[0].len > 1000);
+    };
+}
 
 test "a database has the same content after it was closed" {
     var p: Place = .{ .dir = testing.tmpDir(.{}) };

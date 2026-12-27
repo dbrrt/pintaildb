@@ -18,6 +18,7 @@ const boxed = @import("boxed.zig");
 const functions = @import("function.zig");
 const nesting = @import("list.zig");
 const zoning = @import("zone.zig");
+const storage = @import("store.zig");
 const unicode = @import("unicode.zig");
 const aggregation = @import("aggregate.zig");
 const regex = @import("regex.zig");
@@ -868,7 +869,35 @@ pub const Engine = struct {
             one.* = .{ .name = "", .columns = &.{}, .rows = 1 };
             _ = try b.addRelation(.{ .name = "", .table = one, .kind = .inner });
         }
+        for (0..b.relations.items.len) |i| try e.fetchMany(b, i, q);
         return b;
+    }
+
+    /// Reads the columns of a Parquet file that a query names. It could read each when it gets
+    /// there, but all at once is faster.
+    fn fetchMany(e: *Engine, b: *const Block, relation: usize, q: *const sql.Select) Error!void {
+        const t = b.relations.items[relation].table;
+        const file = for (t.columns) |c| {
+            const base = c.base orelse continue;
+            if (base.parquet) |p| break if (p.files.len == 0) p.file else return;
+        } else return;
+        var used: References = .{ .block = b, .of = relation, .columns = try e.arena.alloc(bool, t.columns.len) };
+        @memset(used.columns, false);
+        try used.query(q);
+        for (b.on.items) |x| try used.visit(x);
+        var columns: std.ArrayList(*table.Column) = .empty;
+        var leaves: std.ArrayList(u32) = .empty;
+        for (t.columns, used.columns) |c, wanted| {
+            const base = if (wanted) c.base orelse continue else continue;
+            const p = base.parquet orelse continue;
+            if (p.file != file or p.files.len > 0 or !file.canRead(p.leaf)) continue;
+            try columns.append(e.arena, base);
+            try leaves.append(e.arena, p.leaf);
+        }
+        if (columns.items.len < 2) return;
+        const since = e.start();
+        try file.loadMany(columns.items, leaves.items, e.pool);
+        e.note(since, "read {d} rows of {d} columns from {s}", .{ t.rows, columns.items.len, file.path });
     }
 
     fn lookup(e: *Engine, name: []const u8, names: ?*const Names) Error!*const Table {
@@ -910,10 +939,31 @@ pub const Engine = struct {
     /// Reads a column of a view from its file, unless that was done before.
     fn fetch(e: *Engine, c: *table.Column, rows: usize) Error!void {
         const base = c.base orelse return;
+        if (c.window != null and rows == 0) {
+            if (c.type.kind == .varchar) c.strings = &Block.no_strings;
+            c.base = null;
+            return;
+        }
         if (base.saved.from) |store| {
             const since = e.start();
-            try store.load(base, rows, e.pool, e.diag);
-            e.note(since, "read {d} rows of the column {s} from {s}", .{ rows, base.name, store.path });
+            if (c.window) |w| {
+                const count = (rows + storage.group_rows - 1) / storage.group_rows;
+                // Before this has read as much as the whole column, that is read, and stays.
+                if (c.type.kind != .varchar and base.saved.partly + count <= base.saved.segments.items.len) {
+                    const part = try store.loadPart(e.arena, base, w.first, rows, e.pool, e.diag);
+                    base.saved.partly += count;
+                    e.note(since, "read {d} of {d} rows of the column {s} from {s}", .{ rows, w.all, base.name, store.path });
+                    c.values = part.values;
+                    c.valid = part.valid;
+                    c.min = part.min;
+                    c.max = part.max;
+                    c.base = null;
+                    return;
+                }
+            }
+            const all = if (c.window) |w| w.all else rows;
+            try store.load(base, all, e.pool, e.diag);
+            e.note(since, "read {d} rows of the column {s} from {s}", .{ all, base.name, store.path });
         }
         if (base.parquet) |p| {
             const since = e.start();
@@ -924,6 +974,7 @@ pub const Engine = struct {
         c.valid = base.valid;
         c.min = base.min;
         c.max = base.max;
+        if (c.window) |w| c.cut(w.first, rows, w.all);
         if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
         c.base = null;
     }
@@ -1519,7 +1570,18 @@ pub const Block = struct {
     fn addFrom(b: *Block, item: *const sql.From) Error!void {
         const e = b.e;
         switch (item.*) {
-            .table => |t| _ = try b.addRelation(.{ .name = t.alias, .table = try e.rename(try e.lookup(t.name, b.names), t.columns), .kind = .inner }),
+            .table => |t| {
+                var from = try e.lookup(t.name, b.names);
+                var scope = b.names;
+                // Only a stored table has the groups that its columns say.
+                const stored_ = while (scope) |s| : (scope = s.outer) {
+                    if (std.ascii.eqlIgnoreCase(s.name, t.name)) break false;
+                } else true;
+                if (b.where) |w| if (stored_ and t.columns.len == 0) {
+                    from = try files.narrow(e, from, t.alias, w);
+                };
+                _ = try b.addRelation(.{ .name = t.alias, .table = try e.rename(from, t.columns), .kind = .inner });
+            },
             .file => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try files.read(e, item, b.where), x.columns), .kind = .inner }),
             .query => |q| {
                 const lateral = q.select.unnests and hasColumns(q.select.items[0].expr.expr);
@@ -5849,17 +5911,21 @@ pub const Block = struct {
 const References = struct {
     block: *const Block,
     set: Set = 0,
-    /// Which columns of the first relation, if someone asks.
+    /// Which columns of relation `of`, if someone asks.
     columns: []bool = &.{},
+    of: usize = 0,
 
     fn visit(f: *References, e: *const Expr) Error!void {
         switch (e.*) {
-            .place => |p| f.set |= single(p.relation),
+            .place => |p| {
+                f.set |= single(p.relation);
+                if (p.relation == f.of and f.columns.len > 0) f.columns[p.column] = true;
+            },
             .column => |c| for (f.block.relations.items, 0..) |r, i| {
                 const of = if (c.table == null or std.ascii.eqlIgnoreCase(c.table.?, r.name)) c.name else c.table.?;
                 if (r.table.find(of)) |k| {
                     f.set |= single(i);
-                    if (i == 0 and f.columns.len > 0) f.columns[k] = true;
+                    if (i == f.of and f.columns.len > 0) f.columns[k] = true;
                 }
             },
             .exists, .scalar => |q| try f.query(q),
