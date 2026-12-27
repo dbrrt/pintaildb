@@ -260,17 +260,25 @@ zig build run -Doptimize=ReleaseFast -- -c "
           <p>Each statement is written completely or not at all.</p>
         </article>
       </div>
-      <p class="note">It is version 0.0.1. It reads Parquet files, but does not write them. There are no transactions yet, and the columns that a query reads have to fit in memory. <a href="docs/reference/limits/">All limits</a></p>
+      <ul class="limits">
+        <li>Version 0.0.1</li>
+        <li>Reads Parquet, does not write it</li>
+        <li>No transactions yet</li>
+        <li>Query columns must fit in memory</li>
+        <li><a href="docs/reference/limits/">All limits</a></li>
+      </ul>
     </div>
   </section>
 
   <section class="wrap close" aria-labelledby="close-title">
-    <h2 id="close-title">Run a first query</h2>
-    <p class="sub">Open the playground, or build it from the repository.</p>
-    <p class="actions">
-      <a class="button" href="play/">Open the playground</a>
-      <a class="button ghost" href="#try">Build it locally</a>
-    </p>
+    <div class="close-card">
+      <h2 id="close-title">Run a first query</h2>
+      <p class="sub">Open the playground, or build it from the repository.</p>
+      <p class="actions">
+        <a class="button" href="play/">Open the playground</a>
+        <a class="button ghost" href="#try">Build it locally</a>
+      </p>
+    </div>
   </section>
 </main>
 
@@ -281,13 +289,19 @@ zig build run -Doptimize=ReleaseFast -- -c "
       <p>Analytical SQL in pure Zig. Version 0.0.1.</p>
     </div>
     <nav aria-label="Footer">
-      <a href="docs/">Docs</a>
-      <a href="play/">Playground</a>
-      <a href="docs/project/benchmark/">Benchmark</a>
-      <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
-      <a href="https://github.com/dbrrt/scaupdb/issues">Issues</a>
+      <div class="foot-col">
+        <p>Product</p>
+        <a href="docs/">Docs</a>
+        <a href="play/">Playground</a>
+        <a href="docs/project/benchmark/">Benchmark</a>
+      </div>
+      <div class="foot-col">
+        <p>Project</p>
+        <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
+        <a href="https://github.com/dbrrt/scaupdb/issues">Issues</a>
+      </div>
     </nav>
-    <p>Tried it? <a href="https://github.com/dbrrt/scaupdb/issues">Tell us what broke, or what was slow.</a></p>
+    <p class="foot-ask">Tried it? <a href="https://github.com/dbrrt/scaupdb/issues">Tell us what broke, or what was slow.</a></p>
   </div>
 </footer>
 <script src="bento.js"></script>
