@@ -2029,7 +2029,7 @@ pub const Block = struct {
             .string => |text| return b.textNode(text),
             .interval => |x| return b.boxedNode(.{ .kind = .varchar, .form = .interval }, &boxed.putInterval(boxed.make(x.months, x.days, x.micros) orelse return b.fail("an interval is out of range", .{}))),
             .aggregate => return b.fail("an aggregate is not allowed here", .{}),
-            .columns => return b.fail("COLUMNS is only supported in the SELECT list yet", .{}),
+            .columns => return b.fail("COLUMNS is only supported in the SELECT list, WHERE, GROUP BY, HAVING, QUALIFY and ORDER BY yet", .{}),
             .window => |x| return b.windowFunction(x),
             .binary => |x| return b.bindBinary(x.op, x.left, x.right),
             .not => |x| return b.negate(try b.condition(x)),
@@ -3137,6 +3137,7 @@ pub const Block = struct {
         if (sql.isUnnest(&.{ .call = .{ .name = name, .args = args } })) return b.e.diag.failAt(name, "unnest is only supported in the SELECT list and in FROM", .{});
         if (try b.nested(name, args)) |node| return node;
         if (args.len == 0 and is(name, "random")) return b.randomNumbers();
+        if (args.len == 1 and is(name, "repeatable")) return b.repeatableNumbers(try b.value(args[0]));
         if (args.len == 0 and (is(name, "uuid") or is(name, "gen_random_uuid"))) return b.runFunction(&functions.random_uuid, &.{ try b.randomNumbers(), try b.randomNumbers() });
         if (args.len == 1 and is(name, "age")) return b.runFunction(&functions.list[functions.find(name, 2, 0).?], &.{ try b.time((try b.nowNamed("current_date")).?, .to_timestamp), try b.time(try b.value(args[0]), .to_timestamp) });
         if (name.ptr == sql.default_value.ptr) return b.fail("DEFAULT is only a value of its own, in the VALUES of INSERT", .{});
@@ -3237,7 +3238,6 @@ pub const Block = struct {
             const length: ?i64 = if (args.len == 3) b.constantOf(try b.value(args[2])) else std.math.maxInt(i32);
             const n = b.at(arg);
             if (n.type.kind != .varchar or start == null or length == null) return b.fail("substring needs a string and constant positions", .{});
-            if (length.? < 0) return b.fail("substring with a negative length is not supported yet", .{});
             return b.change(arg, .{ .substring = .{ .start = start.?, .length = length.? } });
         }
         if (is(name, "concat")) {
@@ -3624,6 +3624,19 @@ pub const Block = struct {
         b.e.io.random(&seed);
         var random: std.Random.DefaultPrng = .init(std.mem.readInt(u64, &seed, .little));
         for (values) |*v| v.* = @bitCast(random.random().float(f64));
+        return b.attachColumn(.{ .name = "", .type = .{ .kind = .double }, .values = .{ .w64 = values } });
+    }
+
+    /// The same numbers for the same seed, from the position of each row.
+    fn repeatableNumbers(b: *Block, seed: NodeIndex) Error!NodeIndex {
+        const n = b.constantOf(seed) orelse return b.fail("REPEATABLE needs a constant seed", .{});
+        const settled = try b.fixRows();
+        const values = try b.e.arena.alloc(i64, settled.rows);
+        const ids = settled.ids[0];
+        for (values, ids[0..settled.rows]) |*v, id| {
+            var random: std.Random.DefaultPrng = .init(@as(u64, @bitCast(n)) *% 0x9e3779b97f4a7c15 +% id);
+            v.* = @bitCast(random.random().float(f64));
+        }
         return b.attachColumn(.{ .name = "", .type = .{ .kind = .double }, .values = .{ .w64 = values } });
     }
 
@@ -6218,8 +6231,19 @@ fn like(text: []const u8, pattern: []const u8) bool {
 
 /// Some characters. `start` can lie before the text, and the length counts from there.
 fn substring(text: []const u8, start: i64, length: i64) []const u8 {
-    const from = skip(text, start);
-    return text[from .. from + skip(text[from..], if (start < 0) length +| start else length)];
+    var from_at = start;
+    var n = length;
+    if (n < 0) {
+        from_at +|= n;
+        n = -n;
+    }
+    if (from_at < 0) {
+        n +|= from_at;
+        from_at = 0;
+    }
+    if (n <= 0) return text[0..0];
+    const from = skip(text, from_at);
+    return text[from .. from + skip(text[from..], n)];
 }
 
 /// How many bytes the first characters take.
@@ -6394,10 +6418,71 @@ fn eachColumn(block: *Block, x: @FieldType(sql.SelectItem, "each"), items: *std.
             name = r.to;
         };
         var fill: Filler = .{ .arena = arena, .name = null, .by = column };
-        const simple = x.expr.* == .columns;
+        const simple = std.meta.activeTag(x.expr.*) == .columns;
         try items.append(arena, .{ .expr = .{ .expr = if (simple) column else try fill.copy(*const Expr, x.expr), .name = x.name orelse name, .named = x.name != null } });
     }
     if (items.items.len == before and !star.optional) return e.diag.fail("no column is left", .{});
+}
+
+fn hasStar(e: *const Expr) bool {
+    var finder: struct {
+        found: bool = false,
+        fn visit(s: *@This(), x: *const Expr) Error!void {
+            if (std.meta.activeTag(x.*) == .columns) s.found = true else try walk(x, s, visit);
+        }
+    } = .{};
+    finder.visit(e) catch {};
+    return finder.found;
+}
+
+fn starOf(e: *const Expr) ?*const sql.SelectItem.Star {
+    const Finder = struct {
+        star: ?*const sql.SelectItem.Star = null,
+        fn visit(s: *@This(), x: *const Expr) Error!void {
+            if (x.* == .columns) s.star = x.columns else try walk(x, s, visit);
+        }
+    };
+    var finder: Finder = .{};
+    finder.visit(e) catch {};
+    return finder.star;
+}
+
+/// COLUMNS in a condition becomes the same condition for each column, joined by AND.
+fn expandStar(block: *Block, e: *const Expr) Error!*const Expr {
+    const star = starOf(e) orelse return e;
+    var items: std.ArrayList(sql.SelectItem) = .empty;
+    try eachColumn(block, .{ .expr = e, .star = star.* }, &items);
+    var all: ?*const Expr = null;
+    for (items.items) |item| all = if (all) |before| try operation(block.e.arena, .@"and", before, item.expr.expr) else item.expr.expr;
+    return all orelse e;
+}
+
+fn expandStarList(block: *Block, keys: []const *const Expr) Error![]const *const Expr {
+    var out: std.ArrayList(*const Expr) = .empty;
+    for (keys) |key| {
+        if (starOf(key)) |star| {
+            var items: std.ArrayList(sql.SelectItem) = .empty;
+            try eachColumn(block, .{ .expr = key, .star = star.* }, &items);
+            for (items.items) |item| try out.append(block.e.arena, item.expr.expr);
+        } else try out.append(block.e.arena, key);
+    }
+    return out.items;
+}
+
+fn expandStarOrder(block: *Block, keys: []const sql.OrderItem) Error![]const sql.OrderItem {
+    var out: std.ArrayList(sql.OrderItem) = .empty;
+    for (keys) |key| {
+        if (starOf(key.expr)) |star| {
+            var items: std.ArrayList(sql.SelectItem) = .empty;
+            try eachColumn(block, .{ .expr = key.expr, .star = star.* }, &items);
+            for (items.items) |item| {
+                var one = key;
+                one.expr = item.expr.expr;
+                try out.append(block.e.arena, one);
+            }
+        } else try out.append(block.e.arena, key);
+    }
+    return out.items;
 }
 
 /// Copies an expression with something in the place of a name, or of COLUMNS. Subqueries stay.
@@ -6410,7 +6495,7 @@ const Filler = struct {
         if (T == *const Expr) {
             if (f.name) |name| {
                 if (v.* == .column and v.column.table == null and std.ascii.eqlIgnoreCase(v.column.name, name)) return f.by;
-            } else if (v.* == .columns) return f.by;
+            } else if (std.meta.activeTag(v.*) == .columns) return f.by;
         }
         switch (@typeInfo(T)) {
             .pointer => |p| {
@@ -6639,7 +6724,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
     if (q.where) |w| {
         if (hasWindow(w)) return e.diag.fail("a window function is not allowed in WHERE", .{});
         if (hasAggregate(w)) return e.diag.fail("an aggregate is not allowed in WHERE", .{});
-        try block.addWhere(w);
+        try block.addWhere(try expandStar(block, w));
     }
 
     // `*` becomes the columns it stands for.
@@ -6661,10 +6746,33 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
         all.* = q.*;
         all.group_by = keys.items;
         q = all;
+    } else if (q.group_by.len > 0) {
+        const all = try arena.create(sql.Select);
+        all.* = q.*;
+        all.group_by = try expandStarList(block, q.group_by);
+        q = all;
+    }
+    if (q.having) |h| {
+        const all = try arena.create(sql.Select);
+        all.* = q.*;
+        all.having = try expandStar(block, h);
+        q = all;
+    }
+    if (q.qualify) |x| {
+        const all = try arena.create(sql.Select);
+        all.* = q.*;
+        all.qualify = try expandStar(block, x);
+        q = all;
     }
 
     // ORDER BY can name a column of the result, count it, or be an expression.
     const visible = items.items.len;
+    if (q.order_by.len > 0) {
+        const all = try arena.create(sql.Select);
+        all.* = q.*;
+        all.order_by = try expandStarOrder(block, q.order_by);
+        q = all;
+    }
     if (q.order_by.len == 1 and q.order_by[0].all) {
         const keys = try arena.alloc(sql.OrderItem, visible);
         for (keys, 1..) |*k, n| {

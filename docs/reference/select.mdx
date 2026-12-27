@@ -33,7 +33,9 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 | `max(COLUMNS('^s'))` | The expression once for each column whose name matches the regular expression |
 | `COLUMNS(* EXCLUDE (day)) + 1`, `COLUMNS(lambda c: c LIKE 's%')` | The same, with other ways to choose the columns |
 
-`SELECT DISTINCT` drops repeated rows. `SELECT DISTINCT ON (city) city, day, sold ... ORDER BY sold DESC` keeps the first row of each city in that order.
+`COLUMNS` can also stand in `WHERE`, `GROUP BY`, `HAVING`, `QUALIFY` and `ORDER BY`. In a condition it keeps a row only when every chosen column fulfils it: `WHERE COLUMNS(*) > 0`.
+
+`SELECT DISTINCT` drops repeated rows. `SELECT DISTINCT ON (city) city, day, sold ... ORDER BY sold DESC` keeps the first row of each city in that order. `QUALIFY` can follow it.
 
 ## FROM and joins
 
@@ -53,7 +55,7 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 | `(SELECT ...) AS x` | The result of a subquery |
 | `'sales.csv'` | The rows of a CSV file. scaupdb finds out the delimiter, the names and the types from its first 20,480 lines |
 | `read_csv('sales.txt', header = false, delim = ';')` | The same for any file, where you can say what you know. `all_varchar = true` reads everything as text |
-| `sales TABLESAMPLE bernoulli(10%)` | About a tenth of the rows, by chance. At the end of a query it is `USING SAMPLE 10%`, and `USING SAMPLE 10 ROWS` gives exactly so many |
+| `sales TABLESAMPLE bernoulli(10%)` | About a tenth of the rows, by chance. At the end of a query it is `USING SAMPLE 10%`, and `USING SAMPLE 10 ROWS` gives exactly so many. `REPEATABLE (1)` gives the same rows again |
 | `generate_series(DATE '2026-01-01', DATE '2026-02-01', INTERVAL 7 DAYS)` | Timestamps with the same distance |
 | `range(10)`, `range(2, 10, 3)` | Whole numbers up to the end, without it. `generate_series` includes the end |
 

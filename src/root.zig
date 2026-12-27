@@ -705,7 +705,7 @@ test "what is not supported is refused by name" {
     try expectQuery("SELECT sum(x) FROM t", "there is no column x");
     try expectQuery("SELECT count(*) FROM t WHERE n", "a condition is needed, but this is bigint");
     try expectQuery("SELECT count(*) FROM t ASOF JOIN t AS u ON true", "ASOF JOIN supports only = and one of >=, >, <= and <");
-    try expectQuery("SELECT count(*) FROM t WHERE COLUMNS(*) = 1", "COLUMNS is only supported in the SELECT list yet");
+    try expectQuery("SELECT n FROM t WHERE COLUMNS('^n$') = 1", "n\n1\n");
     try expectQuery("SELECT sum(n * 9223372036854775807) FROM t", "a value does not fit in 64 bits");
     // Also if everything is constant, and only if a row needs it.
     try expectQuery("SELECT regexp_matches('a', '(')", "regexp_matches: the regular expression has an error, or needs something that is not supported");

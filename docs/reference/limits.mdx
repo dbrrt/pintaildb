@@ -10,7 +10,7 @@ Each of these gives an error.
 
 | Area | Missing |
 | --- | --- |
-| Queries | `REPEATABLE` for samples, `COLUMNS` outside of the `SELECT` list, `DISTINCT ON` with `QUALIFY` |
+| Queries | `COLUMNS` in a join condition |
 | Joins | A join in parentheses on the right side of an outer join; `ASOF` and `POSITIONAL` joins of more than one table on each side; `LATERAL` for subqueries that give more than one row |
 | `PIVOT` | `ON` several columns, and `UNPIVOT` of expressions |
 | Subqueries | A correlated subquery with groups, or with a `LIMIT` above 1; `(a, b) IN (SELECT ...)` outside of `WHERE` or with `NOT`; `= ALL` and `<> ANY`; a correlated `IN` outside of `WHERE` if it can meet `NULL`; correlated subqueries in the `SELECT` list of a query with groups |

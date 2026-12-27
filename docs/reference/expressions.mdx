@@ -73,7 +73,7 @@ A string next to a date, a timestamp or a number is read as one: `day = '2026-01
 | `strftime(t, '%d.%m.%Y')` | Text by a pattern of `%Y %y %m %d %H %I %p %M %S %f %g %j %u %w %a %A %b %B %n %%`. `%-d` and the like have no leading zero |
 | <code>a \|\| b</code> | Both as one text. Numbers and dates are written as text. `NULL` if one of them is |
 | `concat(a, b, ...)` | The same, but `NULL` counts as nothing |
-| `substring(x, 1, 2)`, `substring(x FROM 1 FOR 2)` | Part of a string, counted in characters from 1, or from the end if the start is negative. `substr` is the same |
+| `substring(x, 1, 2)`, `substring(x FROM 1 FOR 2)` | Part of a string, counted in characters from 1, or from the end if the start is negative. A negative length takes that many characters before the start. `substr` is the same |
 | `left(x, 2)`, `right(x, 2)` | The first or last characters, or all but so many if the number is negative |
 | `replace(x, 'a', 'b')` | The string with every `a` replaced |
 | `trim(x)`, `ltrim(x)`, `rtrim(x)` | The string without spaces at both ends, the start or the end |

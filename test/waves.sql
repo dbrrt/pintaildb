@@ -421,12 +421,12 @@ $ {bin} -c "CREATE TABLE k (i INTEGER); EXPLAIN SELECT sum(i) FROM k WHERE i > 1
 -- 209 WITH RECURSIVE and FULL JOIN. Exit: TPC-DS Q95 and Q97 below DuckDB. 0.56 and 0.79, met
 -- 210 A gate. Exit: all suites on a quiet machine, and the results in the README. Open: on 2026-12-27 the correctness suites passed, but this Mac was not quiet
 -- # Queries
--- 211 COLUMNS outside the SELECT list
+-- 211 COLUMNS outside the SELECT list. met
 SELECT * FROM (SELECT 1 AS a, 2 AS b) WHERE COLUMNS(*) > 0
 SELECT * FROM (SELECT 1 AS a, 2 AS b) ORDER BY COLUMNS(*)
--- 212 DISTINCT ON with QUALIFY
+-- 212 DISTINCT ON with QUALIFY. met
 SELECT DISTINCT ON (a) a, row_number() OVER (ORDER BY b) AS n FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 1, 3) t QUALIFY n = 1
--- 213 REPEATABLE samples
+-- 213 REPEATABLE samples. met
 SELECT count(*) FROM (SELECT * FROM range(40) t(x) TABLESAMPLE bernoulli(50%) REPEATABLE (2) EXCEPT SELECT * FROM range(40) t(x) TABLESAMPLE bernoulli(50%) REPEATABLE (2))
 -- 214 A join on the right of an outer join
 SELECT * FROM range(2) a(x) LEFT JOIN (range(2) b(y) JOIN range(2) c(z) ON y = z) ON x = y ORDER BY ALL
@@ -442,7 +442,7 @@ PIVOT (SELECT 1 AS a, 'x' AS b, 3 AS v UNION ALL SELECT 1, 'y', 4) ON a, b USING
 SELECT * FROM (SELECT 1 AS id, 2 AS a) UNPIVOT (z FOR k IN (a + 1))
 -- 220 RIGHT or FULL JOIN after SEMI or ANTI JOIN
 SELECT * FROM (SELECT 1 AS a) t SEMI JOIN (SELECT 1 AS a) u ON t.a = u.a FULL JOIN (SELECT 2 AS a) v ON true
--- 221 substring with a negative length
+-- 221 substring with a negative length. met
 SELECT substring('abcd', 1, -1), substring('abcd', 2, -2)
 -- 222 USING after a FULL JOIN on the same column
 SELECT * FROM range(2) a(x) FULL JOIN range(2) b(x) USING (x) JOIN range(2) c(x) USING (x) ORDER BY ALL

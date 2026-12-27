@@ -44,8 +44,8 @@ pub const Expr = union(enum) {
     /// What `*` stands for. The parser does not make these.
     place: struct { relation: usize, column: usize },
     null,
-    /// The column that COLUMNS stands for at the moment.
-    columns,
+    /// The column that COLUMNS stands for at the moment, and which columns it finds.
+    columns: *const SelectItem.Star,
     boolean: bool,
     /// An integer literal has scale 0.
     number: struct { value: i64, scale: u8 },
@@ -1896,7 +1896,7 @@ pub const Parser = struct {
 
     /// DISTINCT ON: the first row of each group.
     fn onlyFirst(p: *Parser, q: *Select) Error!void {
-        if (q.qualify != null) return p.diag.fail("DISTINCT ON with QUALIFY is not supported yet", .{});
+        const kept = q.qualify;
         const keys = try p.arena.alloc(*const Expr, q.distinct_on.len);
         for (keys, q.distinct_on) |*k, e| k.* = try p.meant(q, e);
         const order = try p.arena.alloc(OrderItem, q.order_by.len);
@@ -1908,7 +1908,8 @@ pub const Parser = struct {
         const over_ = try p.arena.create(Over);
         over_.* = .{ .partition = keys, .order = order };
         const place = try p.new(.{ .window = .{ .func = .row_number, .args = &.{}, .over = over_ } });
-        q.qualify = try p.binary(.eq, place, try p.new(.{ .number = .{ .value = 1, .scale = 0 } }));
+        const first = try p.binary(.eq, place, try p.new(.{ .number = .{ .value = 1, .scale = 0 } }));
+        q.qualify = if (kept) |k| try p.binary(.@"and", first, k) else first;
         q.distinct_on = &.{};
     }
 
@@ -1934,9 +1935,16 @@ pub const Parser = struct {
         const percent = try p.accept("%") or try p.accept("percent");
         if (!percent) _ = try p.accept("rows");
         if (inside) try p.expect(")");
-        if (p.at("repeatable")) return p.diag.fail("REPEATABLE is not supported yet", .{});
+        var chance = try p.callOf("random", &.{});
+        if (try p.accept("repeatable")) {
+            const seed = if (try p.accept("(")) seed: {
+                const n = try p.expr();
+                try p.expect(")");
+                break :seed n;
+            } else try p.expr();
+            chance = try p.callOf("repeatable", &.{seed});
+        }
         const result = try p.all(.{ .query = .{ .select = q, .alias = "", .columns = &.{} } });
-        const chance = try p.callOf("random", &.{});
         if (percent) {
             if (amount > 100) return p.diag.failAt(text, "a sample goes up to 100 percent", .{});
             result.where = try p.binary(.lt, chance, try p.new(.{ .double = amount / 100 }));
@@ -2316,7 +2324,7 @@ pub const Parser = struct {
         for (columns, names) |c, column| {
             const own = try p.all(.{ .query = .{ .select = source_, .alias = "", .columns = &.{} } });
             own.items = try p.arena.dupe(SelectItem, &.{
-                .{ .each = .{ .expr = try p.new(.columns), .star = .{ .exclude = names, .optional = true } } },
+                .{ .each = .{ .expr = try p.columnsOf(.{ .exclude = names, .optional = true }), .star = .{ .exclude = names, .optional = true } } },
                 .{ .expr = .{ .expr = try p.new(.{ .string = if (c.expr.named) c.expr.name else column }), .name = name, .named = true } },
                 .{ .expr = .{ .expr = c.expr.expr, .name = value, .named = true } },
             });
@@ -2466,7 +2474,7 @@ pub const Parser = struct {
     fn changedStar(p: *Parser, only: ?[]const u8) Error!SelectItem {
         const star = try p.changes(only);
         if (star.exclude.len == 0 and star.replace.len == 0 and star.rename.len == 0 and star.lambda == null) return .{ .star = only };
-        return .{ .each = .{ .expr = try p.new(.columns), .star = star } };
+        return .{ .each = .{ .expr = try p.columnsOf(star), .star = star } };
     }
 
     fn changes(p: *Parser, only: ?[]const u8) Error!SelectItem.Star {
@@ -2523,6 +2531,12 @@ pub const Parser = struct {
         return star;
     }
 
+    fn columnsOf(p: *Parser, star: SelectItem.Star) Error!*const Expr {
+        const saved = try p.arena.create(SelectItem.Star);
+        saved.* = star;
+        return p.new(.{ .columns = saved });
+    }
+
     /// COLUMNS(*), COLUMNS('a.*') or COLUMNS(lambda c: c LIKE 'a%'), after the first parenthesis.
     fn columnsCall(p: *Parser, name: []const u8) Error!*const Expr {
         var star: SelectItem.Star = .{};
@@ -2543,7 +2557,9 @@ pub const Parser = struct {
         }
         if (p.star) |before| if (!equal(before, star)) return p.diag.failAt(name, "different COLUMNS in one expression are not supported", .{});
         p.star = star;
-        return p.new(.columns);
+        const saved = try p.arena.create(SelectItem.Star);
+        saved.* = star;
+        return p.new(.{ .columns = saved });
     }
 
     fn fromItem(p: *Parser) Error!*const From {

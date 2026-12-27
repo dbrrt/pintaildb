@@ -1079,11 +1079,20 @@ fn right(_: *Context, a: []const Value) Error!Value {
 }
 
 fn substring(c: *Context, a: []const Value) Error!Value {
+    _ = c;
     const text = a[0].text;
     const all: i64 = @intCast(count(text));
-    const start = if (a[1].int < 0) all +| a[1].int else a[1].int -| 1;
-    const length = if (a.len > 2) a[2].int else std.math.maxInt(i64);
-    if (length < 0) return c.refuse("substring with a negative length is not supported yet");
+    var start = if (a[1].int < 0) all +| a[1].int else a[1].int -| 1;
+    var length = if (a.len > 2) a[2].int else std.math.maxInt(i64);
+    if (length < 0) {
+        start +|= length;
+        length = -length;
+    }
+    if (start < 0) {
+        length +|= start;
+        start = 0;
+    }
+    if (length <= 0) return .{ .text = text[0..0] };
     const from = std.math.clamp(start, 0, all);
     const to = std.math.clamp(start +| length, from, all);
     const at = skip(text, @intCast(from));
