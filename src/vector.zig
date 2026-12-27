@@ -24,6 +24,20 @@ pub const MathOp = enum {
     sin,
     cos,
     tan,
+    asin,
+    acos,
+    atan,
+    sinh,
+    cosh,
+    tanh,
+    asinh,
+    acosh,
+    atanh,
+    cot,
+    gamma,
+    lgamma,
+    /// The next even number away from 0.
+    even,
     floor,
     ceil,
     trunc,
@@ -42,6 +56,14 @@ pub const MathOp = enum {
             .sin => @sin(v),
             .cos => @cos(v),
             .tan => @tan(v),
+            inline .asin, .acos, .atan, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh => |f| @field(std.math, @tagName(f))(v),
+            .cot => 1 / @tan(v),
+            .gamma => std.math.gamma(f64, v),
+            .lgamma => std.math.lgamma(f64, v),
+            .even => result: {
+                const up = @ceil(@abs(v));
+                break :result std.math.copysign(if (@rem(up, 2) == 0) up else up + 1, v);
+            },
             .floor => @floor(v),
             .ceil => @ceil(v),
             .trunc => @trunc(v),
@@ -87,9 +109,9 @@ pub const Node = struct {
         /// Replaces the codes of strings. -1 equals no string.
         map: struct { arg: NodeIndex, codes: []const i32 },
         /// A number, date or boolean for each string. What is not one is NULL, or an error.
-        parse: struct { arg: NodeIndex, values: []const i64, valid: []const u64, strict: bool },
+        parse: struct { arg: NodeIndex, values: []const i64, valid: []const u64, strict: bool, problem: ?[]const u8 = null },
         /// The same integer. Outside of these it is NULL, or an error.
-        limit: struct { arg: NodeIndex, min: i64, max: i64, strict: bool },
+        limit: struct { arg: NodeIndex, min: i64, max: i64, strict: bool, problem: ?[]const u8 = null },
         /// A double times `unit`, rounded to an integer.
         from_double: struct { arg: NodeIndex, unit: f64, half_even: bool, min: i64, max: i64, strict: bool },
         case: struct { branches: []const Branch, otherwise: NodeIndex },

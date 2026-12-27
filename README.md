@@ -25,7 +25,7 @@ Point it at a CSV file, ask a question in SQL, and get the answer in millisecond
 - ⚡ **Fast.** Ahead of DuckDB on all 22 TPC-H queries, on 1 and on 8 threads.
 - 🦎 **Zig all the way down.** One `zig build` makes the program and the library.
 - 📄 **Files are tables.** Write `FROM 'sales.csv'` or `FROM 'sales.parquet'`, with nothing to import first.
-- 🧠 **Real SQL.** Joins, subqueries, recursive `WITH`, `ROLLUP`, `CUBE`, set operations and window functions. It answers all 22 queries of TPC-H and all 99 of TPC-DS.
+- 🧠 **Real SQL.** Joins, subqueries, recursive `WITH`, `ROLLUP`, `CUBE`, set operations, window functions, `PIVOT`, `ASOF JOIN` and regular expressions. It answers all 22 queries of TPC-H and all 99 of TPC-DS.
 - 💾 **One file, safe writes.** Each statement is written completely or not at all, and checksums find damage.
 - 🎯 **No guesses.** What is not supported gives an error instead of a wrong answer.
 

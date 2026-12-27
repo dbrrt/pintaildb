@@ -125,7 +125,25 @@ pub fn formatTime(w: *Writer, pattern: []const u8, micros: i64) Writer.Error!?vo
             continue;
         }
         i += 1;
+        // Without zeros in front.
+        const short = i < pattern.len and pattern[i] == '-';
+        if (short) i += 1;
         if (i == pattern.len) return null;
+        if (short) {
+            const v: u64 = switch (pattern[i]) {
+                'd' => d.day,
+                'm' => d.month,
+                'H' => second / 3600,
+                'I' => (second / 3600 + 11) % 12 + 1,
+                'M' => second / 60 % 60,
+                'S' => second % 60,
+                'j' => @intCast(table.changeTime(.doy, .day, 0, true, day)),
+                'y' => @intCast(@mod(d.year, 100)),
+                else => return null,
+            };
+            try w.print("{d}", .{v});
+            continue;
+        }
         const weekday = weekdays[@intCast(@mod(day + 4, 7))];
         const month = months[d.month - 1];
         switch (pattern[i]) {
@@ -134,6 +152,12 @@ pub fn formatTime(w: *Writer, pattern: []const u8, micros: i64) Writer.Error!?vo
             'm' => try w.print("{d:0>2}", .{d.month}),
             'd' => try w.print("{d:0>2}", .{d.day}),
             'H' => try w.print("{d:0>2}", .{second / 3600}),
+            'I' => try w.print("{d:0>2}", .{(second / 3600 + 11) % 12 + 1}),
+            'p' => try w.writeAll(if (second < 12 * 3600) "AM" else "PM"),
+            'u' => try w.print("{d}", .{@as(u64, @intCast(@mod(day + 3, 7) + 1))}),
+            'w' => try w.print("{d}", .{@as(u64, @intCast(@mod(day + 4, 7)))}),
+            'g' => try w.print("{d:0>3}", .{@as(u64, @intCast(@divFloor(@mod(micros, 1_000_000), 1000)))}),
+            'n' => try w.print("{d:0>9}", .{@as(u64, @intCast(@mod(micros, 1_000_000))) * 1000}),
             'M' => try w.print("{d:0>2}", .{second / 60 % 60}),
             'S' => try w.print("{d:0>2}", .{second % 60}),
             'f' => try w.print("{d:0>6}", .{@as(u64, @intCast(@mod(micros, 1_000_000)))}),

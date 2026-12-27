@@ -196,21 +196,21 @@ const Rewriter = struct {
     /// `a UNION b` and the like are `SELECT * FROM` them.
     fn setOf(q: *const Select) ?@FieldType(From, "set") {
         if (q.with.len > 0 or q.distinct or q.where != null or q.group_by.len > 0 or q.sets != null or q.group_all or q.having != null or q.qualify != null) return null;
-        if (q.items.len != 1 or q.items[0] != .star or q.items[0].star != null or q.from.len != 1 or q.from[0].* != .set) return null;
+        if (q.items.len != 1 or q.items[0] != .star or q.items[0].star != null or q.from.len != 1 or q.from[0].* != .set or q.from[0].set.by_name) return null;
         return q.from[0].set;
     }
 
     fn aggregates(q: *const Select) bool {
         if (q.group_by.len > 0 or q.sets != null or q.group_all or q.having != null) return true;
         if (q.qualify) |e| if (plan.hasAggregate(e)) return true;
-        for (q.items) |item| if (item == .expr and plan.hasAggregate(item.expr.expr)) return true;
+        for (q.items) |*item| if (item.has(plan.hasAggregate)) return true;
         for (q.order_by) |o| if (plan.hasAggregate(o.expr)) return true;
         return false;
     }
 
     fn windows(q: *const Select) bool {
         if (q.qualify != null) return true;
-        for (q.items) |item| if (item == .expr and plan.hasWindow(item.expr.expr)) return true;
+        for (q.items) |*item| if (item.has(plan.hasWindow)) return true;
         for (q.order_by) |o| if (plan.hasWindow(o.expr)) return true;
         return false;
     }
@@ -227,6 +227,7 @@ const Rewriter = struct {
         var leaves: ?[]const Leaf = null;
         for (q.items) |item| switch (item) {
             .expr => |x| try names.append(r.arena, x.name),
+            .each => return null,
             .star => |only| {
                 if (leaves == null) leaves = try r.leavesOf(q, try r.inside(q, outer)) orelse return null;
                 for (leaves.?) |leaf| {
@@ -260,9 +261,10 @@ const Rewriter = struct {
                 break :leaf .{ .alias = t.alias, .names = null, .what = .other };
             },
             .query => |x| .{ .alias = x.alias, .names = try r.renamed(try r.namesOf(x.select, scope), x.columns), .what = .{ .query = @constCast(item) } },
-            .set => |x| .{ .alias = "", .names = try r.namesOf(x.left, scope), .what = .{ .set = @constCast(item) } },
+            .set => |x| if (x.by_name) return false else .{ .alias = "", .names = try r.namesOf(x.left, scope), .what = .{ .set = @constCast(item) } },
+            .summary, .pivot => return false,
             .join => |j| {
-                if (j.natural or j.using.len > 0) return false;
+                if (j.natural or j.using.len > 0 or j.kind == .positional or j.kind == .asof or j.kind == .asof_left) return false;
                 return try r.addLeaves(leaves, j.left, scope) and try r.addLeaves(leaves, j.right, scope);
             },
             .file => |x| .{ .alias = x.alias, .names = null, .what = .other },
@@ -327,6 +329,7 @@ const Rewriter = struct {
                 if (left == 0) return x.expr;
                 left -= 1;
             },
+            .each => return null,
             .star => |only| for (leaves) |leaf| {
                 if (only) |o| if (!std.ascii.eqlIgnoreCase(o, leaf.alias)) continue;
                 const names = leaf.names orelse return null;
@@ -425,7 +428,10 @@ const Rewriter = struct {
         } else for (q.from) |item| try r.readAll(item, scope);
 
         var finder: Subqueries = .{ .r = r, .scope = scope };
-        for (q.items) |item| if (item == .expr) try finder.visit(item.expr.expr);
+        for (q.items) |*item| {
+            var i: usize = 0;
+            while (item.part(i)) |e| : (i += 1) try finder.visit(e);
+        }
         for (q.from) |item| try finder.conditionsOf(item);
         if (q.where) |e| try finder.visit(e);
         for (q.group_by) |e| try finder.visit(e);
@@ -486,7 +492,7 @@ const Rewriter = struct {
 
     /// Whether `*` shows the columns of a table.
     fn starts(q: *const Select, alias: []const u8) bool {
-        for (q.items) |item| if (item == .star and (item.star == null or std.ascii.eqlIgnoreCase(item.star.?, alias))) return true;
+        for (q.items) |item| if (item == .each or (item == .star and (item.star == null or std.ascii.eqlIgnoreCase(item.star.?, alias)))) return true;
         return false;
     }
 
@@ -510,6 +516,8 @@ const Rewriter = struct {
                 };
             },
             .query => |x| try r.query(@constCast(x.select), scope, false),
+            .summary => |x| try r.query(@constCast(x.select), scope, false),
+            .pivot => |x| try r.query(@constCast(x.select), scope, false),
             .set => try r.sides(@constCast(item), scope, false),
             .join => |j| {
                 try r.readAll(j.left, scope);
@@ -572,6 +580,7 @@ const Rewriter = struct {
             .left => if (has_right) .inner else .left,
             .right => if (has_left) .inner else .right,
             .full => if (has_left and has_right) .inner else if (has_left) .left else if (has_right) .right else .full,
+            .positional, .asof, .asof_left => j.kind,
         };
         return changed or j.kind != before;
     }
@@ -872,7 +881,7 @@ const Rewriter = struct {
             return try r.canPrune(x.left, keep) and try r.canPrune(x.right, keep);
         }
         if (q.distinct or q.group_all or q.items.len != keep.len) return false;
-        for (q.items) |item| if (item == .star) return false;
+        for (q.items) |item| if (item != .expr) return false;
         for (q.group_by) |e| if (e.* == .number) return false;
         for (q.order_by) |o| if (o.expr.* == .number) return false;
         // Other parts of the query can use the names of its columns.
@@ -961,7 +970,10 @@ const Names = struct {
 
     fn query(n: *Names, q: *const Select) Error!void {
         for (q.with) |w| try n.query(w.select);
-        for (q.items) |item| if (item == .expr) try n.visit(item.expr.expr);
+        for (q.items) |*item| {
+            var i: usize = 0;
+            while (item.part(i)) |e| : (i += 1) try n.visit(e);
+        }
         for (q.from) |item| try n.source(item);
         if (q.where) |e| try n.visit(e);
         for (q.group_by) |e| try n.visit(e);
@@ -974,7 +986,7 @@ const Names = struct {
         switch (item.*) {
             .table, .series, .file, .values => {},
             // Subqueries in FROM do not see the tables next to them.
-            .query, .set => {},
+            .query, .set, .summary, .pivot => {},
             .join => |x| {
                 try n.source(x.left);
                 try n.source(x.right);

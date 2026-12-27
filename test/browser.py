@@ -189,6 +189,23 @@ def main():
         else:
             print(text or "no result", file=sys.stderr)
             return 1
+        # The browser has 32 bits, so sizes above them must not wrap around.
+        wide = (
+            "FROM (VALUES (1), (2)) t(n) SELECT left(\\'Zürich\\', 5000000000) AS a, right(\\'Bern\\', -4294967297) AS b, "
+            "regexp_replace(\\'aab\\', \\'a+\\', \\'x\\') AS c, nth_value(n, 4294967297) OVER () AS d, "
+            "median(n) OVER () AS e, random() < 1 AND now() IS NOT NULL AS f LIMIT 1"
+        )
+        cdp.eval(f"document.querySelector('#sql').value = '{wide}'; document.querySelector('#run').click()")
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            text = cdp.eval("document.querySelector('#out') && document.querySelector('#out').innerText") or ""
+            if "Zürich" in text and "1.5" in text and "xb" in text:
+                print(text)
+                break
+            time.sleep(0.2)
+        else:
+            print(text or "no result", file=sys.stderr)
+            return 1
         cdp.eval("document.querySelector('#sql').value = 'SELECT city, sum(sold)\\nFROM sale\\nGROUP BY city'; document.querySelector('#run').click()")
         deadline = time.time() + 15
         while time.time() < deadline:

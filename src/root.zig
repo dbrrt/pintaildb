@@ -212,7 +212,7 @@ pub const Database = struct {
                 var e = try db.engine(arena);
                 const result = try e.select(c.select);
                 const defs = try arena.alloc(sql.ColumnDef, result.columns.len);
-                for (defs, result.columns) |*to, from| to.* = .{ .name = from.name, .type = from.type, .not_null = false };
+                for (defs, result.columns) |*to, from| to.* = .{ .name = from.name, .type = from.declaredType(), .not_null = false };
                 // The query may have read the table that is replaced, so that one goes last.
                 const before = db.position(c.name);
                 if (before != null and c.exists != .replace) return db.diag.fail("the table {s} exists already", .{c.name});
@@ -287,9 +287,7 @@ pub const Database = struct {
             .describe => |name| {
                 const t = try db.find(name);
                 var e = try db.engine(arena);
-                const rows = try arena.alloc([]const []const u8, t.columns.len);
-                for (rows, t.columns) |*row, c| row.* = try arena.dupe([]const u8, &.{ c.name, try c.type.name(arena), if (c.not_null) "NO" else "YES" });
-                return .{ .table = try e.texts(&.{ "column_name", "column_type", "null" }, rows) };
+                return .{ .table = try e.describe(t.columns) };
             },
             .set_threads => |n| db.threads = n,
             .select => |q| {
@@ -457,12 +455,59 @@ test "groups, order and limit" {
 
 test "what is not supported is refused by name" {
     try expectQuery("SELECT k, sum(n) FROM t", "k must be in GROUP BY, or inside of an aggregate");
-    try expectQuery("SELECT median(n) FROM t", "the function median is not supported");
+    try expectQuery("SELECT histogram(n) FROM t", "the function histogram is not supported");
     try expectQuery("SELECT sum(k) FROM t", "sum of varchar is not supported");
     try expectQuery("SELECT sum(x) FROM t", "there is no column x");
     try expectQuery("SELECT count(*) FROM t WHERE n", "a condition is needed, but this is bigint");
-    try expectQuery("SELECT count(*) FROM t ASOF JOIN u ON true", "asof joins are not supported yet");
+    try expectQuery("SELECT count(*) FROM t ASOF JOIN t AS u ON true", "ASOF JOIN supports only = and one of >=, >, <= and <");
+    try expectQuery("SELECT count(*) FROM t WHERE COLUMNS(*) = 1", "COLUMNS is only supported in the SELECT list yet");
     try expectQuery("SELECT sum(n * 9223372036854775807) FROM t", "a value does not fit in 64 bits");
+    // Also if everything is constant, and only if a row needs it.
+    try expectQuery("SELECT regexp_matches('a', '(')", "regexp_matches: the regular expression has an error, or needs something that is not supported");
+    try expectQuery("SELECT count(*) AS n FROM t WHERE k ~ '('", "regexp_matches: the regular expression has an error, or needs something that is not supported");
+    try expectQuery("SELECT CASE WHEN n < 0 THEN chr(n - 100) ELSE 'x' END AS c FROM t LIMIT 1", "c\nx\n");
+}
+
+test "short ways to write a query" {
+    const t = "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 30)) v(a, k, n); ";
+    inline for (.{
+        .{ "FROM t ORDER BY ALL LIMIT 1", "a,k,n\n1,x,10\n" },
+        .{ "FROM t SELECT CASE WHEN a = 1 THEN 1 ELSE 0 END AS c, total: n + 1, ORDER BY total LIMIT 50%", "c,total\n1,11\n" },
+        .{ "SELECT * EXCLUDE (k) REPLACE (n * 2 AS n) RENAME (a AS b) FROM t ORDER BY n LIMIT 1", "b,n\n1,20\n" },
+        .{ "SELECT max(COLUMNS('^[an]$')) FROM t", "a,n\n2,30\n" },
+        .{ "SELECT * EXCLUDE (z) FROM t", "there is no column z to exclude" },
+        .{ "SELECT DISTINCT ON (k) k, n FROM t ORDER BY k, n DESC", "k,n\nx,30\ny,20\n" },
+        .{ "PIVOT t ON k USING sum(n) GROUP BY a ORDER BY a", "a,x,y\n1,10,20\n2,30,NULL\n" },
+        .{ "SELECT * FROM (SELECT a, n FROM t WHERE n = 30) UNPIVOT (v FOR name IN (a, n)) ORDER BY v", "name,v\na,2\nn,30\n" },
+        .{ "SELECT a, m FROM (VALUES (1), (2)) x(a), LATERAL (SELECT max(n) AS m FROM t WHERE t.a = x.a) ORDER BY a", "a,m\n1,20\n2,30\n" },
+        .{ "SELECT x.b, t.n FROM (VALUES (15), (5)) x(b) ASOF LEFT JOIN t ON x.b >= t.n ORDER BY b", "b,n\n5,NULL\n15,10\n" },
+        .{ "SELECT x.b, y.c FROM (VALUES (1), (2)) x(b) POSITIONAL JOIN (VALUES (7)) y(c) ORDER BY b", "b,c\n1,7\n2,NULL\n" },
+        .{ "SELECT a FROM t SEMI JOIN (VALUES (2)) y(b) ON t.a = y.b", "a\n2\n" },
+        .{ "SELECT n > ALL (SELECT 10) AS x FROM t ORDER BY n LIMIT 2", "x\nfalse\ntrue\n" },
+        .{ "SELECT a, (SELECT n FROM t AS s WHERE s.a = t.a) AS n FROM t", "a subquery that is a value gave more than one row" },
+        .{ "SELECT 1 AS a INTERSECT ALL SELECT 1 ORDER BY a", "a\n1\n" },
+    }) |c| try expectScript(t ++ c[0], c[1]);
+}
+
+test "deeply nested and doubling queries are errors" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "SUMMARIZE ", "DESCRIBE ", "FROM (", "SELECT a: (", "PIVOT (", "UNPIVOT (", "SELECT COLUMNS(lambda c: (" }) |part| {
+        const query = try a.alloc(u8, part.len * 20_000);
+        for (query, 0..) |*c, i| c.* = part[i % part.len];
+        var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = 1 };
+        defer db.deinit();
+        var p = try db.parser(a, query);
+        try testing.expectError(error.Sql, p.next());
+    }
+    var query: std.Io.Writer.Allocating = .init(a);
+    try query.writer.writeAll("SELECT * FROM (SELECT 1 AS c0) t");
+    for (1..60) |i| try query.writer.print(", LATERAL (SELECT c{d} + c{d} AS c{d}) l{d}", .{ i - 1, i - 1, i, i });
+    var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = 1 };
+    defer db.deinit();
+    var p = try db.parser(a, query.written());
+    try testing.expectError(error.Sql, p.next());
 }
 
 /// Runs a query over two small tables with NULLs.
@@ -594,7 +639,7 @@ test "UPDATE, DELETE and DROP" {
     try expectScript("CREATE TABLE t AS SELECT 1 AS i; TRUNCATE t; INSERT INTO t VALUES (5); SELECT * FROM t; ", "i\n5\n");
     try expectScript("CREATE TABLE t AS SELECT 1 AS i; DROP TABLE t; DROP TABLE IF EXISTS t; SELECT * FROM t", "there is no table t");
     try expectScript("CREATE TABLE t (i INTEGER NOT NULL); INSERT INTO t VALUES (1); UPDATE t SET i = NULL; SELECT 1", "i must not be NULL");
-    try expectScript("CREATE TABLE t (i INTEGER, s VARCHAR); DESCRIBE t", "column_name,column_type,null\ni,INTEGER,YES\ns,VARCHAR,YES\n");
+    try expectScript("CREATE TABLE t (i INTEGER, s VARCHAR); DESCRIBE t", "column_name,column_type,null,key,default,extra\ni,INTEGER,YES,NULL,NULL,NULL\ns,VARCHAR,YES,NULL,NULL,NULL\n");
 }
 
 /// Runs statements and compares what the last one gives, or the first error.
@@ -665,7 +710,7 @@ test "reading files in FROM" {
         .{ "SELECT a.name, id + 1 AS n, year(day) AS y FROM '", "/a.csv'", "name,n,y\nx,2,2024\nNULL,3,2024\n" },
         .{ "SELECT count(*) AS n, min(column0) AS m FROM read_csv('", "/a.csv', header = false, all_varchar = true)", "n,m\n3,1\n" },
         .{ "WITH RECURSIVE t AS (SELECT 0 AS n UNION ALL SELECT n + 1 FROM t JOIN read_csv('", "/a.csv') f ON f.id = n + 1) SELECT max(n) AS m FROM t", "m\n2\n" },
-        .{ "SELECT * FROM '", "/a.csv' WHERE id = 'x'", "comparing bigint with varchar is not supported" },
+        .{ "SELECT * FROM '", "/a.csv' WHERE id = 'x'", "'x' cannot be cast to bigint" },
         .{ "SELECT * FROM read_csv('", "/a.csv', skip = 1)", "read_csv does not support skip yet" },
     }) |c| {
         const script = try std.mem.concat(testing.allocator, u8, &.{ c[0], path, c[1] });
@@ -924,24 +969,45 @@ test "running out of memory leaks nothing" {
             var out: std.Io.Writer = .fixed(&buffer);
             try check(gpa, 1, people_csv, "WITH c AS (SELECT k, n, price FROM t UNION ALL SELECT k, 1, 0 FROM t) SELECT x.k FROM c x, c y WHERE x.n = y.n AND x.n = 1 ORDER BY x.k", &out);
         }
+
+        fn changed(gpa: Allocator) !void {
+            var buffer: [4096]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            try check(gpa, 1, people_csv, "PIVOT (SELECT * EXCLUDE (day) FROM t) ON k USING sum(n), string_agg(regexp_replace(k, 'a+', 'x'), '-') GROUP BY price", &out);
+        }
+
+        fn nearest(gpa: Allocator) !void {
+            var buffer: [4096]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            try check(gpa, 1, people_csv, "SELECT upper(x.k), y.n FROM t x ASOF LEFT JOIN t y ON x.k = y.k AND x.day > y.day EXCEPT ALL SELECT 'A', 1", &out);
+        }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, Case.changed, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, Case.nearest, .{});
     try testing.checkAllAllocationFailures(testing.allocator, Case.nested, .{});
 }
 
 test "damaged queries do not crash" {
-    const query = "SELECT k, sum(price * (1 - n)) AS s, count(*) FROM t WHERE day <= DATE '2020-02-29' AND k <> 'b' GROUP BY k ORDER BY 2 DESC LIMIT 3";
+    const queries = [_][]const u8{
+        "SELECT k, sum(price * (1 - n)) AS s, count(*) FROM t WHERE day <= DATE '2020-02-29' AND k <> 'b' GROUP BY k ORDER BY 2 DESC LIMIT 3",
+        "SELECT * EXCLUDE (k) REPLACE (n + 1 AS n) RENAME (day AS d), COLUMNS('^p') * 2 AS x FROM t SEMI JOIN t AS u ON t.n = u.n ORDER BY ALL",
+        "SELECT * FROM t PIVOT (max(price), min(n) AS m FOR k IN ('a', 'b') GROUP BY day) LIMIT 50%",
+        "FROM (UNPIVOT (SELECT n, price FROM t) ON n, price INTO NAME k VALUE v) SELECT k: v, (1, n) = (n, 1)",
+        "SELECT DISTINCT ON (k) k, l.m, n > ANY (SELECT 1) FROM t ASOF JOIN t AS u ON t.n >= u.n, LATERAL (SELECT t.n + 1 AS m) l",
+    };
     var random: std.Random.DefaultPrng = .init(2);
     const r = random.random();
-    for (0..5000) |_| {
-        var damaged = query.*;
+    for (queries) |query| for (0..1500) |_| {
+        var buffer: [200]u8 = undefined;
+        const damaged = buffer[0..query.len];
+        @memcpy(damaged, query);
         for (0..r.intRangeAtMost(usize, 1, 4)) |_|
             damaged[r.uintLessThan(usize, damaged.len)] = damaged[r.uintLessThan(usize, damaged.len)];
-        if (std.ascii.indexOfIgnoreCase(&damaged, "select") != 0) continue;
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
-        try check(testing.allocator, 1, people_csv, &damaged, &out.writer);
-    }
+        try check(testing.allocator, 1, people_csv, damaged, &out.writer);
+    };
 }
 
 test {
@@ -956,6 +1022,10 @@ test {
     _ = @import("store.zig");
     _ = @import("pack.zig");
     _ = @import("codec.zig");
+    _ = @import("unicode.zig");
+    _ = @import("regex.zig");
+    _ = @import("function.zig");
+    _ = @import("aggregate.zig");
     _ = @import("parquet.zig");
     _ = sql;
 }

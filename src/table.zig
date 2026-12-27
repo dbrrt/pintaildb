@@ -95,6 +95,8 @@ pub const Column = struct {
     name: []const u8,
     type: Type,
     not_null: bool = false,
+    /// In queries, the bits of the integer type that the column comes from.
+    declared: u8 = 64,
     values: Values = .empty,
     /// One bit per row, 0 for NULL. Not there while no row is NULL. The value of a NULL lies
     /// between `min` and `max`, and means nothing.
@@ -117,6 +119,12 @@ pub const Column = struct {
     parquet: ?parquet.Lazy = null,
     /// In queries, the column of the table, if its values were not read from the file yet.
     base: ?*Column = null,
+
+    pub fn declaredType(c: *const Column) Type {
+        var t = c.type;
+        if (t.kind == .bigint) t.bits = @min(t.bits, c.declared);
+        return t;
+    }
 
     /// All strings that the values stand for.
     pub fn allTexts(c: *const Column) []const []const u8 {
@@ -628,8 +636,8 @@ pub fn parseValue(given: []const u8, to: Type) ?i64 {
     const text = std.mem.trim(u8, given, " \t\r\n");
     switch (to.kind) {
         .varchar => unreachable,
-        .date => return parseDate(text),
-        .timestamp => return parseTimestamp(text),
+        .date => return readDate(text),
+        .timestamp => return readTimestamp(text),
         .boolean => {
             for ([_][]const u8{ "true", "t", "yes", "y", "1" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 1;
             for ([_][]const u8{ "false", "f", "no", "n", "0" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 0;
@@ -673,6 +681,42 @@ pub fn parseDate(text: []const u8) ?i64 {
     if (y < 1 or m < 1 or m > 12 or d < 1) return null;
     if (d > monthLength(y, m)) return null;
     return daysOf(y, m, d);
+}
+
+/// Reads all that `parseDate` does, and also 2024-1-5, 2024/01/05, and the names that have a meaning.
+pub fn readDate(given: []const u8) ?i64 {
+    const text = std.mem.trim(u8, given, " \t\r\n");
+    if (parseDate(text)) |day| return day;
+    if (std.ascii.eqlIgnoreCase(text, "epoch")) return 0;
+    const by = for ("-/ \\") |c| {
+        if (std.mem.indexOfScalar(u8, text, c) == 4) break c;
+    } else return null;
+    var parts = std.mem.splitScalar(u8, text, by);
+    var numbers: [3]i64 = undefined;
+    for (&numbers) |*n| {
+        const part = parts.next() orelse return null;
+        if (part.len == 0 or part.len > 4) return null;
+        for (part) |c| if (!std.ascii.isDigit(c)) return null;
+        n.* = std.fmt.parseInt(i64, part, 10) catch return null;
+    }
+    // Anything after the day can only be a time at midnight, which would be a timestamp.
+    if (parts.next() != null or numbers[0] < 1) return null;
+    return dayOf(numbers[0], numbers[1], numbers[2]);
+}
+
+/// The same for timestamps.
+pub fn readTimestamp(given: []const u8) ?i64 {
+    const text = std.mem.trim(u8, given, " \t\r\n");
+    if (parseTimestamp(text)) |v| return v;
+    if (readDate(text)) |day| return day * day_micros;
+    // A date that parseTimestamp does not know, before a time that it does.
+    const at = std.mem.indexOfAnyPos(u8, text, @min(text.len, 8), " T") orelse return null;
+    const day = readDate(text[0..at]) orelse return null;
+    var buffer: [40]u8 = undefined;
+    const time = text[at + 1 ..];
+    if (time.len > 20) return null;
+    const full = std.fmt.bufPrint(&buffer, "1970-01-01 {s}", .{time}) catch return null;
+    return day * day_micros + (parseTimestamp(full) orelse return null);
 }
 
 /// A timestamp written as YYYY-MM-DD, with or without HH:MM, seconds and up to 6 digits after them.
@@ -743,7 +787,7 @@ pub const TimeUnit = enum {
     }
 
     /// In months, for those that are longer than a week.
-    fn months(u: TimeUnit) ?i64 {
+    pub fn months(u: TimeUnit) ?i64 {
         return switch (u) {
             .month => 1,
             .quarter => 3,
@@ -832,7 +876,13 @@ pub fn changeTime(comptime what: std.meta.Tag(TimeChange), unit: TimeUnit, given
     }
 }
 
-fn monthLength(year: i64, month: i64) i64 {
+/// Null if the calendar has no such day.
+pub fn dayOf(year: i64, month: i64, day: i64) ?i64 {
+    if (year < -90_000 or year > 90_000 or month < 1 or month > 12 or day < 1 or day > monthLength(year, month)) return null;
+    return daysOf(year, month, day);
+}
+
+pub fn monthLength(year: i64, month: i64) i64 {
     const leap = @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
     const lengths = [_]i64{ 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     return lengths[@intCast(month - 1)];

@@ -8,7 +8,7 @@ icon: sigma
 
 | Written as | Is |
 | --- | --- |
-| `42`, `1.50` | An exact number |
+| `42`, `1.50`, `1_000` | An exact number |
 | `1.5e3` | A `DOUBLE` |
 | `'Bern'`, `'it''s'` | A string. A quote inside is doubled |
 | `DATE '2026-01-31'` | A date |
@@ -23,7 +23,8 @@ A name that contains spaces or is a keyword goes in double quotes: `"order"`. A 
 | --- | --- |
 | `+`, `-`, `*` | Numbers |
 | `/` | Numbers. The result is always a `DOUBLE`: `7 / 2` is 3.5 |
-| `a // b`, `a % b` | Whole numbers, for the whole part of a division and what is left. `%` takes decimals too. Division by 0 gives `NULL` |
+| `a // b`, `a % b` | Whole numbers, for the whole part of a division and what is left. `%` takes decimals too. Division by 0 gives `NULL`. With a decimal or `DOUBLE`, `//` is the same as `/`, as in DuckDB |
+| `a & b`, <code>a \| b</code>, `xor(a, b)`, `~a`, `a << b`, `a >> b` | Whole numbers, bit by bit |
 | `a ^ b`, `a ** b` | Numbers, for `a` to the power of `b`. The result is a `DOUBLE` |
 | `day + 7`, `day - 7` | A date and a whole number of days. The date comes first |
 | `day - other_day` | Two dates, for the days between them |
@@ -41,14 +42,19 @@ Integers and decimals are computed exactly with 64 bits. A value that does not f
 | `x BETWEEN a AND b` | The same. Both ends count |
 | `x IN (1, 2, 3)` | A list. [Subqueries](/reference/select#subqueries) work too |
 | `x LIKE 'B%'` | A string and a constant pattern. `%` stands for any text, `_` for one character |
-| `x ILIKE 'b%'` | The same without a difference between `b` and `B`, for ASCII letters |
+| `x ILIKE 'b%'` | The same without a difference between `b` and `B`, for the letters of all languages |
+| `x LIKE '10!%' ESCAPE '!'` | The same, where `!` makes the next `%` or `_` an ordinary character |
+| `x GLOB 'B*'` | A pattern with `*`, `?` and `[a-z]` |
+| `x SIMILAR TO 'B.*'` | A regular expression for the whole string. `x ~ 'B'` finds it anywhere in the string, and `!~` is the opposite |
+| `x BETWEEN SYMMETRIC a AND b` | `BETWEEN`, where `a` can be larger than `b` |
+| `(a, b) = (1, 2)` | Rows of values. Inside of them `NULL` equals `NULL` |
 | `x IS TRUE`, `x IS FALSE` | Conditions, also with `NOT` |
 | `x IS NULL`, `x IS NOT NULL` | Anything |
 | `AND`, `OR`, `NOT` | Conditions |
 
 `BETWEEN`, `IN` and `LIKE` can have `NOT` in front. A comparison with `NULL` is neither true nor false, so `WHERE` drops the row.
 
-A string next to a date or timestamp is read as one: `day = '2026-01-31'`.
+A string next to a date, a timestamp or a number is read as one: `day = '2026-01-31'`, `sold = '2'`.
 
 ## Functions
 
@@ -60,28 +66,60 @@ A string next to a date or timestamp is read as one: `day = '2026-01-31'`.
 | `TRY_CAST(x AS type)` | The same, but `NULL` where `CAST` is an error |
 | `extract(year FROM t)`, `year(t)`, `date_part('year', t)` | A part of a date or timestamp: `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `dow`, `isodow`, `doy` or `epoch` |
 | `date_trunc('month', t)` | The start of the month, or of another unit, as a timestamp |
-| `date_diff('day', a, b)` | How many times a new day, or another unit, starts between `a` and `b`. Not for weeks yet |
+| `date_diff('day', a, b)` | How many times a new day, or another unit, starts between `a` and `b`. For weeks, it is the number of days divided by 7. `date_sub` counts only whole units |
 | `last_day(t)`, `dayname(t)`, `monthname(t)` | The last day of the month, and names in English |
-| `strftime(t, '%d.%m.%Y')` | Text by a pattern of `%Y %y %m %d %H %M %S %f %j %a %A %b %B %%`. For columns of timestamps only without the time |
+| `strftime(t, '%d.%m.%Y')` | Text by a pattern of `%Y %y %m %d %H %I %p %M %S %f %g %j %u %w %a %A %b %B %n %%`. `%-d` and the like have no leading zero |
 | <code>a \|\| b</code> | Both as one text. Numbers and dates are written as text. `NULL` if one of them is |
 | `concat(a, b, ...)` | The same, but `NULL` counts as nothing |
 | `substring(x, 1, 2)`, `substring(x FROM 1 FOR 2)` | Part of a string, counted in characters from 1, or from the end if the start is negative. `substr` is the same |
 | `left(x, 2)`, `right(x, 2)` | The first or last characters, or all but so many if the number is negative |
 | `replace(x, 'a', 'b')` | The string with every `a` replaced |
 | `trim(x)`, `ltrim(x)`, `rtrim(x)` | The string without spaces at both ends, the start or the end |
-| `upper(x)`, `lower(x)`, `reverse(x)` | The changed string. Only for ASCII text |
+| `upper(x)`, `lower(x)`, `reverse(x)` | The changed string |
 | `length(x)`, `strpos(x, 'a')` | The number of characters, and where `a` starts, or 0 |
 | `contains(x, 'a')`, `starts_with(x, 'a')`, `ends_with(x, 'a')` | Whether `a` is in the string, or at one end of it |
 
-The numbers and the strings to look for must be constants.
+### Text
 
-| More functions | Returns |
+| Function | Returns |
+| --- | --- |
+| `regexp_matches(x, 'a+')`, `regexp_full_match(x, 'a+')` | Whether the regular expression is in the string, or is all of it. `'i'` as the last argument ignores case |
+| `regexp_extract(x, '(a+)b', 1)` | The first match, or one of its groups |
+| `regexp_replace(x, 'a+', 'b', 'g')` | The string with the first match replaced, or with `'g'` all of them |
+| `lpad(x, 5, '0')`, `rpad(x, 5, '.')`, `repeat(x, 3)` | The string filled up to a length, or several times |
+| `split_part(x, '-', 2)`, `translate(x, 'ab', 'xy')`, `strip_accents(x)` | One of the parts, other characters, and letters without accents |
+| `concat_ws(', ', a, b)` | The texts that are not `NULL`, with something in between |
+| `ascii(x)`, `chr(n)`, `hex(x)`, `bin(n)`, `to_base(n, 16)` | Codes of characters, and numbers in other systems |
+| `md5(x)`, `sha1(x)`, `sha256(x)` | A checksum as text |
+| `levenshtein(a, b)`, `damerau_levenshtein(a, b)`, `hamming(a, b)`, `jaccard(a, b)`, `jaro_similarity(a, b)`, `jaro_winkler_similarity(a, b)` | How different or alike two strings are |
+| `url_encode(x)`, `url_decode(x)`, `parse_filename(x)`, `parse_dirname(x)`, `parse_dirpath(x)` | Parts of addresses and paths |
+| `strlen(x)`, `bit_length(x)` | The size in bytes and in bits |
+
+Regular expressions have the syntax of RE2, without classes such as `\p{Greek}`. The time they take grows with the length of the text only, whatever the pattern.
+
+### Dates and times
+
+| Function | Returns |
+| --- | --- |
+| `make_date(2026, 1, 31)`, `make_timestamp(2026, 1, 31, 12, 30, 0)` | A date or timestamp from its parts |
+| `strptime(x, '%d.%m.%Y')`, `try_strptime(...)` | A timestamp from text in this format, or an error, or `NULL` |
+| `time_bucket(INTERVAL 15 MINUTES, t)` | The start of the interval that `t` is in |
+| `date_add(t, INTERVAL 1 DAY)`, `to_days(n)`, `to_hours(n)` | Another time, and intervals from numbers |
+| `epoch_ms(t)`, `epoch_us(t)`, `epoch_ns(t)`, `julian(t)` | The time as a number |
+| `isoyear(t)`, `yearweek(t)`, `century(t)`, `era(t)` | More parts |
+| `current_date`, `now()`, `current_timestamp` | The time when the query started, in UTC |
+
+### Numbers
+
+| Function | Returns |
 | --- | --- |
 | `abs(x)`, `sign(x)` | The number without its sign, and the sign as -1, 0 or 1 |
 | `round(x)`, `round(x, 2)`, `round(x, -2)` | The number with fewer digits, half away from zero |
 | `floor(x)`, `ceil(x)`, `trunc(x)` | The next whole number below, above, or towards 0 |
 | `sqrt(x)`, `cbrt(x)`, `power(x, y)`, `exp(x)`, `ln(x)`, `log10(x)`, `log2(x)` | A `DOUBLE`. `log(x)` is `log10(x)`. As in DuckDB, the root of a negative number is `nan`, and `ln(0)` is `-inf` |
-| `sin(x)`, `cos(x)`, `tan(x)`, `radians(x)`, `degrees(x)`, `pi()` | A `DOUBLE` |
+| `sin(x)`, `cos(x)`, `tan(x)`, their inverses such as `asin(x)` and `atan2(y, x)`, `sinh(x)` and the like, `radians(x)`, `degrees(x)`, `pi()` | A `DOUBLE` |
+| `gamma(x)`, `factorial(n)`, `gcd(a, b)`, `lcm(a, b)`, `even(x)`, `bit_count(n)`, `random()` | As they say. `even` rounds away from zero to an even number |
+| `isnan(x)`, `isinf(x)`, `isfinite(x)` | Whether a `DOUBLE` is one |
 | `greatest(a, b, ...)`, `least(a, b, ...)` | The largest or smallest value. `NULL` only if all of them are |
 | `mod(a, b)`, `ifnull(a, b)` | The same as `a % b` and `coalesce(a, b)` |
 | `nullif(a, b)`, `if(a, b, c)` | `NULL` if `a` equals `b`, otherwise `a`; and `b` or `c`, depending on the condition `a` |
@@ -101,17 +139,28 @@ A cast to fewer decimals rounds half away from zero, and a `DOUBLE` halfway betw
 | `bool_and(x)`, `bool_or(x)` | Conditions | Whether all of them are true, and whether any is |
 | `min(x)`, `max(x)` | Numbers, dates, timestamps, strings | The type of `x` |
 
-All of them skip `NULL`. When there is nothing left, `count` is 0 and the others are `NULL`.
+| `median(x)`, `quantile_cont(x, 0.9)`, `quantile_disc(x, 0.9)` | Numbers, dates | The value in the middle, or at another place. `quantile_cont` can lie between two values. They are exact |
+| `mode(x)`, `any_value(x)`, `first(x)`, `last(x)` | Anything | The most frequent value, any that is not `NULL`, and the first and last row, also if it is `NULL` |
+| `arg_max(x, y)`, `arg_min(x, y)` | Anything | `x` of the row with the largest or smallest `y` |
+| `string_agg(x, ', ')` | Anything | All values as one text |
+| `count_if(x)` | Conditions | How many are true |
+| `product(x)`, `geomean(x)`, `skewness(x)`, `kurtosis(x)`, `sem(x)`, `mad(x)`, `entropy(x)` | Numbers | As in statistics |
+| `bit_and(x)`, `bit_or(x)`, `bit_xor(x)` | Whole numbers | All of them combined bit by bit |
+| `corr(y, x)`, `covar_samp(y, x)`, `covar_pop(y, x)`, `regr_slope(y, x)`, `regr_intercept(y, x)`, `regr_r2(y, x)` and the other `regr_` functions | Numbers | How two values depend on each other |
+
+All but `first` and `last` skip `NULL`. When there is nothing left, `count` is 0 and the others are `NULL`.
 
 An aggregate can be part of an expression, and contain one: `sum(sold * price) / count(*)`.
 
 `count(DISTINCT x)` counts different values, and `DISTINCT` works in the others too.
 
+`ORDER BY` inside puts the values in order, for those where it matters: `string_agg(city, ', ' ORDER BY sold DESC)`. `quantile_cont(0.5) WITHIN GROUP (ORDER BY x)` works too.
+
 `FILTER` limits an aggregate to some rows: `count(*) FILTER (WHERE sold > 1)`.
 
 ## Window functions
 
-These need `OVER`, see [`SELECT`](/reference/select#window-functions). `count`, `sum`, `avg`, `min` and `max` work with `OVER` too, but not with `DISTINCT`.
+These need `OVER`, see [`SELECT`](/reference/select#window-functions). All aggregates work with `OVER` too, also with `DISTINCT` and `FILTER`.
 
 | Function | Returns |
 | --- | --- |

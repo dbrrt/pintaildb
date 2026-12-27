@@ -4,16 +4,46 @@ const Pool = @import("pool.zig").Pool;
 const sorting = @import("sort.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
+const aggregate = @import("aggregate.zig");
+const functions = @import("function.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Function = enum { row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value, nth_value, count, sum, avg, min, max };
+pub const Function = enum {
+    row_number,
+    rank,
+    dense_rank,
+    percent_rank,
+    cume_dist,
+    ntile,
+    lag,
+    lead,
+    first_value,
+    last_value,
+    nth_value,
+    count,
+    sum,
+    avg,
+    min,
+    max,
+    other,
+
+    pub fn isRank(f: Function) bool {
+        return switch (f) {
+            .row_number, .rank, .dense_rank, .percent_rank, .cume_dist, .ntile, .lag, .lead => true,
+            else => false,
+        };
+    }
+};
+
+/// Which rows of a frame do not count.
+pub const Exclude = enum { none, current, group, ties };
 
 pub const Mode = enum { rows, range, groups };
 pub const Bound = struct {
     kind: enum { start, preceding, current, following, end },
     offset: i64 = 0,
 };
-pub const Frame = struct { mode: Mode = .range, start: Bound = .{ .kind = .start }, end: Bound = .{ .kind = .current } };
+pub const Frame = struct { mode: Mode = .range, start: Bound = .{ .kind = .start }, end: Bound = .{ .kind = .current }, exclude: Exclude = .none };
 
 pub const Call = struct {
     function: Function,
@@ -24,6 +54,10 @@ pub const Call = struct {
     /// For ntile, lag, lead and nth_value.
     offset: i64 = 1,
     frame: Frame = .{},
+    ignore_nulls: bool = false,
+    /// For `other`: how to compute it, and what it reads besides the rows.
+    aggregate: ?*const aggregate.Function = null,
+    input: aggregate.Input = .{ .ids = &.{}, .args = &.{} },
 };
 
 pub const Input = struct {
@@ -36,7 +70,7 @@ pub const Input = struct {
     descending: bool,
 };
 
-pub const Output = struct { values: []i64, valid: ?[]u64, overflow: bool };
+pub const Output = struct { values: []i64, valid: ?[]u64, overflow: bool, texts: ?[][]const u8 = null, problem: ?[]const u8 = null };
 
 const starts_partition = 1;
 const starts_peers = 2;
@@ -107,6 +141,8 @@ pub fn compute(gpa: Allocator, arena: Allocator, pool: *Pool, in: Input, flags: 
     const values = try arena.alloc(i64, n);
     const nulls = try arena.alloc(u8, n);
     @memset(nulls, 0);
+    const texts: ?[][]const u8 = if (call.aggregate != null and call.aggregate.?.gives == .text) try arena.alloc([]const u8, n) else null;
+    if (texts) |t| @memset(t, "");
     const Job = struct {
         w: Worker,
         from: usize,
@@ -134,10 +170,26 @@ pub fn compute(gpa: Allocator, arena: Allocator, pool: *Pool, in: Input, flags: 
     while (from < n) {
         var to = @min(from + size, n);
         while (to < n and flags[to] & starts_partition == 0) to += 1;
-        try jobs.append(arena, .{ .from = from, .to = to, .w = .{ .in = in, .flags = flags, .call = call, .values = values, .nulls = nulls, .scratch = .init(gpa) } });
+        try jobs.append(arena, .{ .from = from, .to = to, .w = .{ .in = in, .flags = flags, .call = call, .values = values, .nulls = nulls, .texts = texts, .scratch = .init(gpa), .keep = .init(gpa) } });
         from = to;
     }
+    defer for (jobs.items) |*j| j.w.keep.deinit();
     pool.parallel(Job, jobs.items, Job.work);
+    var problem: ?[]const u8 = null;
+    for (jobs.items) |j| problem = problem orelse j.w.problem;
+    // Neighbors often share a text.
+    if (texts) |t| {
+        var last: []const u8 = "";
+        var copy: []const u8 = "";
+        for (in.items) |item| {
+            const text = &t[item.id];
+            if (text.ptr != last.ptr or text.len != last.len) {
+                last = text.*;
+                copy = try arena.dupe(u8, last);
+            }
+            text.* = copy;
+        }
+    }
     var overflow = false;
     var any = false;
     for (jobs.items) |j| {
@@ -151,7 +203,7 @@ pub fn compute(gpa: Allocator, arena: Allocator, pool: *Pool, in: Input, flags: 
         @memset(valid.?, std.math.maxInt(u64));
         for (nulls, 0..) |x, i| if (x != 0) table.clearBit(valid.?, i);
     }
-    return .{ .values = values, .valid = valid, .overflow = overflow };
+    return .{ .values = values, .valid = valid, .overflow = overflow, .texts = texts, .problem = problem };
 }
 
 const Worker = struct {
@@ -161,7 +213,10 @@ const Worker = struct {
     /// By the position of the row, not in order.
     values: []i64,
     nulls: []u8,
+    texts: ?[][]const u8,
+    problem: ?[]const u8 = null,
     scratch: std.heap.ArenaAllocator,
+    keep: std.heap.ArenaAllocator,
     overflow: bool = false,
     any_null: bool = false,
 
@@ -209,7 +264,7 @@ const Worker = struct {
             },
             .ntile => {
                 // The first parts get one row more.
-                const parts: usize = @intCast(w.call.offset);
+                const parts = std.math.lossyCast(usize, w.call.offset);
                 const small = n / parts;
                 const large = n % parts;
                 for (start..end) |i| {
@@ -221,6 +276,7 @@ const Worker = struct {
             .lag, .lead => {
                 const arg = w.call.arg.?;
                 const offset: i128 = if (w.call.function == .lag) -@as(i128, w.call.offset) else w.call.offset;
+                if (w.call.ignore_nulls) return w.skipping(start, end, offset);
                 for (start..end) |i| {
                     const at = @as(i128, i) + offset;
                     const inside = at >= start and at < end;
@@ -236,6 +292,98 @@ const Worker = struct {
         }
     }
 
+    /// Where the rows with a value are, and how many of them come before each row.
+    fn present(w: *Worker, start: usize, end: usize) Allocator.Error!struct { places: []const u32, before: []const u32 } {
+        const scratch = w.scratch.allocator();
+        const before = try scratch.alloc(u32, end - start + 1);
+        var places: std.ArrayList(u32) = .empty;
+        for (start..end, before[0 .. end - start]) |i, *b| {
+            b.* = @intCast(places.items.len);
+            if (isValid(w.call.arg.?, w.in.items[i].id)) try places.append(scratch, @intCast(i));
+        }
+        before[end - start] = @intCast(places.items.len);
+        return .{ .places = places.items, .before = before };
+    }
+
+    /// lag and lead that only count rows with a value.
+    fn skipping(w: *Worker, start: usize, end: usize, offset: i128) Allocator.Error!void {
+        const p = try w.present(start, end);
+        for (start..end) |i| {
+            const before = p.before[i - start];
+            const at: i128 = if (offset < 0) before + offset else if (offset > 0) @as(i128, p.before[i - start + 1]) + offset - 1 else {
+                w.put(i, if (isValid(w.call.arg.?, w.in.items[i].id)) valueAt(w.call.arg.?, w.in.items[i].id) else null);
+                continue;
+            };
+            if (at >= 0 and at < p.places.len) {
+                w.put(i, valueAt(w.call.arg.?, w.in.items[p.places[@intCast(at)]].id));
+            } else if (w.call.default) |c| {
+                const row = w.in.items[i].id;
+                w.put(i, if (isValid(c, row)) valueAt(c, row) else null);
+            } else w.put(i, null);
+        }
+    }
+
+    /// Reads all rows of every frame that differs from the one before.
+    fn aggregated(w: *Worker, start: usize, frames: []const [2]u32) Allocator.Error!void {
+        const f = w.call.aggregate.?;
+        const scratch = w.scratch.allocator();
+        const ids = try scratch.alloc(u32, frames.len);
+        for (ids, w.in.items[start..][0..frames.len]) |*id, item| id.* = item.id;
+        const some = try scratch.alloc(u32, frames.len);
+        var arena: std.heap.ArenaAllocator = .init(w.scratch.child_allocator);
+        defer arena.deinit();
+        var c: functions.Context = .{ .arena = arena.allocator(), .keep = w.keep.allocator() };
+        var in = w.call.input;
+        var before: [2]u32 = undefined;
+        var value: functions.Value = .null;
+        const exclude = w.call.frame.exclude;
+        var group: usize = 0;
+        var group_end: usize = 0;
+        for (frames, 0..) |given, i| {
+            const frame: [2]u32 = .{ given[0], @max(given[0], given[1]) };
+            if (i == group_end) {
+                group = i;
+                group_end = w.peersEnd(start + i, start + frames.len) - start;
+            }
+            if (i == 0 or exclude != .none or !std.meta.eql(frame, before)) {
+                in.ids = ids[frame[0]..frame[1]];
+                if (exclude != .none) {
+                    var n: usize = 0;
+                    for (frame[0]..frame[1]) |k| {
+                        const out = switch (exclude) {
+                            .none => false,
+                            .current => k == i,
+                            .group => k >= group and k < group_end,
+                            .ties => k != i and k >= group and k < group_end,
+                        };
+                        if (out) continue;
+                        some[n] = ids[k];
+                        n += 1;
+                    }
+                    in.ids = some[0..n];
+                }
+                _ = arena.reset(.retain_capacity);
+                value = f.run(&c, &in) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Refused => {
+                        w.problem = c.problem;
+                        return;
+                    },
+                };
+                before = frame;
+            }
+            w.put(start + i, switch (value) {
+                .null => null,
+                .int => |v| v,
+                .double => |v| double(v),
+                .text => |t| text: {
+                    w.texts.?[ids[i]] = t;
+                    break :text ids[i];
+                },
+            });
+        }
+    }
+
     /// Functions over the rows of a frame. The two ends of the frames only move forward.
     fn framed(w: *Worker, start: usize, end: usize) Allocator.Error!void {
         const items = w.in.items;
@@ -244,12 +392,27 @@ const Worker = struct {
         const scratch = w.scratch.allocator();
         const frames = try scratch.alloc([2]u32, n);
         try w.findFrames(start, end, frames);
+        if (w.call.function == .other) return w.aggregated(start, frames);
+        if (w.call.ignore_nulls) {
+            const p = try w.present(start, end);
+            for (frames, start..) |f, i| {
+                const low = p.before[f[0]];
+                const high = p.before[@max(f[0], f[1])];
+                const at: usize = switch (w.call.function) {
+                    .first_value => low,
+                    .last_value => if (high > low) high - 1 else high,
+                    else => low +| std.math.lossyCast(usize, w.call.offset - 1),
+                };
+                w.put(i, if (at < high) valueAt(arg.?, items[p.places[at]].id) else null);
+            }
+            return;
+        }
         switch (w.call.function) {
             .first_value, .last_value, .nth_value => for (frames, start..) |f, i| {
                 const at: usize = switch (w.call.function) {
                     .first_value => f[0],
                     .last_value => f[1] -| 1,
-                    else => f[0] + @as(usize, @intCast(w.call.offset - 1)),
+                    else => f[0] +| std.math.lossyCast(usize, w.call.offset - 1),
                 };
                 if (f[0] >= f[1] or at >= f[1]) {
                     w.put(i, null);

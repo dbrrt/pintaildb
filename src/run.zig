@@ -549,7 +549,8 @@ pub fn execute(gpa: Allocator, arena: Allocator, p: *Pipeline, pool: *Pool, diag
         if (w.prepared and w.machine.failed) {
             const node = p.nodes[w.machine.failing];
             return switch (node.op) {
-                .parse, .limit, .from_double => diag.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(node.type.kind)}),
+                inline .parse, .limit => |x| if (x.problem) |problem| diag.fail("{s}", .{problem}) else diag.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(node.type.kind)}),
+                .from_double => diag.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(node.type.kind)}),
                 else => diag.fail("a value does not fit in 64 bits", .{}),
             };
         }

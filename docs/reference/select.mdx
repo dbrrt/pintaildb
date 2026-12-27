@@ -16,13 +16,24 @@ ORDER BY sold DESC, s.city
 LIMIT 10;
 ```
 
-The clauses come in this order: `WITH`, `SELECT`, `FROM`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `QUALIFY`, `ORDER BY`, `LIMIT`, `OFFSET`. Only `SELECT` is required. [Expressions and functions](/reference/expressions) has what can stand inside them.
+The clauses come in this order: `WITH`, `SELECT`, `FROM`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `QUALIFY`, `ORDER BY`, `LIMIT`, `OFFSET`. Only `SELECT` is required. `FROM` can also come first, and then `SELECT *` can be left out: `FROM sales LIMIT 5`. [Expressions and functions](/reference/expressions) has what can stand inside them.
 
 ## The SELECT list
 
-Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` names an item, and the word `AS` can be left out. Without a name, the text of the item is its name.
+Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` names an item, and the word `AS` can be left out. Without a name, the text of the item is its name. A name can also come first: `total: sold * price`. A comma after the last item does no harm.
 
-`SELECT DISTINCT` drops repeated rows.
+`*` can leave columns out or change them:
+
+| Written as | Gives |
+| --- | --- |
+| `* EXCLUDE (day, city)` | All columns but these |
+| `* REPLACE (sold * 2 AS sold)` | All columns, with another value for one |
+| `* RENAME (sold AS n)` | All columns, with another name for one |
+| `* LIKE 's%'` | The columns with such a name. `ILIKE`, `GLOB` and `SIMILAR TO` work too |
+| `max(COLUMNS('^s'))` | The expression once for each column whose name matches the regular expression |
+| `COLUMNS(* EXCLUDE (day)) + 1`, `COLUMNS(lambda c: c LIKE 's%')` | The same, with other ways to choose the columns |
+
+`SELECT DISTINCT` drops repeated rows. `SELECT DISTINCT ON (city) city, day, sold ... ORDER BY sold DESC` keeps the first row of each city in that order.
 
 ## FROM and joins
 
@@ -35,9 +46,15 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 | `a JOIN b USING (city)` | The pairs with the same `city`, which appears once in the result. Works with all kinds of joins |
 | `a NATURAL JOIN b` | The same, for all columns that both have |
 | `a, b` or `a CROSS JOIN b` | All pairs. Conditions in `WHERE` can join them |
+| `a SEMI JOIN b ON ...`, `a ANTI JOIN b ON ...` | The rows of `a` that have a match in `b`, or that have none. Each comes once |
+| `a ASOF JOIN b ON a.city = b.city AND a.time >= b.time` | For each row of `a` the nearest row of `b`. Needs one of `>=`, `>`, `<=` and `<`. `ASOF LEFT JOIN` keeps rows without a match |
+| `a POSITIONAL JOIN b` | The first row of `a` next to the first of `b`, and so on |
+| `a, LATERAL (SELECT max(n) AS m FROM b WHERE b.x = a.x) l` | The result of a subquery for each row of `a`. The subquery must give one row: aggregates without groups, or no `FROM` |
 | `(SELECT ...) AS x` | The result of a subquery |
 | `'sales.csv'` | The rows of a CSV file. scaupdb finds out the delimiter, the names and the types from its first 20,480 lines |
 | `read_csv('sales.txt', header = false, delim = ';')` | The same for any file, where you can say what you know. `all_varchar = true` reads everything as text |
+| `sales TABLESAMPLE bernoulli(10%)` | About a tenth of the rows, by chance. At the end of a query it is `USING SAMPLE 10%`, and `USING SAMPLE 10 ROWS` gives exactly so many |
+| `generate_series(DATE '2026-01-01', DATE '2026-02-01', INTERVAL 7 DAYS)` | Timestamps with the same distance |
 | `range(10)`, `range(2, 10, 3)` | Whole numbers up to the end, without it. `generate_series` includes the end |
 
 A table can get another name with `AS`, also with new names for its columns: `sales AS s (place, day)`. The order in which you write inner joins does not matter for speed: scaupdb scans the largest table and looks up the others.
@@ -51,8 +68,10 @@ A query can join up to 64 tables. The right side of an outer join must be one ta
 | As a value | `WHERE sold > (SELECT avg(sold) FROM sales)` |
 | In a list | `WHERE city IN (SELECT city FROM shops)`, also with `NOT IN` |
 | As a test | `WHERE EXISTS (SELECT 1 FROM shops WHERE shops.city = sales.city)`, also with `NOT EXISTS` |
+| Compared with all rows | `WHERE sold > ALL (SELECT ...)`, `WHERE sold > ANY (SELECT ...)` |
+| For several values | `WHERE (city, day) IN (SELECT city, day FROM closed)`, only as a condition of `WHERE` and without `NOT` |
 
-A subquery can use columns of the query around it, as the last example does. If such a subquery stands for a value, it must be an aggregate, such as the average of each city:
+A subquery can use columns of the query around it, as the last example does. If such a subquery stands for a value, it must give at most one row for each row outside. An aggregate does, such as the average of each city, and so does `LIMIT 1`:
 
 ```sql
 SELECT city, sold
@@ -134,16 +153,38 @@ SELECT city, day, sold FROM sales
 QUALIFY row_number() OVER (PARTITION BY city ORDER BY sold DESC) = 1;
 ```
 
+`EXCLUDE CURRENT ROW`, `GROUP` or `TIES` after a frame leaves rows out. `lag(x IGNORE NULLS)` and the like skip `NULL`.
+
 Several functions can share a window with a name: `sum(sold) OVER w ... WINDOW w AS (PARTITION BY city)`. [Window functions](/reference/expressions#window-functions) lists them.
 
 ## UNION, INTERSECT and EXCEPT
 
-`UNION` gives the rows of both queries, `INTERSECT` those that are in both, and `EXCEPT` those that are only in the first. They drop repeated rows, unless you add `ALL`.
+`UNION` gives the rows of both queries, `INTERSECT` those that are in both, and `EXCEPT` those that are only in the first. They drop repeated rows, unless you add `ALL`. `UNION BY NAME` matches columns by their names instead of their order, and fills the missing ones with `NULL`.
+
+## PIVOT and UNPIVOT
+
+`PIVOT` turns values into columns, here one for each city:
+
+```sql
+PIVOT sales ON city USING sum(sold) GROUP BY day;
+```
+
+Without `IN`, it finds the values itself, up to 1000. `ON city IN ('Bern', 'Basel')` lists them. Without `GROUP BY`, all columns that are not used otherwise form the groups, and without `USING` it counts rows. The form of the SQL standard works too: `FROM sales PIVOT (sum(sold) FOR city IN ('Bern', 'Basel') GROUP BY day)`.
+
+`UNPIVOT` turns columns into rows, and leaves out `NULL` unless you write `INCLUDE NULLS`:
+
+```sql
+UNPIVOT months ON jan, feb, mar INTO NAME month VALUE sold;
+```
+
+## SUMMARIZE and DESCRIBE
+
+`SUMMARIZE sales` shows for each column its type, smallest and largest value, number of different values, average, spread, quartiles and share of `NULL`. `DESCRIBE` shows names and types. Both take a table or a query, and can stand in `FROM (...)`.
 
 ## ORDER BY, LIMIT and OFFSET
 
-`ORDER BY` takes names or positions from the `SELECT` list, or other expressions, each with `ASC` or `DESC`. The default is `ASC`. `NULL` comes last in both directions, unless you write `NULLS FIRST`.
+`ORDER BY` takes names or positions from the `SELECT` list, or other expressions, each with `ASC` or `DESC`. The default is `ASC`. `NULL` comes last in both directions, unless you write `NULLS FIRST`. `ORDER BY ALL` sorts by every column from left to right.
 
 Without `ORDER BY`, the rows come in any order, which can change between runs.
 
-`LIMIT 10 OFFSET 20` skips 20 rows and returns the next 10. Both take whole numbers.
+`LIMIT 10 OFFSET 20` skips 20 rows and returns the next 10. Both take whole numbers, also as constant calculations. `LIMIT 10%` returns a tenth of the rows, and `FETCH FIRST 10 ROWS ONLY` is another way to write `LIMIT 10`.
