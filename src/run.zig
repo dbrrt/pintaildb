@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const Pool = @import("pool.zig").Pool;
 const sorting = @import("sort.zig");
 const sql = @import("sql.zig");
+const boxed = @import("boxed.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
 const Allocator = std.mem.Allocator;
@@ -1321,6 +1322,8 @@ pub const Aggregate = struct {
     known: ?i64 = null,
     /// Digits after the point of what is summed.
     scale: u8 = 0,
+    /// A sum above 64 bits needs two columns: what is above the lowest 63 bits, and those.
+    part: enum { all, high, low } = .all,
 };
 
 pub const GroupColumn = struct {
@@ -1459,15 +1462,17 @@ const Output = struct {
             .sum128 => copyWith(rows, out, valid, struct {
                 at: usize,
                 count: usize,
+                part: @FieldType(Aggregate, "part"),
                 overflow: *bool,
                 inline fn of(c: @This(), row: [*]const u64) ?i64 {
                     if (row[c.count] == 0) return null;
+                    if (c.part != .all) return halfOf(sum128(@constCast(row), c.at).*, c.part);
                     return std.math.cast(i64, sum128(@constCast(row), c.at).*) orelse {
                         c.overflow.* = true;
                         return 0;
                     };
                 }
-            }{ .at = state.at, .count = count, .overflow = overflow }),
+            }{ .at = state.at, .count = count, .part = a.part, .overflow = overflow }),
             .sum_double, .min_double, .max_double => copyWith(rows, out, valid, struct {
                 at: usize,
                 count: usize,
@@ -1486,6 +1491,10 @@ const Output = struct {
         return true;
     }
 
+    fn halfOf(sum: i128, part: @FieldType(Aggregate, "part")) i64 {
+        return if (part == .high) @intCast(sum >> 63) else @intCast(sum & std.math.maxInt(i64));
+    }
+
     /// NULLs take the place of a value of the column, so that they do not widen it.
     inline fn copyWith(rows: []const [*]const u64, out: []i64, valid: *Mask, what: anytype) void {
         var other: i64 = 0;
@@ -1493,6 +1502,12 @@ const Output = struct {
             if (what.of(row)) |x| other = x else valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
             v.* = other;
         }
+    }
+
+    /// Which half of a sum a column is, if it is one.
+    fn partOf(o: *const Output, column: usize) ?@FieldType(Aggregate, "part") {
+        const source = o.columns[column].source;
+        return if (source == .aggregate and source.aggregate.part != .all) source.aggregate.part else null;
     }
 
     fn cell(o: *const Output, row: [*]const u64, column: usize) Cell {
@@ -1589,12 +1604,16 @@ const Merger = struct {
     chunks: std.ArrayList(Chunk) = .empty,
     arena: std.heap.ArenaAllocator,
     overflow: bool = false,
+    /// Rows that were written already, in case that has to be done again.
+    written: std.ArrayList([*]const u64) = .empty,
 
     const Shared = struct {
         gpa: Allocator,
         plan: *const GroupPlan,
         workers: []Worker,
         output: *const Output,
+        /// Whether a sum can turn out to be too large for 64 bits.
+        keeps: bool,
         next: std.atomic.Value(usize) = .init(0),
     };
 
@@ -1612,6 +1631,7 @@ const Merger = struct {
             // While the rows are still in the cache.
             if (m.best.ordered or m.best.limit != std.math.maxInt(usize)) continue;
             try m.writeChunks();
+            if (m.shared.keeps) try m.written.appendSlice(m.shared.gpa, m.best.items.items);
             m.best.items.clearRetainingCapacity();
         }
     }
@@ -1758,7 +1778,7 @@ const Merger = struct {
                     var other: i64 = 0;
                     for (values, part, 0..) |*v, row, i| {
                         switch (output.cell(row, c)) {
-                            .integer => |x| other = std.math.cast(i64, x) orelse over: {
+                            .integer => |x| other = if (output.partOf(c)) |half| Output.halfOf(x, half) else std.math.cast(i64, x) orelse over: {
                                 m.overflow = true;
                                 break :over 0;
                             },
@@ -1796,8 +1816,10 @@ pub fn groupTable(
     pool: *Pool,
     diag: *sql.Diagnostic,
 ) sql.Error!*table.Table {
-    const output: Output = .{ .plan = plan, .columns = columns, .order = order, .having = having };
-    var shared: Merger.Shared = .{ .gpa = gpa, .plan = plan, .workers = workers, .output = &output };
+    var output: Output = .{ .plan = plan, .columns = columns, .order = order, .having = having };
+    var shared: Merger.Shared = .{ .gpa = gpa, .plan = plan, .workers = workers, .output = &output, .keeps = for (columns) |c| {
+        if (isLarge(plan, c)) break true;
+    } else false };
     var groups: usize = 0;
     for (workers) |*w| groups += if (w.grouper.?.spilling) 1 << 20 else w.grouper.?.groups.count;
     const mergers = try arena.alloc(Merger, if (groups < 10_000) 1 else pool.size());
@@ -1807,6 +1829,7 @@ pub fn groupTable(
         .best = .{ .gpa = gpa, .context = &output, .ordered = order.len > 0, .limit = limit orelse std.math.maxInt(usize) },
     };
     defer for (mergers) |*m| {
+        m.written.deinit(gpa);
         m.best.items.deinit(gpa);
         gpa.free(m.slots);
         m.arena.deinit();
@@ -1822,15 +1845,95 @@ pub fn groupTable(
         best.cut();
     }
     pool.parallel(Merger, mergers, Merger.write);
+    var wide = false;
+    for (mergers) |*m| {
+        if (m.err) |e| return e;
+        wide = wide or m.overflow;
+    }
+    var written = columns;
+    var halves: std.ArrayList(GroupColumn) = .empty;
+    if (wide) {
+        // The groups are written again, with each sum that can be so large in two columns.
+        for (columns) |c| {
+            try halves.append(arena, c);
+            if (!isLarge(plan, c)) continue;
+            halves.items[halves.items.len - 1].source.aggregate.part = .high;
+            halves.items[halves.items.len - 1].info.type = .{ .kind = .bigint };
+            try halves.append(arena, halves.items[halves.items.len - 1]);
+            halves.items[halves.items.len - 1].source.aggregate.part = .low;
+        }
+        written = halves.items;
+        output.columns = written;
+        for (mergers) |*m| {
+            m.chunks = .empty;
+            m.overflow = false;
+            try m.best.items.appendSlice(gpa, m.written.items);
+        }
+        pool.parallel(Merger, mergers, Merger.write);
+    }
     var chunks: std.ArrayList(Chunk) = .empty;
     for (mergers) |*m| {
         if (m.err) |e| return e;
         if (m.overflow) return diag.fail("a sum does not fit in 64 bits", .{});
         try chunks.appendSlice(arena, m.chunks.items);
     }
-    const infos = try arena.alloc(ColumnInfo, columns.len);
-    for (infos, columns) |*info, c| info.* = c.info;
-    return tableOf(arena, chunks.items, infos, pool);
+    const infos = try arena.alloc(ColumnInfo, written.len);
+    for (infos, written) |*info, c| info.* = c.info;
+    const result = try tableOf(arena, chunks.items, infos, pool);
+    return if (wide) joinHalves(arena, result, columns, written) else result;
+}
+
+fn isLarge(plan: *const GroupPlan, c: GroupColumn) bool {
+    if (c.source != .aggregate) return false;
+    const a = c.source.aggregate;
+    return a.func == .sum and a.known == null and plan.states[a.state].kind == .sum128;
+}
+
+/// Sums that all fit in 64 bits after all are such numbers again. The others become wide ones.
+fn joinHalves(arena: Allocator, t: *table.Table, columns: []const GroupColumn, written: []const GroupColumn) Allocator.Error!*table.Table {
+    const result = try arena.create(table.Table);
+    result.* = t.*;
+    result.columns = try arena.alloc(table.Column, columns.len);
+    var at: usize = 0;
+    for (result.columns, columns) |*to, c| {
+        to.* = t.columns[at];
+        at += 1;
+        if (written[at - 1].source != .aggregate or written[at - 1].source.aggregate.part == .all) continue;
+        const high = &t.columns[at - 1];
+        const low = &t.columns[at];
+        at += 1;
+        to.type = c.info.type;
+        const values = try arena.alloc(i64, t.rows);
+        const sums = try arena.alloc(i128, t.rows);
+        var fits = true;
+        for (sums, 0..) |*sum, row| {
+            const there = high.valid == null or table.getBit(high.valid.?, row);
+            sum.* = if (there) (cellOf(high, row).integer << 63) + cellOf(low, row).integer else 0;
+            fits = fits and std.math.cast(i64, sum.*) != null;
+        }
+        to.values = .{ .w64 = values };
+        if (fits) {
+            for (values, sums) |*v, sum| v.* = @intCast(sum);
+            to.min, to.max = if (t.rows == 0) .{ 0, 0 } else to.values.range();
+            continue;
+        }
+        const items = try arena.alloc([]const u8, t.rows);
+        const bytes = try arena.alloc([16]u8, t.rows);
+        for (values, items, bytes, sums, 0..) |*v, *item, *b, sum, i| {
+            v.* = @intCast(i);
+            b.* = boxed.putWide(sum);
+            item.* = b;
+        }
+        const equal = try arena.create(table.Equal);
+        equal.* = .unknown;
+        const strings = try arena.create(table.Strings);
+        strings.* = .{ .items = items, .repeats = equal, .temporary = true };
+        to.strings = strings;
+        to.type = if (c.info.type.kind == .decimal) .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = c.info.type.scale } else .huge;
+        to.min = 0;
+        to.max = @intCast(t.rows - 1);
+    }
+    return result;
 }
 
 // ---------------------------------------------------------------------------------------------

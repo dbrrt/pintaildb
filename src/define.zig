@@ -4,12 +4,12 @@ const std = @import("std");
 const table = @import("table.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { view, macro, table_macro, sequence, schema, prepared, variable };
+pub const Kind = enum { view, macro, table_macro, sequence, schema, prepared, variable, type };
 
 pub const Definition = struct {
     kind: Kind,
     name: []const u8,
-    /// A query, an expression, or the value of a variable. `null_text` for NULL.
+    /// A query, an expression, the name of a type, or the value of a variable. `null_text` for NULL.
     text: []const u8 = "",
     /// Columns of a view, or parameters of a macro.
     names: []const []const u8 = &.{},

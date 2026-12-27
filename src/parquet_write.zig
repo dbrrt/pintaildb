@@ -14,7 +14,7 @@ const Column = table.Column;
 const Table = table.Table;
 
 /// Numbers of the format.
-const Physical = enum(u8) { boolean = 0, int32 = 1, int64 = 2, double = 5, bytes = 6 };
+const Physical = enum(u8) { boolean = 0, int32 = 1, int64 = 2, float = 4, double = 5, bytes = 6 };
 const Encoding = struct {
     const plain = 0;
     const rle = 3;
@@ -99,12 +99,13 @@ const Stored = struct {
         // What was computed can be too large for the type that it comes from.
         if (t.kind == .bigint and rows > 0 and (c.min < t.range()[0] or c.max > t.range()[1])) t.bits = 64;
         return .{ .type = t, .physical = switch (t.kind) {
-            .bigint => if (t.bits <= 32) .int32 else .int64,
+            .bigint => if (t.bits <= 33) .int32 else .int64,
             .decimal => if (t.precision <= 9 and (rows == 0 or (c.min >= std.math.minInt(i32) and c.max <= std.math.maxInt(i32)))) .int32 else .int64,
             .date => .int32,
             .timestamp => .int64,
             .boolean => .boolean,
-            .double => .double,
+            .double => if (t.bits == 32) .float else .double,
+            .time => .int64,
             .varchar => .bytes,
         } };
     }
@@ -115,26 +116,30 @@ const Stored = struct {
         try t.int(3, 1); // can be NULL
         try t.text(4, name);
         const converted: ?i64 = switch (k.type.kind) {
-            .varchar => 0,
+            .varchar => if (k.type.isText()) 0 else null,
             .decimal => 5,
             .date => 6,
             .bigint => switch (k.type.bits) {
+                9 => 11,
+                17 => 12,
+                33 => 13,
+                63 => 14,
                 8 => 15,
                 16 => 16,
                 32 => 17,
                 else => 18,
             },
             // The old way to say it means UTC, which these times are not.
-            .timestamp, .boolean, .double => null,
+            .timestamp, .time, .boolean, .double => null,
         };
         if (converted) |v| try t.int(6, v);
         if (k.type.kind == .decimal) {
             try t.int(7, k.type.scale);
             try t.int(8, k.type.precision);
         }
-        if (k.type.kind == .timestamp) {
+        if (k.type.kind == .timestamp or k.type.kind == .time) {
             const logical = try t.begin(10);
-            const timestamp = try t.begin(8);
+            const timestamp = try t.begin(if (k.type.kind == .time) 7 else 8);
             try t.truth(1, false);
             const unit = try t.begin(2);
             try t.end(try t.begin(2)); // microseconds
@@ -221,7 +226,7 @@ const Chunk = struct {
             };
             return;
         }
-        const width: usize = if (c.kind.physical == .int32) 4 else 8;
+        const width: usize = if (c.kind.physical == .int32 or c.kind.physical == .float) 4 else 8;
         const out = try page.addManyAsSlice(arena, n * width);
         var at: usize = 0;
         var min: i64 = std.math.maxInt(i64);
@@ -229,14 +234,15 @@ const Chunk = struct {
         var least = std.math.inf(f64);
         var most = -std.math.inf(f64);
         var strange = false;
+        const floating = c.kind.type.kind == .double;
         switch (c.column.values) {
             inline else => |items| for (items[c.from..c.to], c.from..) |v, row| {
                 if (!c.there(row)) continue;
-                if (width == 4) std.mem.writeInt(i32, out[at..][0..4], @intCast(v), .little) else std.mem.writeInt(i64, out[at..][0..8], v, .little);
+                if (c.kind.physical == .float) std.mem.writeInt(u32, out[at..][0..4], @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(@as(i64, v)))))), .little) else if (width == 4) std.mem.writeInt(i32, out[at..][0..4], @truncate(v), .little) else std.mem.writeInt(i64, out[at..][0..8], v, .little);
                 at += width;
                 min = @min(min, v);
                 max = @max(max, v);
-                if (c.kind.physical == .double) {
+                if (floating) {
                     const x: f64 = @bitCast(@as(i64, v));
                     strange = strange or std.math.isNan(x);
                     least = @min(least, x);
@@ -246,12 +252,17 @@ const Chunk = struct {
         }
         if (n == 0) return;
         const ends = try arena.alloc([8]u8, 2);
-        if (c.kind.physical == .double) {
+        if (floating) {
             // NaN has no place in an order that all readers share.
             if (strange) return;
             // Zero has two signs, and the range has to hold both.
-            std.mem.writeInt(u64, &ends[0], @bitCast(if (least == 0) -0.0 else least), .little);
-            std.mem.writeInt(u64, &ends[1], @bitCast(if (most == 0) 0.0 else most), .little);
+            if (width == 4) {
+                std.mem.writeInt(u32, ends[0][0..4], @bitCast(@as(f32, @floatCast(if (least == 0) -0.0 else least))), .little);
+                std.mem.writeInt(u32, ends[1][0..4], @bitCast(@as(f32, @floatCast(if (most == 0) 0.0 else most))), .little);
+            } else {
+                std.mem.writeInt(u64, &ends[0], @bitCast(if (least == 0) -0.0 else least), .little);
+                std.mem.writeInt(u64, &ends[1], @bitCast(if (most == 0) 0.0 else most), .little);
+            }
         } else for (ends, [_]i64{ min, max }) |*to, v| std.mem.writeInt(i64, to, v, .little);
         c.range = .{ ends[0][0..width], ends[1][0..width] };
     }
@@ -483,7 +494,7 @@ fn roundTrip(gpa: Allocator, rows: usize, how: Write, threads: usize, random: ?s
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const kinds = [_]table.Type{ .{ .kind = .bigint }, .{ .kind = .bigint, .bits = 16 }, .{ .kind = .decimal, .precision = 9, .scale = 2 }, .{ .kind = .date }, .{ .kind = .timestamp }, .{ .kind = .boolean }, .{ .kind = .double }, .{ .kind = .varchar } };
+    const kinds = [_]table.Type{ .{ .kind = .bigint }, .{ .kind = .bigint, .bits = 16 }, .{ .kind = .decimal, .precision = 9, .scale = 2 }, .{ .kind = .date }, .{ .kind = .timestamp }, .{ .kind = .boolean }, .{ .kind = .double }, .{ .kind = .varchar }, .{ .kind = .double, .bits = 32 }, .{ .kind = .time }, .{ .kind = .bigint, .bits = 9 } };
     var t: Table = .{ .name = "", .columns = try arena.alloc(Column, kinds.len), .rows = rows };
     const texts = try arena.alloc([]const u8, 5);
     for (texts, 0..) |*x, i| x.* = "abcdefgh"[0..i];

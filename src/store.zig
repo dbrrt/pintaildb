@@ -23,7 +23,9 @@ const Error = sql.Error;
 
 const magic = "scaupdb\n";
 /// Goes up with every change of the format.
-const version = 2;
+const version = 3;
+/// The oldest one that can still be read. It has no types with a form.
+const oldest = 2;
 const block_size = 4096;
 /// A multiple of 64, so that a segment starts with a whole word of `valid`.
 const group_rows = 1 << 17;
@@ -107,6 +109,7 @@ const Header = struct {
     block: u64,
     size: u64,
     hash: u64,
+    version: u32 = version,
 
     fn write(h: Header, to: *[block_size]u8) void {
         @memset(to, 0);
@@ -120,8 +123,10 @@ const Header = struct {
     fn read(from: *const [block_size]u8) error{ Damaged, Version }!Header {
         if (!std.mem.eql(u8, from[0..8], magic)) return error.Damaged;
         if (std.mem.readInt(u64, from[48..56], .little) != std.hash.Wyhash.hash(0, from[0..48])) return error.Damaged;
-        if (std.mem.readInt(u32, from[8..12], .little) != version or std.mem.readInt(u32, from[12..16], .little) != block_size) return error.Version;
+        const own = std.mem.readInt(u32, from[8..12], .little);
+        if (own < oldest or own > version or std.mem.readInt(u32, from[12..16], .little) != block_size) return error.Version;
         var h: Header = undefined;
+        h.version = own;
         inline for (.{ "generation", "block", "size", "hash" }, 0..) |name, i| @field(h, name) = std.mem.readInt(u64, from[16 + i * 8 ..][0..8], .little);
         return h;
     }
@@ -143,6 +148,10 @@ pub const Store = struct {
     free: []Extent = &.{},
     end: u64 = 2,
     lock: std.atomic.Mutex = .unlocked,
+    /// Of the catalog.
+    version: u32 = version,
+    /// The parts of the types of its columns.
+    types: std.heap.ArenaAllocator.State = .{},
     /// Set if nobody knows which content the file has now.
     broken: bool = false,
     /// For tests: writing fails after this many times.
@@ -204,6 +213,7 @@ pub const Store = struct {
         const blocks = size / block_size;
         if (h.block < 2 or h.block > blocks or h.size > size - h.block * block_size) return s.damaged(diag);
         s.generation = h.generation;
+        s.version = h.version;
         s.catalog = try gpa.alloc(u8, @intCast(h.size));
         s.catalog_block = h.block;
         s.read(h.block * block_size, s.catalog) catch return s.damaged(diag);
@@ -218,6 +228,7 @@ pub const Store = struct {
         gpa.free(s.free);
         gpa.free(s.name);
         gpa.free(s.path);
+        s.types.promote(gpa).deinit();
         gpa.destroy(s);
     }
 
@@ -374,6 +385,7 @@ pub const Store = struct {
             gpa.free(bytes);
             return s.failed(diag, e);
         };
+        s.version = version;
         gpa.free(old);
         // Without memory for the list, no block is used again until the next time.
         s.findFree(all) catch {
@@ -407,7 +419,8 @@ pub const Store = struct {
             for (t.columns) |c| {
                 try out.text(c.name);
                 const plain = if (c.saved.from == null) c.texts != null else c.saved.plain;
-                for ([_]u8{ kindCode(c.type.kind), c.type.scale, c.type.precision, c.type.bits, @intFromBool(c.not_null), @intFromBool(plain) }) |x| try out.int(u8, x);
+                try encodeType(&out, c.type);
+                for ([_]bool{ c.not_null, plain }) |x| try out.int(u8, @intFromBool(x));
                 // One for each group of rows, so their number is known.
                 for (c.saved.segments.items) |x| {
                     try out.int(u8, @as(u8, @intFromBool(x.nulls)) | @as(u8, @intFromBool(x.bytes > 0)) << 1);
@@ -464,18 +477,9 @@ pub const Store = struct {
 
     fn decodeColumn(s: *Store, in: *In, c: *Column, rows: u32) error{ OutOfMemory, Damaged }!void {
         const gpa = s.gpa;
-        c.type = .{ .kind = kindOf(try in.int(u8)) orelse return error.Damaged };
-        c.type.scale = try in.int(u8);
-        c.type.precision = try in.int(u8);
-        c.type.bits = try in.int(u8);
-        switch (c.type.kind) {
-            .bigint => switch (c.type.bits) {
-                8, 16, 32, 64 => if (c.type.scale != 0) return error.Damaged,
-                else => return error.Damaged,
-            },
-            .decimal => if (c.type.bits != 64 or c.type.precision < 1 or c.type.precision > 18 or c.type.scale > c.type.precision) return error.Damaged,
-            else => if (c.type.bits != 64 or c.type.scale != 0) return error.Damaged,
-        }
+        var arena = s.types.promote(gpa);
+        defer s.types = arena.state;
+        c.type = try decodeType(in, arena.allocator(), s.version, 0);
         c.not_null = try in.flag();
         c.saved.plain = try in.flag();
         c.saved.from = s;
@@ -818,6 +822,7 @@ fn isAllowed(t: table.Type, min: i64, max: i64) bool {
         // More than a timestamp can have.
         .date => min >= -200_000_000 and max <= 200_000_000,
         .varchar => min >= 0,
+        .time => min >= 0 and max <= table.day_micros,
         .timestamp, .double => true,
     };
 }
@@ -832,12 +837,85 @@ fn kindCode(kind: table.Kind) u8 {
         .varchar => 5,
         .boolean => 6,
         .double => 7,
+        .time => 8,
     };
 }
 
 fn kindOf(code: u8) ?table.Kind {
     for (std.enums.values(table.Kind)) |k| if (kindCode(k) == code) return k;
     return null;
+}
+
+fn formCode(form: table.Form) u8 {
+    return switch (form) {
+        .text => 0,
+        .blob => 1,
+        .uuid => 2,
+        .interval => 3,
+        .wide => 4,
+        .member => 5,
+        .list => 6,
+        .record => 7,
+        .map => 8,
+    };
+}
+
+fn encodeType(out: *Out, t: table.Type) Allocator.Error!void {
+    for ([_]u8{ kindCode(t.kind), t.scale, t.precision, t.bits, formCode(t.form) }) |x| try out.int(u8, x);
+    const parts = t.parts orelse return;
+    try out.int(u32, @intCast(parts.names.len));
+    for (parts.names) |name| try out.text(name);
+    try out.int(u32, @intCast(parts.types.len));
+    for (parts.types) |x| try encodeType(out, x);
+}
+
+fn decodeType(in: *In, arena: Allocator, from: u32, depth: usize) error{ OutOfMemory, Damaged }!table.Type {
+    if (depth > 200) return error.Damaged;
+    var t: table.Type = .{ .kind = kindOf(try in.int(u8)) orelse return error.Damaged };
+    t.scale = try in.int(u8);
+    t.precision = try in.int(u8);
+    t.bits = try in.int(u8);
+    if (from > oldest) {
+        const code = try in.int(u8);
+        t.form = for (std.enums.values(table.Form)) |f| {
+            if (formCode(f) == code) break f;
+        } else return error.Damaged;
+    }
+    switch (t.kind) {
+        .bigint => switch (t.bits) {
+            8, 9, 16, 17, 32, 33, 63, 64 => if (t.scale != 0) return error.Damaged,
+            // A list of nothing but NULL.
+            0 => if (depth == 0) return error.Damaged,
+            else => return error.Damaged,
+        },
+        .decimal => if (t.bits != 64 or t.precision < 1 or t.precision > 18 or t.scale > t.precision) return error.Damaged,
+        .double => if ((t.bits != 64 and t.bits != 32) or t.scale != 0) return error.Damaged,
+        else => if (t.bits != 64 or (t.scale != 0 and !t.is(.wide))) return error.Damaged,
+    }
+    if (t.is(.wide) and (t.precision < 1 or t.precision > 39 or t.scale > @min(t.precision, 38))) return error.Damaged;
+    if (t.kind != .varchar and t.form != .text) return error.Damaged;
+    const names: usize, const types: usize = switch (t.form) {
+        .member => .{ 1, 0 },
+        .list => .{ 0, 1 },
+        .map => .{ 0, 1 },
+        .record => .{ 1, 1 },
+        else => return t,
+    };
+    const parts = try arena.create(table.Parts);
+    const n = try in.int(u32);
+    // Each takes some bytes.
+    if (n > in.bytes.len or n > 1 << 16 or (names == 0 and n != 0) or (t.form == .member and n == 0)) return error.Damaged;
+    const own_names = try arena.alloc([]const u8, n);
+    for (own_names) |*name| name.* = try arena.dupe(u8, try in.text());
+    const m = try in.int(u32);
+    if (m > in.bytes.len or (types == 0) != (m == 0) or (t.form != .record and m > 1)) return error.Damaged;
+    if (t.form == .record and n != 0 and n != m) return error.Damaged;
+    const own_types = try arena.alloc(table.Type, m);
+    for (own_types) |*x| x.* = try decodeType(in, arena, from, depth + 1);
+    if (t.form == .map and (!own_types[0].is(.record) or own_types[0].parts.?.types.len != 2)) return error.Damaged;
+    parts.* = .{ .names = own_names, .types = own_types };
+    t.parts = parts;
+    return t;
 }
 
 const Out = struct {
@@ -1003,8 +1081,10 @@ test "a statement that is interrupted at any write has done all or nothing" {
 }
 
 const small_tables = "CREATE TABLE t AS SELECT range AS a, 'text ' || CAST(range AS VARCHAR) AS s, CASE WHEN range % 3 > 0 THEN DATE '2020-01-01' + CAST(range AS INTEGER) END AS d FROM range(50);" ++
-    "CREATE TABLE u (b BOOLEAN, m DECIMAL(9,2), x DOUBLE, i SMALLINT, k VARCHAR); INSERT INTO u VALUES (true, 1.5, 0.1, 7, 'a'), (false, NULL, NULL, -300, 'b'), (NULL, 2, 3, NULL, 'a');";
-const small_query = "SELECT * FROM t; SELECT * FROM u; SELECT k, count(*), min(i), sum(m) FROM u GROUP BY k ORDER BY k; SELECT year(d), max(s) FROM t WHERE d > DATE '2020-01-05' GROUP BY ALL";
+    "CREATE TABLE u (b BOOLEAN, m DECIMAL(9,2), x DOUBLE, i SMALLINT, k VARCHAR); INSERT INTO u VALUES (true, 1.5, 0.1, 7, 'a'), (false, NULL, NULL, -300, 'b'), (NULL, 2, 3, NULL, 'a');" ++
+    "CREATE TABLE v (h HUGEINT, d DECIMAL(30,2), i INTERVAL, b BLOB, g UUID, f FLOAT, t TIME, n UINTEGER, m ENUM('x', 'y'), l INTEGER[], r STRUCT(p INTEGER, q VARCHAR));" ++
+    "INSERT INTO v VALUES (1, 2.5, '1 day', 'ab', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 0.1, '10:00', 4000000000, 'y', '[1, 2]', '{''p'': 1, ''q'': z}'), (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);";
+const small_query = "SELECT * FROM v; SELECT h + 1, d * 2, i + i, f * 2, t + INTERVAL 1 HOUR, m > 'x' FROM v; SELECT * FROM t; SELECT * FROM u; SELECT k, count(*), min(i), sum(m) FROM u GROUP BY k ORDER BY k; SELECT year(d), max(s) FROM t WHERE d > DATE '2020-01-05' GROUP BY ALL";
 
 test "a flipped byte in a database is noticed, or changes nothing" {
     var p: Place = .{ .dir = testing.tmpDir(.{}) };

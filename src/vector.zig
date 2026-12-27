@@ -43,10 +43,13 @@ pub const MathOp = enum {
     trunc,
     /// To so many digits after the point, or before it if the number is negative.
     round,
+    /// To what a FLOAT can be.
+    single,
 
     /// `unit` is a power of ten, for `round`.
     pub inline fn of(comptime op: MathOp, v: f64, unit: f64) f64 {
         return switch (op) {
+            .single => @as(f32, @floatCast(v)),
             .sqrt => @sqrt(v),
             .cbrt => std.math.cbrt(v),
             .exp => @exp(v),

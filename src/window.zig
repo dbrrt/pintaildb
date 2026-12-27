@@ -141,7 +141,7 @@ pub fn compute(gpa: Allocator, arena: Allocator, pool: *Pool, in: Input, flags: 
     const values = try arena.alloc(i64, n);
     const nulls = try arena.alloc(u8, n);
     @memset(nulls, 0);
-    const texts: ?[][]const u8 = if (call.aggregate != null and call.aggregate.?.gives == .text) try arena.alloc([]const u8, n) else null;
+    const texts: ?[][]const u8 = if (call.aggregate != null and call.aggregate.?.givesText()) try arena.alloc([]const u8, n) else null;
     if (texts) |t| @memset(t, "");
     const Job = struct {
         w: Worker,

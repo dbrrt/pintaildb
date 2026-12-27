@@ -1,5 +1,6 @@
 //! SQL text to syntax tree. Everything is allocated in the arena passed to `Parser`.
 const std = @import("std");
+const boxed = @import("boxed.zig");
 const table = @import("table.zig");
 const define = @import("define.zig");
 const Definitions = define.Definitions;
@@ -174,11 +175,12 @@ pub fn alike(a: *const Select, b: *const Select) bool {
 
 /// Whether each call gives another value. The same call, in one place, has one value for each row.
 pub fn isVolatile(name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(name, "random") or std.ascii.eqlIgnoreCase(name, "nextval");
+    return std.ascii.eqlIgnoreCase(name, "random") or std.ascii.eqlIgnoreCase(name, "uuid") or std.ascii.eqlIgnoreCase(name, "gen_random_uuid") or std.ascii.eqlIgnoreCase(name, "nextval");
 }
 
 fn compare(a: anytype, b: @TypeOf(a), comptime deep: bool) bool {
     const T = @TypeOf(a);
+    if (T == table.Type) return a.same(b);
     switch (@typeInfo(T)) {
         .pointer => |p| {
             if (p.size == .one) return if (p.child == Select and !deep) a == b else a == b or compare(a.*, b.*, deep);
@@ -801,7 +803,7 @@ pub const Parser = struct {
             exists = .replace;
         }
         const temporary = try p.accept("temp") or try p.accept("temporary");
-        const kind: ?define.Kind = if (try p.accept("table")) null else if (try p.accept("view")) .view else if (try p.accept("macro") or try p.accept("function")) .macro else if (try p.accept("sequence")) .sequence else if (try p.accept("schema")) .schema else return p.unexpected("TABLE, VIEW, MACRO, SEQUENCE or SCHEMA");
+        const kind: ?define.Kind = if (try p.accept("table")) null else if (try p.accept("view")) .view else if (try p.accept("macro") or try p.accept("function")) .macro else if (try p.accept("sequence")) .sequence else if (try p.accept("schema")) .schema else if (try p.accept("type")) .type else return p.unexpected("TABLE, VIEW, MACRO, SEQUENCE, SCHEMA or TYPE");
         if (try p.accept("if")) {
             try p.expect("not");
             try p.expect("exists");
@@ -823,6 +825,11 @@ pub const Parser = struct {
     fn definition(p: *Parser, kind: define.Kind) Error!define.Definition {
         var result: define.Definition = .{ .kind = kind, .name = try p.tableName() };
         switch (kind) {
+            .type => {
+                try p.expect("as");
+                // With all that other names stand for.
+                result.text = try (try p.typeName()).name(p.arena);
+            },
             .view => {
                 result.names = try p.columnNames();
                 try p.expect("as");
@@ -1014,7 +1021,7 @@ pub const Parser = struct {
     }
 
     fn drop(p: *Parser) Error!Statement {
-        const kinds = .{ .{ "view", .view }, .{ "macro", .macro }, .{ "function", .macro }, .{ "sequence", .sequence }, .{ "schema", .schema } };
+        const kinds = .{ .{ "view", .view }, .{ "macro", .macro }, .{ "function", .macro }, .{ "sequence", .sequence }, .{ "schema", .schema }, .{ "type", .type } };
         const kind: ?define.Kind = inline for (kinds) |k| {
             if (try p.accept(k[0])) break k[1];
         } else table: {
@@ -1449,6 +1456,67 @@ pub const Parser = struct {
     }
 
     fn typeName(p: *Parser) Error!table.Type {
+        try p.nest();
+        defer p.depth -= 1;
+        var t = try p.oneType();
+        while (try p.accept("[")) {
+            if (p.token.tag == .number) return p.diag.fail("arrays of a fixed length are not supported yet", .{});
+            try p.expect("]");
+            t = try p.typeOf(.list, &.{}, &.{t});
+        }
+        return t;
+    }
+
+    fn typeOf(p: *Parser, form: table.Form, names: []const []const u8, types: []const table.Type) Error!table.Type {
+        const parts = try p.arena.create(table.Parts);
+        parts.* = .{ .names = names, .types = try p.arena.dupe(table.Type, types) };
+        return .{ .kind = .varchar, .form = form, .parts = parts };
+    }
+
+    /// Null if it is none of those that have others inside, or names.
+    fn compoundType(p: *Parser) Error!?table.Type {
+        if (try p.accept("enum")) {
+            try p.expect("(");
+            var names: std.ArrayList([]const u8) = .empty;
+            while (true) {
+                const at_ = p.token.text;
+                const name = try p.string();
+                for (names.items) |n| if (std.mem.eql(u8, n, name)) return p.diag.failAt(at_, "the value '{s}' is there twice", .{name});
+                try names.append(p.arena, name);
+                if (names.items.len > 1 << 16) return p.diag.fail("an ENUM has up to 65536 values", .{});
+                if (!try p.accept(",")) break;
+            }
+            try p.expect(")");
+            return try p.typeOf(.member, names.items, &.{});
+        }
+        if (try p.accept("struct") or try p.accept("row")) {
+            try p.expect("(");
+            var names: std.ArrayList([]const u8) = .empty;
+            var types: std.ArrayList(table.Type) = .empty;
+            while (true) {
+                const at_ = p.token.text;
+                const name = try p.identifier();
+                for (names.items) |n| if (std.ascii.eqlIgnoreCase(n, name)) return p.diag.failAt(at_, "the field {s} is there twice", .{name});
+                try names.append(p.arena, name);
+                try types.append(p.arena, try p.typeName());
+                if (!try p.accept(",")) break;
+            }
+            try p.expect(")");
+            return try p.typeOf(.record, names.items, types.items);
+        }
+        if (try p.accept("map")) {
+            try p.expect("(");
+            const key = try p.typeName();
+            try p.expect(",");
+            const value = try p.typeName();
+            try p.expect(")");
+            return try p.typeOf(.map, &.{}, &.{try p.typeOf(.record, &.{ "key", "value" }, &.{ key, value })});
+        }
+        return null;
+    }
+
+    fn oneType(p: *Parser) Error!table.Type {
+        if (try p.compoundType()) |t| return t;
         const simple = .{
             .{ "bigint", .bigint, 64 },       .{ "int", .bigint, 32 },         .{ "integer", .bigint, 32 },
             .{ "smallint", .bigint, 16 },     .{ "tinyint", .bigint, 8 },      .{ "date", .date, 64 },
@@ -1456,7 +1524,13 @@ pub const Parser = struct {
             .{ "text", .varchar, 64 },        .{ "boolean", .boolean, 64 },    .{ "double", .double, 64 },
             .{ "string", .varchar, 64 },      .{ "bool", .boolean, 64 },       .{ "int8", .bigint, 64 },
             .{ "int4", .bigint, 32 },         .{ "int2", .bigint, 16 },        .{ "long", .bigint, 64 },
-            .{ "float8", .double, 64 },
+            .{ "float8", .double, 64 },       .{ "float", .double, 32 },       .{ "real", .double, 32 },
+            .{ "float4", .double, 32 },       .{ "time", .time, 64 },          .{ "utinyint", .bigint, 9 },
+            .{ "usmallint", .bigint, 17 },    .{ "uinteger", .bigint, 33 },    .{ "ubigint", .bigint, 63 },
+            .{ "uint8", .bigint, 9 },         .{ "uint16", .bigint, 17 },      .{ "uint32", .bigint, 33 },
+            .{ "uint64", .bigint, 63 },       .{ "int1", .bigint, 8 },         .{ "int16", .bigint, 16 },
+            .{ "int32", .bigint, 32 },        .{ "int64", .bigint, 64 },       .{ "short", .bigint, 16 },
+            .{ "signed", .bigint, 32 },       .{ "bpchar", .varchar, 64 },     .{ "char", .varchar, 64 },
         };
         inline for (simple) |t| if (try p.accept(t[0])) {
             if (t[1] == .varchar and try p.accept("(")) { // the length means nothing, as in DuckDB
@@ -1465,13 +1539,28 @@ pub const Parser = struct {
             }
             return .{ .kind = t[1], .bits = t[2] };
         };
-        if (!try p.accept("decimal") and !try p.accept("numeric")) return p.unexpected("a type that is supported");
-        try p.expect("(");
+        const boxed_ = .{
+            .{ "hugeint", .wide, 39 }, .{ "int128", .wide, 39 },    .{ "blob", .blob, 18 }, .{ "bytea", .blob, 18 },
+            .{ "binary", .blob, 18 },  .{ "varbinary", .blob, 18 }, .{ "uuid", .uuid, 18 }, .{ "interval", .interval, 18 },
+        };
+        inline for (boxed_) |t| if (try p.accept(t[0])) return .{ .kind = .varchar, .form = t[1], .precision = t[2] };
+        if (p.token.tag == .word or p.token.tag == .quoted) if (p.definitions) |d| {
+            const name = if (p.token.tag == .word) p.token.text else p.token.text[1 .. p.token.text.len - 1];
+            if (d.find(.type, name)) |what| {
+                try p.advance();
+                var inner: Parser = .{ .arena = p.arena, .source = what.text, .diag = p.diag, .depth = p.depth };
+                try inner.advance();
+                return inner.typeName();
+            }
+        };
+        if (!try p.accept("decimal") and !try p.accept("numeric") and !try p.accept("dec")) return p.unexpected("a type that is supported");
+        if (!try p.accept("(")) return .{ .kind = .decimal, .scale = 3, .precision = 18 };
         const precision = try p.unsigned();
         const scale = if (try p.accept(",")) try p.unsigned() else 0;
         try p.expect(")");
-        if (precision < 1 or precision > 18 or scale > precision)
-            return p.diag.fail("DECIMAL({d},{d}) is not supported: the precision goes up to 18", .{ precision, scale });
+        if (precision < 1 or precision > 38 or scale > precision)
+            return p.diag.fail("DECIMAL({d},{d}) is not supported: the precision goes up to 38", .{ precision, scale });
+        if (precision > 18) return .{ .kind = .varchar, .form = .wide, .scale = @intCast(scale), .precision = @intCast(precision) };
         return .{ .kind = .decimal, .scale = @intCast(scale), .precision = @intCast(precision) };
     }
 
@@ -3058,8 +3147,14 @@ pub const Parser = struct {
                 const text = if (std.mem.indexOfScalar(u8, written, '_') == null) written else try std.mem.replaceOwned(u8, p.arena, written, "_", "");
                 if (std.mem.indexOfAny(u8, text, "eE") != null) return p.new(.{ .double = std.fmt.parseFloat(f64, text) catch
                     return p.diag.fail("the number {s} is not supported", .{text}) });
-                const parsed = table.parseDecimal(text) orelse
-                    return p.diag.fail("the number {s} is not supported", .{text});
+                const parsed = table.parseDecimal(text) orelse {
+                    // Too large for 64 bits.
+                    const point = std.mem.indexOfScalar(u8, text, '.');
+                    const digits = text.len - @intFromBool(point != null);
+                    if (digits > 39 or (point != null and digits > 38)) return p.diag.fail("the number {s} is not supported", .{text});
+                    const t: table.Type = if (point) |at_| .{ .kind = .varchar, .form = .wide, .precision = @intCast(digits), .scale = @intCast(text.len - at_ - 1) } else .huge;
+                    return p.new(.{ .cast = .{ .value = try p.new(.{ .string = text }), .type = t } });
+                };
                 return p.new(.{ .number = .{ .value = parsed.value, .scale = parsed.scale } });
             },
             .string => return p.new(.{ .string = try p.string() }),
@@ -3098,6 +3193,7 @@ pub const Parser = struct {
                     const text = try p.string();
                     return p.new(.{ .timestamp = table.readTimestamp(text) orelse return p.diag.fail("'{s}' is not a timestamp", .{text}) });
                 }
+                if (p.token.tag == .string) if (literalType(name)) |t| return p.new(.{ .cast = .{ .value = try p.new(.{ .string = try p.string() }), .type = t } });
                 if (std.ascii.eqlIgnoreCase(name, "interval")) {
                     if (p.token.tag == .string or p.token.tag == .number) return p.interval();
                     // INTERVAL (n) MINUTE
@@ -3288,12 +3384,21 @@ pub const Parser = struct {
         return p.new(.{ .date = table.readDate(text) orelse return p.diag.fail("'{s}' is not a date", .{text}) });
     }
 
+    /// The types of literals such as TIME '12:30'.
+    fn literalType(name: []const u8) ?table.Type {
+        inline for (.{ .{ "time", table.Type{ .kind = .time } }, .{ "hugeint", table.Type.huge }, .{ "blob", table.Type{ .kind = .varchar, .form = .blob } }, .{ "uuid", table.Type{ .kind = .varchar, .form = .uuid } }, .{ "float", table.Type{ .kind = .double, .bits = 32 } }, .{ "real", table.Type{ .kind = .double, .bits = 32 } }, .{ "double", table.Type{ .kind = .double } }, .{ "integer", table.Type{ .kind = .bigint, .bits = 32 } }, .{ "bigint", table.Type{ .kind = .bigint } }, .{ "varchar", table.Type{ .kind = .varchar } } }) |known|
+            if (std.ascii.eqlIgnoreCase(name, known[0])) return known[1];
+        return null;
+    }
+
     fn interval(p: *Parser) Error!*const Expr {
         const text = if (p.token.tag == .string) try p.string() else text: {
             const t = p.token.text;
             try p.advance();
             break :text t;
         };
+        if (p.token.tag != .word or unitWord(p.token.text) == null) if (boxed.parseInterval(text)) |x| if (@abs(x.months) <= 1_200_000 and @abs(x.days) <= table.max_days)
+            return p.new(.{ .interval = .{ .months = x.months, .days = x.days, .micros = x.micros } });
         var parts = std.mem.tokenizeScalar(u8, text, ' ');
         var result: @FieldType(Expr, "interval") = .{ .months = 0, .days = 0 };
         var number = parts.next();
@@ -3323,6 +3428,11 @@ pub const Parser = struct {
         if (@abs(micros) > table.max_days * table.day_micros or @abs(result.months) > 1_200_000)
             return p.diag.fail("an interval goes up to 100000 years", .{});
         return p.new(.{ .interval = result });
+    }
+
+    /// With or without an s at its end.
+    fn unitWord(name: []const u8) ?table.TimeUnit {
+        return unitOf(name) orelse if (name.len > 1) unitOf(name[0 .. name.len - 1]) else null;
     }
 
     fn unitOf(name: []const u8) ?table.TimeUnit {

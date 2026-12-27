@@ -14,6 +14,7 @@ const write = @import("write.zig");
 const parquet = @import("parquet.zig");
 const rewrite = @import("rewrite.zig").rewrite;
 const Allocator = std.mem.Allocator;
+const boxed = @import("boxed.zig");
 const functions = @import("function.zig");
 const unicode = @import("unicode.zig");
 const aggregation = @import("aggregate.zig");
@@ -416,7 +417,7 @@ pub const Engine = struct {
     /// Gives the columns other types and names.
     pub fn convert(e: *Engine, t: *const Table, types: []const Type, names: []const []const u8) Error!*const Table {
         const same = for (t.columns, types) |c, to| {
-            if (!std.meta.eql(c.type, to)) break false;
+            if (!c.type.same(to)) break false;
         } else true;
         if (same) return e.rename(t, names);
         const b = try e.blockOf(t);
@@ -676,11 +677,8 @@ pub const Engine = struct {
 
     /// The type that holds the values of both.
     fn common(e: *Engine, x: Type, y: Type) Error!Type {
-        if (Block.isNumber(x) and Block.isNumber(y)) return .{ .kind = if (x.scale + y.scale > 0) .decimal else .bigint, .scale = @max(x.scale, y.scale) };
-        if ((x.kind == .double and Block.isNumber(y)) or (y.kind == .double and Block.isNumber(x))) return .{ .kind = .double };
-        if (x.kind == y.kind) return x;
-        if ((x.kind == .date and y.kind == .timestamp) or (x.kind == .timestamp and y.kind == .date)) return .{ .kind = .timestamp };
-        return e.diag.fail("{s} and {s} have no common type", .{ @tagName(x.kind), @tagName(y.kind) });
+        if (try boxed.common(e.arena, x, y)) |t| return t;
+        return e.diag.fail("{s} and {s} have no common type", .{ x.word(), y.word() });
     }
 
     fn setOperation(e: *Engine, op: sql.SetOp, all: bool, left: *const Table, right: *const Table) Error!*const Table {
@@ -883,7 +881,8 @@ pub const Engine = struct {
         view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
         for (view.columns, t.columns) |*c, *base| {
             c.declared = c.type.bits;
-            c.type.bits = 64;
+            // A FLOAT stays one.
+            if (c.type.kind != .double) c.type.bits = 64;
             if (base.saved.from != null or base.parquet != null) c.base = base else if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
         }
         return view;
@@ -1170,9 +1169,20 @@ const Grouping = struct {
             try g.aggregates.append(g.block.e.arena, .{ .func = .other, .arg = null, .distinct = false, .expr = e, .more = try g.block.otherAggregate(m) });
             return g.aggregates.items.len - 1;
         }
+        const arg = if (a.arg) |x| try g.block.value(x) else null;
+        if (a.func == .sum and arg != null and g.block.at(arg.?).type.is(.wide)) {
+            for (g.aggregates.items, 0..) |other, i| if (other.expr) |x| if (sql.equal(x, e)) return i;
+            const more: Expr.More = .{ .function = aggregation.find("wide_sum").?, .args = try g.block.e.arena.dupe(*const Expr, &.{a.arg.?}), .distinct = a.distinct };
+            try g.aggregates.append(g.block.e.arena, .{ .func = .other, .arg = null, .distinct = false, .expr = e, .more = try g.block.otherAggregate(&more) });
+            return g.aggregates.items.len - 1;
+        }
+        const as_double = a.func == .avg and arg != null and g.block.at(arg.?).type.is(.wide);
+        // A cast is another node each time.
+        if (as_double) for (g.aggregates.items, 0..) |other, i| if (other.expr) |x| if (sql.equal(x, e)) return i;
         const item: Item = .{
             .func = a.func,
-            .arg = if (a.arg) |arg| try g.block.value(arg) else null,
+            .arg = if (as_double) try g.block.toDouble(arg.?) else arg,
+            .expr = if (as_double) e else null,
             .distinct = a.distinct and a.func != .min and a.func != .max,
         };
         for (g.aggregates.items, 0..) |other, i| if (std.meta.eql(item, other)) return i;
@@ -1666,6 +1676,7 @@ pub const Block = struct {
     /// The time when the query started, in UTC.
     fn nowNamed(b: *Block, name: []const u8) Error!?NodeIndex {
         const is = std.ascii.eqlIgnoreCase;
+        if (is(name, "current_time") or is(name, "get_current_time")) return try b.castTo((try b.nowNamed("now")).?, .{ .kind = .time }, true);
         const day = is(name, "current_date") or is(name, "today");
         if (!day and !is(name, "now") and !is(name, "current_timestamp") and !is(name, "get_current_timestamp") and !is(name, "current_localtimestamp") and !is(name, "localtimestamp") and !is(name, "transaction_timestamp")) return null;
         const e = b.e;
@@ -1758,7 +1769,42 @@ pub const Block = struct {
     fn textOf(b: *const Block, index: NodeIndex) ?[]const u8 {
         const n = b.at(index);
         const v = b.constantOf(index) orelse return null;
+        return if (n.type.isText()) n.strings.?.items[@intCast(v)] else null;
+    }
+
+    /// Also the bytes of a value with another form.
+    fn bytesOf(b: *const Block, index: NodeIndex) ?[]const u8 {
+        const n = b.at(index);
+        const v = b.constantOf(index) orelse return null;
         return if (n.type.kind == .varchar) n.strings.?.items[@intCast(v)] else null;
+    }
+
+    /// What functions for text take: names of an ENUM are texts too.
+    fn textual(b: *Block, arg: NodeIndex) Error!NodeIndex {
+        const n = b.at(arg);
+        if (n.op == .null or n.type.isText()) return arg;
+        return if (n.type.is(.member)) b.toText(arg) else b.fail("{s} is not a string", .{n.type.word()});
+    }
+
+    /// Makes both sides the same type, if one of them has a form that the kernels do not know.
+    fn settleTypes(b: *Block, left: *NodeIndex, right: *NodeIndex) Error!void {
+        const l = b.at(left.*);
+        const r = b.at(right.*);
+        if (l.op == .null or r.op == .null) return;
+        if (l.type.is(.interval) and r.type.is(.interval)) for ([_]*NodeIndex{ left, right }) |node| {
+            node.* = try b.runFunction(&functions.span.length, &.{node.*});
+        };
+        if (l.type.same(r.type)) return;
+        const single_ = (l.type.kind == .double and l.type.bits == 32) or (r.type.kind == .double and r.type.bits == 32);
+        if (!l.type.isBoxed() and !r.type.isBoxed() and !single_) return;
+        const t = if (l.type.isText() and !r.type.is(.member)) r.type else if (r.type.isText() and !l.type.is(.member)) l.type else try boxed.common(b.e.arena, l.type, r.type) orelse
+            return b.fail("comparing {s} with {s} is not supported", .{ l.type.word(), r.type.word() });
+        left.* = try b.castTo(left.*, t, true);
+        right.* = try b.castTo(right.*, t, true);
+    }
+
+    fn isFloat(t: Type) bool {
+        return t.kind == .double and t.bits == 32;
     }
 
     fn uses(b: *const Block, index: NodeIndex) Set {
@@ -1793,7 +1839,7 @@ pub const Block = struct {
         const n = b.at(node);
         if (n.isCondition()) return node;
         if (n.op == .null) return b.nullNode(.{ .kind = .boolean });
-        if (n.type.kind != .boolean) return b.fail("a condition is needed, but this is {s}", .{@tagName(n.type.kind)});
+        if (n.type.kind != .boolean) return b.fail("a condition is needed, but this is {s}", .{n.type.word()});
         return b.add(.{ .type = n.type, .op = .{ .truth = node }, .min = 0, .max = 1, .nullable = n.nullable, .can_fail = n.can_fail });
     }
 
@@ -1810,7 +1856,7 @@ pub const Block = struct {
         if (b.aliases.len == 0) switch (e.*) {
             .column => |c| if (b.mergedColumn(c) != null) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             // A second one would be another column, which is not the key of a group anymore.
-            .binary => |x| if (x.op == .concat) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
+            .binary => |x| if (x.op == .concat or b.at(node).op == .column or b.at(node).op == .parse) try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             .string, .cast, .case, .call, .like, .in_list, .window, .exists, .in_query, .scalar => try b.bound.append(b.e.arena, .{ .expr = e, .node = node }),
             else => {},
         };
@@ -1843,7 +1889,7 @@ pub const Block = struct {
             .date => |days| return b.constantNode(.{ .kind = .date }, days),
             .timestamp => |micros| return b.constantNode(.{ .kind = .timestamp }, micros),
             .string => |text| return b.textNode(text),
-            .interval => return b.fail("an interval can only be added to a date or timestamp", .{}),
+            .interval => |x| return b.boxedNode(.{ .kind = .varchar, .form = .interval }, &boxed.putInterval(boxed.make(x.months, x.days, x.micros) orelse return b.fail("an interval is out of range", .{}))),
             .aggregate => return b.fail("an aggregate is not allowed here", .{}),
             .columns => return b.fail("COLUMNS is only supported in the SELECT list yet", .{}),
             .window => |x| return b.windowFunction(x),
@@ -1930,6 +1976,13 @@ pub const Block = struct {
         return b.add(.{ .type = .{ .kind = .bigint }, .op = .{ .map = .{ .arg = set, .codes = codes } }, .min = 0, .max = std.mem.max(i32, codes) });
     }
 
+    /// A constant with the bytes of `boxed.zig`.
+    fn boxedNode(b: *Block, t: Type, bytes: []const u8) Error!NodeIndex {
+        var n = b.at(try b.textNode(try b.e.arena.dupe(u8, bytes)));
+        n.type = t;
+        return b.add(n);
+    }
+
     pub fn textNode(b: *Block, text: []const u8) Error!NodeIndex {
         const strings = try b.e.arena.create(Strings);
         const items = try b.e.arena.alloc([]const u8, 1);
@@ -1943,14 +1996,21 @@ pub const Block = struct {
     }
 
     fn isNumeric(t: Type) bool {
-        return isNumber(t) or t.kind == .double;
+        return isNumber(t) or t.kind == .double or t.is(.wide);
     }
 
     fn toDouble(b: *Block, index: NodeIndex) Error!NodeIndex {
         const n = b.at(index);
-        if (n.type.kind == .double) return index;
         if (n.op == .null) return b.nullNode(.{ .kind = .double });
-        if (!isNumber(n.type)) return b.fail("{s} is not a number", .{@tagName(n.type.kind)});
+        if (n.type.kind == .double) {
+            if (n.type.bits == 64) return index;
+            // The same number with another type.
+            var result = n;
+            result.type.bits = 64;
+            return b.add(result);
+        }
+        if (n.type.is(.wide)) return b.convertTo(index, .{ .kind = .double }, true);
+        if (!isNumber(n.type)) return b.fail("{s} is not a number", .{n.type.word()});
         if (b.constantOf(index)) |v| {
             const unit: f64 = @floatFromInt(table.pow10(n.type.scale));
             return b.constantNode(.{ .kind = .double }, @bitCast(@as(f64, @floatFromInt(v)) / unit));
@@ -1973,6 +2033,10 @@ pub const Block = struct {
         if (l.op == .null and l.type.kind != r.type.kind) left.* = try b.nullNode(r.type);
         if (r.op == .null and l.type.kind != r.type.kind) right.* = try b.nullNode(l.type);
         if (l.op == .null or r.op == .null) return;
+        if (!l.type.same(r.type) and (l.type.isBoxed() or r.type.isBoxed() or isFloat(l.type) or isFloat(r.type))) {
+            try b.settleTypes(left, right);
+            return b.unify(left, right);
+        }
         // DuckDB reads a string as a date where a date is expected.
         for ([_][2]*NodeIndex{ .{ left, right }, .{ right, left } }) |pair| {
             if (b.at(pair[0].*).type.kind == .date) if (b.textOf(pair[1].*)) |text| {
@@ -1995,6 +2059,7 @@ pub const Block = struct {
                 }
             }
         }
+        if (isFloat(l.type) and isFloat(r.type)) return;
         if ((l.type.kind == .double and isNumeric(r.type)) or (r.type.kind == .double and isNumeric(l.type))) {
             left.* = try b.toDouble(left.*);
             right.* = try b.toDouble(right.*);
@@ -2045,7 +2110,7 @@ pub const Block = struct {
             const text, const other = if (l.type.kind == .varchar) .{ left, r } else .{ right, l };
             text.* = try b.castTo(text.*, .{ .kind = other.type.kind, .scale = other.type.scale, .precision = if (other.type.kind == .decimal) 18 else 0 }, true);
         } else if (l.type.kind != r.type.kind)
-            return b.fail("comparing {s} with {s} is not supported", .{ @tagName(l.type.kind), @tagName(r.type.kind) });
+            return b.fail("comparing {s} with {s} is not supported", .{ l.type.word(), r.type.word() });
     }
 
     fn bindBinary(b: *Block, op: sql.BinaryOp, left_expr: *const Expr, right_expr: *const Expr) Error!NodeIndex {
@@ -2056,13 +2121,19 @@ pub const Block = struct {
                 var parts: std.ArrayList(NodeIndex) = .empty;
                 try b.concatParts(left_expr, &parts);
                 try b.concatParts(right_expr, &parts);
+                if (try b.joinValues(parts.items)) |node| return node;
                 return b.joinTexts(parts.items, false);
             },
             .add, .sub => {
-                if (right_expr.* == .interval) return b.shift(try b.value(left_expr), right_expr.interval, op == .sub);
-                if (op == .add and left_expr.* == .interval) return b.shift(try b.value(right_expr), left_expr.interval, false);
-                if (try b.lengthOfTime(right_expr)) |by| return b.shiftBy(try b.value(left_expr), by, op == .sub);
-                if (op == .add) if (try b.lengthOfTime(left_expr)) |by| return b.shiftBy(try b.value(right_expr), by, false);
+                // Constant intervals, and those that are made of numbers, need no value of their own.
+                if (isLength(right_expr)) {
+                    const moment = try b.value(left_expr);
+                    if (b.isMoment(moment)) return if (right_expr.* == .interval) b.shift(moment, right_expr.interval, op == .sub) else b.shiftBy(moment, (try b.lengthOfTime(right_expr)).?, op == .sub);
+                }
+                if (op == .add and isLength(left_expr)) {
+                    const moment = try b.value(right_expr);
+                    if (b.isMoment(moment)) return if (left_expr.* == .interval) b.shift(moment, left_expr.interval, false) else b.shiftBy(moment, (try b.lengthOfTime(left_expr)).?, false);
+                }
             },
             else => {},
         }
@@ -2079,6 +2150,8 @@ pub const Block = struct {
             .sub => return b.arith(.sub, left, right),
             .mul => return b.arith(.mul, left, right),
             .div => {
+                if (b.at(left).type.is(.interval)) return b.runFunction(&functions.span.div, &.{ left, try b.toDouble(right) });
+                if (b.isSingle(left, right)) return b.toFloat(try b.float(.div, try b.toDouble(left), try b.toDouble(right)));
                 left = try b.toDouble(left);
                 right = try b.toDouble(right);
                 return b.float(.div, left, right);
@@ -2086,6 +2159,7 @@ pub const Block = struct {
             .pow => return b.float(.pow, try b.toDouble(left), try b.toDouble(right)),
             .int_div, .mod => {
                 const by_double = b.at(left).type.kind == .double or b.at(right).type.kind == .double;
+                if (!by_double and (b.at(left).type.is(.wide) or b.at(right).type.is(.wide))) return b.wideMath(if (op == .mod) &functions.wide.mod else &functions.wide.div, left, right);
                 if (!by_double and (op == .mod or b.at(left).type.scale + b.at(right).type.scale == 0)) return b.divide(op == .mod, left, right);
                 const names = if (op == .mod) "float_rest" else "float_divide";
                 return b.runFunction(&functions.list[functions.find(names, 2, 0).?], &.{ try b.toDouble(left), try b.toDouble(right) });
@@ -2096,10 +2170,95 @@ pub const Block = struct {
         return b.compare(kind, left, right);
     }
 
+    /// A date or timestamp, or NULL.
+    fn isMoment(b: *Block, node: NodeIndex) bool {
+        const n = b.at(node);
+        return n.op == .null or n.type.kind == .date or n.type.kind == .timestamp;
+    }
+
+    /// Whether the result is a FLOAT: one side is, and the other is no DOUBLE.
+    fn isSingle(b: *Block, left: NodeIndex, right: NodeIndex) bool {
+        const l = b.at(left).type;
+        const r = b.at(right).type;
+        return (isFloat(l) and (isFloat(r) or r.kind != .double)) or (isFloat(r) and l.kind != .double);
+    }
+
+    /// Rounds a DOUBLE to a FLOAT. What is too large becomes infinite.
+    fn toFloat(b: *Block, arg: NodeIndex) Error!NodeIndex {
+        const n = b.at(arg);
+        const t: Type = .{ .kind = .double, .bits = 32 };
+        if (n.op == .null) return b.nullNode(t);
+        const node = try b.mathNode(arg, .single, 1);
+        var result = b.at(node);
+        result.type = t;
+        return b.add(result);
+    }
+
+    /// Arithmetic with 128 bits.
+    fn wideMath(b: *Block, f: *const functions.Function, left: NodeIndex, right: NodeIndex) Error!NodeIndex {
+        const l = b.at(left);
+        const r = b.at(right);
+        for ([_]Node{ l, r }) |n| if (n.op != .null and !isNumber(n.type) and !n.type.is(.wide)) return b.fail("{s} is not a number", .{n.type.word()});
+        var to = (try boxed.common(b.e.arena, l.type, r.type)).?;
+        const scale: usize = if (f == &functions.wide.mul) @as(usize, l.type.scale) + r.type.scale else to.scale;
+        if (scale > 38) return b.fail("a product with more than 38 decimals is not supported", .{});
+        to = if (scale == 0 and !isDecimal(l.type) and !isDecimal(r.type)) .huge else .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = @intCast(scale) };
+        if (f == &functions.wide.div and scale > 0) return b.fail("// of decimals is not supported yet", .{});
+        return b.runTo(f, &.{ left, right }, to, true);
+    }
+
+    fn isDecimal(t: Type) bool {
+        return t.kind == .decimal or (t.is(.wide) and t.precision <= 38);
+    }
+
+    /// a || b for values that are no texts. Null if all of them are, or can be.
+    fn joinValues(b: *Block, nodes: []const NodeIndex) Error!?NodeIndex {
+        const blobs = for (nodes) |node| {
+            if (b.at(node).op != .null and b.at(node).type.is(.blob)) break true;
+        } else false;
+        if (!blobs) return null;
+        var result = nodes[0];
+        for (nodes[1..]) |node| result = try b.runFunction(&functions.join_bytes, &.{ try b.castTo(result, .{ .kind = .varchar, .form = .blob }, true), try b.castTo(node, .{ .kind = .varchar, .form = .blob }, true) });
+        return result;
+    }
+
+    /// + - * for types that the kernels do not know. Null if they do.
+    fn specialArith(b: *Block, op: vector.ArithOp, left: NodeIndex, right: NodeIndex) Error!?NodeIndex {
+        const l = b.at(left).type;
+        const r = b.at(right).type;
+        const interval: Type = .{ .kind = .varchar, .form = .interval };
+        if (l.is(.interval) or r.is(.interval)) {
+            if (op == .mul) {
+                const span, const by = if (l.is(.interval)) .{ left, right } else .{ right, left };
+                return try b.runFunction(&functions.span.mul, &.{ span, try b.toDouble(by) });
+            }
+            // -x is 0 - x.
+            if (op == .sub and b.constantOf(left) == 0 and l.kind == .bigint) return try b.runFunction(&functions.span.mul, &.{ right, try b.constantNode(.{ .kind = .double }, @bitCast(@as(f64, -1))) });
+            const to, const by = if (r.is(.interval)) .{ left, right } else .{ right, left };
+            const n = b.at(to);
+            const given: Type = if (n.op == .null and n.type.kind == .bigint) .{ .kind = .timestamp } else n.type;
+            const moment = given.kind == .timestamp or given.kind == .date;
+            if ((moment or given.kind == .time or given.is(.interval)) and (op == .add or r.is(.interval)))
+                return try b.runTo(if (op == .add) &functions.span.add else &functions.span.sub, &.{ if (given.kind == .date) try b.time(to, .to_timestamp) else to, by }, if (moment) .{ .kind = .timestamp } else if (given.kind == .time) given else interval, true);
+            return b.fail("{s} {s} {s} is not supported", .{ l.word(), @tagName(op), r.word() });
+        }
+        if (op == .sub and (l.kind == .timestamp or r.kind == .timestamp) and b.isMoment(left) and b.isMoment(right))
+            return try b.runFunction(&functions.span.between, &.{ try b.time(left, .to_timestamp), try b.time(right, .to_timestamp) });
+        if (op == .add and l.kind == .date and r.kind == .time) return try b.runFunction(&functions.date_and_time, &.{ left, right });
+        if (op == .add and l.kind == .time and r.kind == .date) return try b.runFunction(&functions.date_and_time, &.{ right, left });
+        const large = op == .mul and isNumber(l) and isNumber(r) and l.scale + r.scale > 18;
+        if (l.is(.wide) or r.is(.wide) or large) return try b.wideMath(switch (op) {
+            .add => &functions.wide.add,
+            .sub => &functions.wide.sub,
+            .mul => &functions.wide.mul,
+        }, left, right);
+        return null;
+    }
+
     fn divide(b: *Block, rest: bool, left_in: NodeIndex, right_in: NodeIndex) Error!NodeIndex {
         const scale = @max(b.at(left_in).type.scale, b.at(right_in).type.scale);
         for ([_]NodeIndex{ left_in, right_in }) |x| if (!isNumber(b.at(x).type) and b.at(x).op != .null)
-            return b.fail("{s} of {s} is not supported yet", .{ if (rest) "%" else "//", @tagName(b.at(x).type.kind) });
+            return b.fail("{s} of {s} is not supported yet", .{ if (rest) "%" else "//", b.at(x).type.word() });
         if (!rest and scale > 0) return b.fail("// of decimals is not supported yet", .{});
         const left = try b.rescale(left_in, scale);
         const right = try b.rescale(right_in, scale);
@@ -2186,8 +2345,9 @@ pub const Block = struct {
                 .ge => .le,
             };
         }
-        if (b.at(left).type.kind == .varchar) if (b.textOf(right)) |text| {
-            if (b.textOf(left)) |other| return b.boolean(holds(op, std.mem.order(u8, other, text)));
+        try b.settleTypes(&left, &right);
+        if (b.at(left).type.kind == .varchar) if (b.bytesOf(right)) |text| {
+            if (b.bytesOf(left)) |other| return b.boolean(holds(op, std.mem.order(u8, other, text)));
             const n = b.at(left);
             if ((op != .eq and op != .ne) or n.strings.?.repeats != null) return b.lookup(left, .{ .compare = .{ .op = op, .text = text } });
             const code: i64 = if (n.strings.?.find(text)) |i|
@@ -2300,20 +2460,21 @@ pub const Block = struct {
         if (op == .add and b.at(left).type.kind == .bigint and b.at(right).type.kind == .date) std.mem.swap(NodeIndex, &left, &right);
         const l = b.at(left).type;
         const r = b.at(right).type;
-        if (l.kind == .double or r.kind == .double) return b.float(switch (op) {
-            .add => .add,
-            .sub => .sub,
-            .mul => .mul,
-        }, try b.toDouble(left), try b.toDouble(right));
+        if ((l.kind == .double or r.kind == .double) and !l.is(.interval) and !r.is(.interval)) {
+            const result = try b.float(switch (op) {
+                .add => .add,
+                .sub => .sub,
+                .mul => .mul,
+            }, try b.toDouble(left), try b.toDouble(right));
+            return if (b.isSingle(left, right)) b.toFloat(result) else result;
+        }
+        if (try b.specialArith(op, left, right)) |node| return node;
         var result: Type = .{ .kind = .bigint };
-        if (l.kind == .timestamp and r.kind == .timestamp and op == .sub)
-            return b.fail("the difference of timestamps is an INTERVAL, which is not supported yet. date_diff('second', a, b) works", .{});
         if (l.kind == .date and op != .mul and (r.kind == .bigint or (r.kind == .date and op == .sub))) {
             result.kind = if (r.kind == .date) .bigint else .date;
         } else if (!isNumber(l) or !isNumber(r)) {
-            return b.fail("{s} {s} {s} is not supported", .{ @tagName(l.kind), @tagName(op), @tagName(r.kind) });
+            return b.fail("{s} {s} {s} is not supported", .{ l.word(), @tagName(op), r.word() });
         } else if (op == .mul) {
-            if (l.scale + r.scale > 18) return b.fail("a product with more than 18 decimals is not supported", .{});
             result.scale = l.scale + r.scale;
         } else {
             result.scale = @max(l.scale, r.scale);
@@ -2350,6 +2511,16 @@ pub const Block = struct {
     }
 
     const Length = struct { months: NodeIndex, micros: NodeIndex };
+
+    /// Whether `lengthOfTime` knows it.
+    fn isLength(e: *const Expr) bool {
+        if (e.* == .interval) return true;
+        if (e.* != .call or e.call.args.len != 1 or e.call.name.len < 6) return false;
+        const name = e.call.name;
+        if (!std.ascii.startsWithIgnoreCase(name, "to_") or (name[name.len - 1] | 0x20) != 's') return false;
+        for (std.enums.values(table.TimeUnit)) |u| if (std.ascii.eqlIgnoreCase(name[3 .. name.len - 1], @tagName(u))) return true;
+        return false;
+    }
 
     /// An interval that is computed from numbers, such as to_days(n). Null if it is none.
     fn lengthOfTime(b: *Block, e: *const Expr) Error!?Length {
@@ -2412,7 +2583,7 @@ pub const Block = struct {
         if (n.op == .null) return b.nullNode(.{ .kind = kind });
         if (n.type.kind == .varchar) if (b.textOf(arg)) |text|
             return b.time(try b.constantNode(.{ .kind = .timestamp }, table.readTimestamp(text) orelse return b.fail("'{s}' is not a timestamp", .{text})), what);
-        if (n.type.kind != .date and n.type.kind != .timestamp) return b.fail("{s} is not a date or timestamp", .{@tagName(n.type.kind)});
+        if (n.type.kind != .date and n.type.kind != .timestamp) return b.fail("{s} is not a date or timestamp", .{n.type.word()});
         if (n.type.kind == kind and (what == .to_date or what == .to_timestamp)) return arg;
         const is_date = n.type.kind == .date;
         const limit: i64 = if (is_date) table.max_days else table.max_days * table.day_micros;
@@ -2471,7 +2642,11 @@ pub const Block = struct {
             if (is(name, "weekofyear")) break :what .{ .part = .week };
             if (is(name, "dayofmonth")) break :what .{ .part = .day };
             if (is(name, "last_day")) break :what .last_day;
-            if (is(name, "epoch")) break :what .to_timestamp;
+            if (is(name, "epoch")) {
+                const t = b.at(try b.value(arg_expr)).type;
+                if (t.kind == .time or t.is(.interval)) return null;
+                break :what .to_timestamp;
+            }
             if (is(name, "dayname") or is(name, "monthname")) {
                 const names: []const []const u8 = if (is(name, "dayname")) &write.weekdays else &write.months;
                 const arg = try b.time(try b.value(arg_expr), if (is(name, "dayname")) .dow else .{ .part = .month });
@@ -2479,7 +2654,14 @@ pub const Block = struct {
             }
             return null;
         };
-        const result = try b.time(try b.value(arg_expr), what);
+        const given = try b.value(arg_expr);
+        const kind = b.at(given).type;
+        if ((kind.kind == .time or kind.is(.interval)) and b.at(given).op != .null) {
+            if (what != .part) return b.fail("{s} has no part {s}", .{ kind.word(), name });
+            const f = &functions.list[functions.find("part_of", 2, 0).? + @intFromBool(kind.kind != .time)];
+            return try b.runFunction(f, &.{ try b.textNode(@tagName(what.part)), given });
+        }
+        const result = try b.time(given, what);
         if (!is(name, "epoch")) return result;
         // Microseconds are seconds with 6 decimals.
         if (b.at(result).op == .null) return try b.nullNode(.{ .kind = .double });
@@ -2549,7 +2731,14 @@ pub const Block = struct {
     fn castTo(b: *Block, arg: NodeIndex, to: Type, strict: bool) Error!NodeIndex {
         const n = b.at(arg);
         if (n.op == .null) return b.nullNode(to);
-        if (to.kind == .varchar) return b.toText(arg);
+        if (to.isText()) return b.toText(arg);
+        if (n.type.same(to)) return arg;
+        if (n.type.isBoxed() or to.isBoxed() or (n.type.kind != .varchar and to.kind == .time)) {
+            if (!castable(n.type, to)) return b.fail("a cast from {s} to {s} is not supported", .{ n.type.word(), to.word() });
+            return b.convertTo(arg, to, strict);
+        }
+        if (isFloat(to) and isNumber(n.type)) return b.toFloat(try b.toDouble(arg));
+        if (isFloat(to) and n.type.kind == .double) return b.convertTo(arg, to, strict);
         if (n.type.kind == .varchar) return b.parse(arg, to, strict);
         if (n.type.kind == .double and isNumber(to)) {
             const range = to.range();
@@ -2558,7 +2747,7 @@ pub const Block = struct {
             if (b.constantOf(arg)) |v| {
                 if (vector.fromDouble(vector.asDouble(v) * unit, half_even, range[0], range[1])) |x| return b.constantNode(to, x);
                 if (!strict) return b.nullNode(to);
-                return b.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(to.kind)});
+                return b.fail("a value cannot be cast to {s}, or does not fit in it", .{to.word()});
             }
             return b.add(.{
                 .type = .{ .kind = to.kind, .scale = to.scale },
@@ -2594,7 +2783,7 @@ pub const Block = struct {
             if (r.min >= range[0] and r.max <= range[1]) return result;
             if (b.constantOf(result)) |v| if (v < range[0] or v > range[1]) {
                 if (!strict) return b.nullNode(to);
-                return b.fail("a value cannot be cast to {s}, or does not fit in it", .{@tagName(to.kind)});
+                return b.fail("a value cannot be cast to {s}, or does not fit in it", .{to.word()});
             };
             return b.add(.{
                 .type = r.type,
@@ -2613,13 +2802,43 @@ pub const Block = struct {
             return b.castTo(number, to, strict);
         }
         if (to.kind == .boolean and isNumeric(n.type)) return b.compare(.ne, arg, try b.constantNode(.{ .kind = .bigint }, 0));
-        return b.fail("a cast from {s} to {s} is not supported yet", .{ @tagName(n.type.kind), @tagName(to.kind) });
+        return b.fail("a cast from {s} to {s} is not supported yet", .{ n.type.word(), to.word() });
+    }
+
+    /// Whether some values of a type are those of another. Which, the cast itself finds out.
+    fn castable(from: Type, to: Type) bool {
+        if (from.isText() or to.isText() or from.same(to) or from.isUnknown()) return true;
+        if (boxed.isNumeric(from) or from.kind == .boolean) return boxed.isNumeric(to) or to.kind == .boolean;
+        if (from.kind == .timestamp or from.kind == .date) return to.kind == .timestamp or to.kind == .date or (to.kind == .time and from.kind == .timestamp);
+        const a = from.parts orelse return false;
+        const z = to.parts orelse return false;
+        if (from.kind != .varchar or to.kind != .varchar or from.form != to.form or from.form == .member or a.types.len != z.types.len) return false;
+        for (a.types, z.types) |x, y| if (!castable(x, y)) return false;
+        return true;
+    }
+
+    /// Gives all values one type, if one of them has a form that the kernels do not know.
+    fn settleAll(b: *Block, values: []NodeIndex) Error!void {
+        var t: ?Type = null;
+        const special = for (values) |v| {
+            const n = b.at(v);
+            if (n.op != .null and (n.type.isBoxed() or isFloat(n.type) or n.type.kind == .time)) break true;
+        } else false;
+        if (!special) return;
+        for (values) |v| if (b.at(v).op != .null and b.textOf(v) == null) {
+            const own = b.at(v).type;
+            t = if (t) |x| try boxed.common(b.e.arena, x, own) orelse return b.fail("a CASE cannot give {s} and {s}", .{ x.word(), own.word() }) else own;
+        };
+        for (values) |*v| if (b.at(v.*).op != .null) {
+            v.* = try b.castTo(v.*, t.?, true);
+        };
     }
 
     /// `values` has one more than `conditions`, for when none of them is true.
     fn case(b: *Block, conditions: []const NodeIndex, values: []NodeIndex) Error!NodeIndex {
         const arena = b.e.arena;
 
+        try b.settleAll(values);
         // Constant strings next to dates or timestamps are such values too.
         const moment: ?table.Kind = for ([_]table.Kind{ .timestamp, .date }) |kind| {
             const found = for (values) |v| {
@@ -2640,14 +2859,16 @@ pub const Block = struct {
                 common = n.type;
                 continue;
             };
-            if (isNumber(t) and isNumber(n.type)) {
+            if (t.same(n.type)) {
+                continue;
+            } else if (isNumber(t) and isNumber(n.type)) {
                 if (n.type.scale > t.scale) common = n.type;
             } else if ((t.kind == .double and isNumber(n.type)) or (n.type.kind == .double and isNumber(t))) {
                 common = .{ .kind = .double };
             } else if ((t.kind == .date and n.type.kind == .timestamp) or (t.kind == .timestamp and n.type.kind == .date)) {
                 common = .{ .kind = .timestamp };
             } else if (t.kind != n.type.kind)
-                return b.fail("a CASE cannot give {s} and {s}", .{ @tagName(t.kind), @tagName(n.type.kind) });
+                return b.fail("a CASE cannot give {s} and {s}", .{ t.word(), n.type.word() });
         }
         const t = common orelse return b.nullNode(.{ .kind = .bigint });
         var strings: ?*const Strings = null;
@@ -2672,7 +2893,7 @@ pub const Block = struct {
             if (b.at(v.*).op == .null) {
                 v.* = try b.nullNode(t);
             } else if (t.kind == .double) {
-                v.* = try b.toDouble(v.*);
+                if (!isFloat(t)) v.* = try b.toDouble(v.*);
             } else if (t.kind == .timestamp) {
                 if (b.at(v.*).type.kind == .date) v.* = try b.time(v.*, .to_timestamp);
             } else if (isNumber(t)) v.* = try b.rescale(v.*, t.scale);
@@ -2693,7 +2914,7 @@ pub const Block = struct {
 
     fn bindList(b: *Block, value_expr: *const Expr, items: []const *const Expr) Error!NodeIndex {
         const v = try b.value(value_expr);
-        if (b.at(v).type.kind == .varchar and b.constantOf(v) == null and b.at(v).op != .null) texts: {
+        if (b.at(v).type.isText() and b.constantOf(v) == null and b.at(v).op != .null) texts: {
             const texts = try b.e.arena.alloc([]const u8, items.len);
             for (texts, items) |*t, item| t.* = if (item.* == .string) item.string else break :texts;
             return b.lookup(v, .{ .any = texts });
@@ -2708,6 +2929,8 @@ pub const Block = struct {
         if (args.len == 0) if (try b.nowNamed(name)) |node| return node;
         if (name.ptr == sql.row_in.ptr) return b.fail("(a, b) IN (SELECT ...) is only supported as a condition of WHERE, without NOT, yet", .{});
         if (args.len == 0 and is(name, "random")) return b.randomNumbers();
+        if (args.len == 0 and (is(name, "uuid") or is(name, "gen_random_uuid"))) return b.runFunction(&functions.random_uuid, &.{ try b.randomNumbers(), try b.randomNumbers() });
+        if (args.len == 1 and is(name, "age")) return b.runFunction(&functions.list[functions.find(name, 2, 0).?], &.{ try b.time((try b.nowNamed("current_date")).?, .to_timestamp), try b.time(try b.value(args[0]), .to_timestamp) });
         if (name.ptr == sql.default_value.ptr) return b.fail("DEFAULT is only a value of its own, in the VALUES of INSERT", .{});
         if (args.len == 1 and (is(name, "nextval") or is(name, "currval"))) {
             const of = b.textOf(try b.value(args[0])) orelse return b.fail("{s} needs the name of a sequence", .{name});
@@ -2831,6 +3054,7 @@ pub const Block = struct {
                 .length => return b.measure(arg, null),
                 .abs => {
                     if (n.op == .null) return arg;
+                    if (n.type.is(.wide)) return b.runTo(&functions.wide.abs, &.{arg}, n.type, true);
                     const zero = try b.constantNode(.{ .kind = .bigint }, 0);
                     var both_ = [2]NodeIndex{ try b.arith(.sub, zero, arg), arg };
                     return b.case(&.{try b.compare(.lt, arg, zero)}, &both_);
@@ -2878,11 +3102,12 @@ pub const Block = struct {
             const t = b.at(node).type;
             if (b.at(node).op != .null) switch (f.needs) {
                 .any => {},
-                .number => if (!isNumeric(t)) return b.fail("{s} of {s} is not supported", .{ f.name, @tagName(t.kind) }),
-                .whole => if (t.kind != .bigint) return b.fail("{s} of {s} is not supported", .{ f.name, @tagName(t.kind) }),
+                .number => if (!isNumeric(t)) return b.fail("{s} of {s} is not supported", .{ f.name, t.word() }),
+                .whole => if (t.kind != .bigint) return b.fail("{s} of {s} is not supported", .{ f.name, t.word() }),
             };
-            if (t.kind == .varchar and (f.gives != .text or m.distinct)) node = try b.canonical(node);
-            if (t.kind == .varchar and f.compares == i) node = try sorted(b, node);
+            if (t.is(.wide) and f.needs == .number and f.gives != .wide) node = try b.toDouble(node);
+            if (t.kind == .varchar and (f.gives != .text or m.distinct) and b.at(node).type.kind == .varchar) node = try b.canonical(node);
+            if (b.at(node).type.kind == .varchar and f.compares == i) node = try sorted(b, node);
             to.* = node;
         }
         const order = try arena.alloc(NodeIndex, m.order.len);
@@ -2912,13 +3137,14 @@ pub const Block = struct {
             .double => .{ .kind = .double },
             .int => .{ .kind = .bigint },
             .text => .{ .kind = .varchar },
+            .wide => if (Block.isDecimal(t)) .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = t.scale } else .huge,
             .middle => switch (t.kind) {
                 .bigint => .{ .kind = .double },
                 .date => .{ .kind = .timestamp },
                 else => t,
             },
         } };
-        if (args.len > 0 and f.gives != .text) info.strings = b.at(args[0]).strings;
+        if (args.len > 0 and f.gives != .text and f.gives != .wide) info.strings = b.at(args[0]).strings;
         const other = try arena.create(Other);
         other.* = .{
             .function = f,
@@ -2956,9 +3182,14 @@ pub const Block = struct {
                 if (n.op == .null) continue;
                 const k = n.type.kind;
                 const fit = switch (kind) {
-                    .text => k == .varchar,
+                    .text => n.type.isText() or n.type.is(.member),
+                    .time => k == .time or b.textOf(node.*) != null,
+                    .blob => n.type.is(.blob),
+                    .uuid => n.type.is(.uuid),
+                    .interval => n.type.is(.interval),
+                    .any => true,
                     .int => k == .bigint,
-                    .double => k == .double or isNumber(n.type),
+                    .double => k == .double or isNumber(n.type) or n.type.is(.wide),
                     .date, .timestamp => k == .date or k == .timestamp or b.textOf(node.*) != null,
                     .boolean => k == .boolean,
                 };
@@ -2966,7 +3197,9 @@ pub const Block = struct {
             } else true;
             if (!fits) continue;
             for (nodes, f.takes) |*node, kind| node.* = switch (kind) {
-                .text, .int, .boolean => node.*,
+                .text => try b.textual(node.*),
+                .int, .boolean, .blob, .uuid, .interval, .any => node.*,
+                .time => try b.castTo(node.*, .{ .kind = .time }, true),
                 .double => try b.toDouble(node.*),
                 .date => try b.time(node.*, .to_date),
                 .timestamp => try b.time(node.*, .to_timestamp),
@@ -2979,15 +3212,30 @@ pub const Block = struct {
     }
 
     fn runFunction(b: *Block, f: *const functions.Function, nodes: []const NodeIndex) Error!NodeIndex {
+        return b.runTo(f, nodes, switch (f.gives) {
+            .text => .{ .kind = .varchar },
+            .int => .{ .kind = .bigint },
+            .double => .{ .kind = .double },
+            .date => .{ .kind = .date },
+            .timestamp => .{ .kind = .timestamp },
+            .boolean => .{ .kind = .boolean },
+            .time => .{ .kind = .time },
+            .blob => .{ .kind = .varchar, .form = .blob },
+            .uuid => .{ .kind = .varchar, .form = .uuid },
+            .interval => .{ .kind = .varchar, .form = .interval },
+            .any => unreachable, // its callers know
+        }, true);
+    }
+
+    /// A cast that no kernel does.
+    fn convertTo(b: *Block, arg: NodeIndex, to: Type, strict: bool) Error!NodeIndex {
+        return b.runTo(&functions.cast, &.{arg}, to, strict);
+    }
+
+    fn runTo(b: *Block, f: *const functions.Function, nodes: []const NodeIndex, to: Type, strict: bool) Error!NodeIndex {
         const arena = b.e.arena;
-        const to: Type = .{ .kind = switch (f.gives) {
-            .text => .varchar,
-            .int => .bigint,
-            .double => .double,
-            .date => .date,
-            .timestamp => .timestamp,
-            .boolean => .boolean,
-        } };
+        const types = try arena.alloc(Type, nodes.len);
+        for (types, nodes) |*t, node| t.* = b.at(node).type;
         if (nodes.len > most_arguments) return b.fail("{s} takes up to {d} values", .{ f.name, most_arguments });
         const varying = try arena.alloc(bool, nodes.len);
         var changing: ?usize = null;
@@ -3003,6 +3251,8 @@ pub const Block = struct {
         const once = !several and (changing == null or (b.at(nodes[changing.?]).type.kind == .varchar and !(f.nulls and b.at(nodes[changing.?]).nullable)));
         const constants = try arena.alloc(functions.Value, nodes.len);
         for (nodes, constants) |node, *c| c.* = if (b.constantOf(node)) |v| (if (b.at(node).strings) |s| .{ .text = s.items[@intCast(v)] } else valueOfNumber(b.at(node).type, v)) else .null;
+        // What an operator needs is not known before, so everything stays that a condition may ask for.
+        if (!once and f.name.len == 0 and b.settled == null) b.referenced = std.math.maxInt(Set);
         const t: ?*const Table = if (once) null else t: {
             var list: std.ArrayList(NodeIndex) = .empty;
             for (nodes, varying) |node, v| if (v) try list.append(arena, node);
@@ -3011,6 +3261,9 @@ pub const Block = struct {
         const rows = if (t) |x| x.rows else if (changing) |i| b.at(nodes[i]).strings.?.items.len else 1;
         const Job = struct {
             f: *const functions.Function,
+            types: []const Type,
+            to: Type,
+            strict: bool,
             constants: []const functions.Value,
             varying: []const bool,
             t: ?*const Table,
@@ -3031,7 +3284,7 @@ pub const Block = struct {
             memory: bool = false,
 
             fn work(j: *@This()) void {
-                var c: functions.Context = .{ .arena = j.arena.allocator(), .keep = j.keep.allocator() };
+                var c: functions.Context = .{ .arena = j.arena.allocator(), .keep = j.keep.allocator(), .types = j.types, .to = j.to, .strict = j.strict };
                 j.all(&c) catch {
                     j.memory = true;
                 };
@@ -3105,13 +3358,16 @@ pub const Block = struct {
         const values = try arena.alloc(i64, rows);
         const valid = try arena.alloc(u64, table.bitWords(rows));
         @memset(valid, std.math.maxInt(u64));
-        const items = try arena.alloc([]const u8, if (f.gives == .text) rows else 0);
+        const items = try arena.alloc([]const u8, if (to.kind == .varchar) rows else 0);
         const jobs = try arena.alloc(Job, rows / text_rows + 1);
         for (jobs, 0..) |*j, i| {
             const from = i * text_rows;
             const end = @min(from + text_rows, rows);
             j.* = .{
                 .f = f,
+                .types = types,
+                .to = to,
+                .strict = strict,
                 .constants = constants,
                 .varying = varying,
                 .t = t,
@@ -3136,7 +3392,7 @@ pub const Block = struct {
         var problem: ?[]const u8 = null;
         for (jobs) |*j| {
             if (j.memory) return error.OutOfMemory;
-            if (j.problem) |p| problem = problem orelse try std.fmt.allocPrint(arena, "{s}: {s}", .{ f.name, p });
+            if (j.problem) |p| problem = problem orelse try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ f.name, if (f.name.len > 0) ": " else "", p });
             min = @min(min, j.min);
             max = @max(max, j.max);
             nulls = nulls or j.nulls;
@@ -3156,8 +3412,8 @@ pub const Block = struct {
         if (items.len > 0) b.e.pool.parallel(Job, jobs, Job.move);
         b.e.note(since, "  {s} for {d} {s}", .{ f.name, rows, if (once) "strings" else "rows" });
         var strings: ?*const Strings = null;
-        if (f.gives == .text) {
-            if (changing == null) return if (nulls) b.nullNode(to) else b.textNode(items[0]);
+        if (to.kind == .varchar) {
+            if (changing == null) return if (nulls) b.nullNode(to) else b.boxedNode(to, items[0]);
             const equal = try arena.create(table.Equal);
             equal.* = .unknown;
             const s = try arena.create(Strings);
@@ -3262,6 +3518,13 @@ pub const Block = struct {
     fn rounded(b: *Block, arg: NodeIndex, comptime mode: vector.Rounding, digits: i64) Error!NodeIndex {
         const n = b.at(arg);
         if (n.op == .null) return arg;
+        if (n.type.is(.wide)) {
+            if (mode != .half_up) return b.rounded(try b.toDouble(arg), mode, digits);
+            var to = n.type;
+            to.scale = @intCast(std.math.clamp(digits, 0, n.type.scale));
+            return b.runTo(&functions.wide.round, &.{ arg, try b.constantNode(.{ .kind = .bigint }, digits) }, to, true);
+        }
+        if (isFloat(n.type)) return b.toFloat(try b.rounded(try b.toDouble(arg), mode, digits));
         if (n.type.kind == .double) {
             const op: vector.MathOp = switch (mode) {
                 .half_up => .round,
@@ -3271,7 +3534,7 @@ pub const Block = struct {
             };
             return b.mathNode(arg, op, std.math.pow(f64, 10, @floatFromInt(std.math.clamp(digits, -400, 400))));
         }
-        if (!isNumber(n.type)) return b.fail("{s} is not a number", .{@tagName(n.type.kind)});
+        if (!isNumber(n.type)) return b.fail("{s} is not a number", .{n.type.word()});
         if (digits >= n.type.scale) return arg;
         const scale: u8 = @intCast(@max(digits, 0));
         const to: Type = .{ .kind = if (scale == 0) .bigint else .decimal, .scale = scale };
@@ -3296,11 +3559,11 @@ pub const Block = struct {
     }
 
     /// A new string for each different string.
-    fn change(b: *Block, arg: NodeIndex, what: TextChange) Error!NodeIndex {
+    fn change(b: *Block, given: NodeIndex, what: TextChange) Error!NodeIndex {
         const arena = b.e.arena;
+        const arg = try b.textual(given);
         const n = b.at(arg);
         if (n.op == .null) return b.nullNode(.{ .kind = .varchar });
-        if (n.type.kind != .varchar) return b.fail("{s} is not a string", .{@tagName(n.type.kind)});
         const from = n.strings.?.items;
         const Job = struct {
             from: []const []const u8,
@@ -3374,10 +3637,10 @@ pub const Block = struct {
     }
 
     /// How many characters strings have, or where a text starts in them: from 1, or 0 if nowhere.
-    fn measure(b: *Block, arg: NodeIndex, text: ?[]const u8) Error!NodeIndex {
+    fn measure(b: *Block, given: NodeIndex, text: ?[]const u8) Error!NodeIndex {
+        const arg = try b.textual(given);
         const n = b.at(arg);
         if (n.op == .null) return b.nullNode(.{ .kind = .bigint });
-        if (n.type.kind != .varchar) return b.fail("{s} is not a string", .{@tagName(n.type.kind)});
         const items = n.strings.?.items;
         const Job = struct {
             items: []const []const u8,
@@ -3411,7 +3674,7 @@ pub const Block = struct {
         const n = b.at(arg);
         if (b.textOf(arg)) |text| {
             if (table.parseValue(text, to)) |v| return b.constantNode(to, v);
-            return if (strict) b.fail("'{s}' cannot be cast to {s}", .{ text, @tagName(to.kind) }) else b.nullNode(to);
+            return if (strict) b.fail("'{s}' cannot be cast to {s}", .{ text, to.word() }) else b.nullNode(to);
         }
         const items = n.strings.?.items;
         const Job = struct {
@@ -3477,8 +3740,9 @@ pub const Block = struct {
     fn toText(b: *Block, arg: NodeIndex) Error!NodeIndex {
         const arena = b.e.arena;
         const n = b.at(arg);
-        if (n.type.kind == .varchar) return arg;
+        if (n.type.isText()) return arg;
         if (n.op == .null) return b.nullNode(.{ .kind = .varchar });
+        if (n.type.isBoxed()) return b.convertTo(arg, .{ .kind = .varchar }, true);
         if (b.constantOf(arg)) |v| return b.textNode(try textOfValue(arena, n.type, v));
         if (!hasFewTexts(n)) return b.joinTexts(&.{arg}, false);
         const items = try arena.alloc([]const u8, @intCast(n.max + 1));
@@ -3548,8 +3812,12 @@ pub const Block = struct {
     }
 
     /// Puts values together to one text. NULL makes it NULL, or counts as nothing.
-    fn joinTexts(b: *Block, nodes: []const NodeIndex, skip_null: bool) Error!NodeIndex {
+    fn joinTexts(b: *Block, given: []const NodeIndex, skip_null: bool) Error!NodeIndex {
         const arena = b.e.arena;
+        const nodes = try arena.dupe(NodeIndex, given);
+        for (nodes) |*node| if (b.at(node.*).type.isBoxed()) {
+            node.* = try b.toText(node.*);
+        };
         var parts: std.ArrayList(TextPart) = .empty;
         var values: std.ArrayList(NodeIndex) = .empty;
         for (nodes) |node| {
@@ -3632,7 +3900,7 @@ pub const Block = struct {
                             } else {
                                 var w: std.Io.Writer = .fixed(j.text[at_..]);
                                 // There is room for the longest text.
-                                (if (column.type.kind == .double) write.writeDouble(&w, vector.asDouble(v)) else write.writeInteger(&w, column.type, v)) catch unreachable;
+                                (if (column.type.kind == .double) write.writeFloating(&w, column.type, vector.asDouble(v)) else write.writeInteger(&w, column.type, v)) catch unreachable;
                                 at_ += w.end;
                             }
                         },
@@ -3653,7 +3921,7 @@ pub const Block = struct {
             .column => |c| switch (t.columns[c].type.kind) {
                 .varchar => 0,
                 .double => 32,
-                .date, .boolean => 16,
+                .date, .boolean, .time => 16,
                 .timestamp => 32,
                 // A sign, the digits, and for decimals a point and a zero in front.
                 .bigint, .decimal => @max(std.math.log10_int(@max(@abs(t.columns[c].min), @abs(t.columns[c].max), 1)) + 1, t.columns[c].type.scale) + 3,
@@ -3679,10 +3947,11 @@ pub const Block = struct {
     }
 
     /// A condition on a string is decided once for each different string.
-    fn lookup(b: *Block, arg: NodeIndex, what: StringTest) Error!NodeIndex {
+    fn lookup(b: *Block, given: NodeIndex, what: StringTest) Error!NodeIndex {
+        // Comparisons look at the bytes of any form.
+        const arg = if (what == .compare) given else try b.textual(given);
         const n = b.at(arg);
         if (n.op == .null) return b.nullNode(.{ .kind = .boolean });
-        if (n.type.kind != .varchar) return b.fail("{s} is not a string", .{@tagName(n.type.kind)});
         const items = n.strings.?.items;
         const bits = try b.e.arena.alloc(u64, table.bitWords(items.len));
         const Job = struct {
@@ -3788,6 +4057,10 @@ pub const Block = struct {
     }
 
     fn windowFunction(b: *Block, x: @FieldType(Expr, "window")) Error!NodeIndex {
+        if ((x.func == .sum or x.func == .avg) and x.args.len == 1) {
+            const t = b.at(try b.value(x.args[0])).type;
+            if (t.is(.wide)) return b.wideWindow(x);
+        }
         const arena = b.e.arena;
         const func = x.func;
         const args = x.args;
@@ -3846,10 +4119,14 @@ pub const Block = struct {
                 try nodes.append(arena, arg);
             }
             const n = b.at(arg);
+            if (func == .sum and isFloat(n.type)) {
+                arg = try b.toDouble(arg);
+                nodes.items[nodes.items.len - 1] = arg;
+            }
             if ((func == .sum or func == .avg) and !isNumber(n.type) and n.type.kind != .double and n.op != .null)
-                return b.fail("{s} of {s} is not supported", .{ name, @tagName(n.type.kind) });
+                return b.fail("{s} of {s} is not supported", .{ name, n.type.word() });
             if (func != .count) {
-                result.type = n.type;
+                result.type = b.at(arg).type;
                 result.strings = n.strings;
             }
         }
@@ -3894,13 +4171,24 @@ pub const Block = struct {
         const flags = try window.boundaries(arena, b.e.pool, in);
         const out = try window.compute(b.e.gpa, arena, b.e.pool, in, flags, call_);
         b.e.note(since, "  window function {s} on {d} rows", .{ name, t.rows });
-        if (out.overflow) return b.fail("a sum does not fit in 64 bits", .{});
+        if (out.overflow) return b.wideWindow(x);
         if (out.problem) |p| return b.fail("{s}: {s}", .{ name, p });
         if (out.texts) |texts| result.strings = try newStrings(arena, texts);
         result.values = .{ .w64 = out.values };
         result.valid = out.valid;
         if (t.rows > 0) result.min, result.max = result.values.range();
         return b.attachColumn(result);
+    }
+
+    /// The same function, with sums of 128 bits.
+    fn wideWindow(b: *Block, given: @FieldType(Expr, "window")) Error!NodeIndex {
+        var x = given;
+        const more = try b.e.arena.create(Expr.More);
+        more.* = .{ .function = aggregation.find(if (given.func == .avg) "avg" else "wide_sum").?, .args = given.args };
+        x.func = .other;
+        x.args = &.{};
+        x.more = more;
+        return b.windowFunction(x);
     }
 
     /// How far a frame reaches, in rows, groups, or units of the values.
@@ -3919,7 +4207,7 @@ pub const Block = struct {
             // Between two dates there are only whole days.
             return if (t.kind == .date) @divFloor(micros, table.day_micros) else micros;
         }
-        if (!isNumber(t)) return b.fail("RANGE with a distance is not supported for {s} yet", .{@tagName(t.kind)});
+        if (!isNumber(t)) return b.fail("RANGE with a distance is not supported for {s} yet", .{t.word()});
         const node = try b.value(e);
         if (!isNumber(b.at(node).type) or b.at(node).type.scale > t.scale) return b.fail("this distance does not fit the values of ORDER BY", .{});
         const n = b.constantOf(try b.rescale(node, t.scale)) orelse return b.fail("a frame needs a constant distance", .{});
@@ -5282,7 +5570,7 @@ const text_rows = 16384;
 
 fn textOfValue(arena: Allocator, t: Type, v: i64) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    (if (t.kind == .double) write.writeDouble(&out.writer, vector.asDouble(v)) else write.writeInteger(&out.writer, t, v)) catch return error.OutOfMemory;
+    (if (t.kind == .double) write.writeFloating(&out.writer, t, vector.asDouble(v)) else write.writeInteger(&out.writer, t, v)) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -5902,7 +6190,7 @@ fn groupSets(e: *Engine, block: *Block, g: *Grouping) Error!*const Table {
             continue;
         }
         const n = block.at(a.arg.?);
-        if (!Block.isNumber(n.type) and n.type.kind != .double and n.op != .null) return e.diag.fail("avg of {s} is not supported", .{@tagName(n.type.kind)});
+        if (!Block.isNumber(n.type) and n.type.kind != .double and n.op != .null) return e.diag.fail("avg of {s} is not supported", .{n.type.word()});
         // An average exists even if the sum does not fit in 64 bits.
         const large = @as(u128, @max(@abs(n.min), @abs(n.max))) << 36 > std.math.maxInt(i64);
         source.* = .{
@@ -6309,7 +6597,7 @@ fn aggregateGroups(e: *Engine, o: *const Other, input: aggregation.Input, rows: 
     const n = starts.len;
     const values = try arena.alloc(i64, n);
     const nulls = try arena.alloc(bool, n);
-    const texts = try arena.alloc([]const u8, if (o.function.gives == .text) n else 0);
+    const texts = try arena.alloc([]const u8, if (o.function.givesText()) n else 0);
     @memset(texts, "");
     const jobs = try arena.alloc(Job, std.math.clamp(@min(n, rows.len / 4096), 1, e.pool.size() * 4));
     for (jobs, 0..) |*j, i| j.* = .{
@@ -6418,11 +6706,11 @@ fn grouped_(e: *Engine, block: *Block, given_keys: []const NodeIndex, aggregates
                     }
                     if (whole and text == null and n.op == .column and !n.nullable and n.type.kind != .double) result.known = if (a.func == .min) n.min else n.max;
                 } else if (!Block.isNumber(n.type) and n.type.kind != .double)
-                    return e.diag.fail("{s} of {s} is not supported", .{ @tagName(a.func), @tagName(n.type.kind) });
+                    return e.diag.fail("{s} of {s} is not supported", .{ @tagName(a.func), n.type.word() });
                 info.type = n.type;
                 info.strings = n.strings;
                 result.scale = n.type.scale;
-                if (a.func == .avg or a.func.isSpread()) info.type = .{ .kind = .double };
+                if (a.func == .avg or a.func.isSpread() or (a.func == .sum and n.type.kind == .double)) info.type = .{ .kind = .double };
                 const double = n.type.kind == .double;
                 const largest: u128 = @max(@abs(n.min), @abs(n.max));
                 if (result.known == null) result.state = try addState(arena, &states, .{ .arg = arg, .strings = text, .kind = switch (a.func) {

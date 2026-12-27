@@ -410,7 +410,15 @@ const Element = struct {
                 l.type = .{ .kind = .date };
                 if (l.physical != .int32) l.problem = "a date of this kind is";
             },
-            7 => l.problem = "TIME is",
+            7 => {
+                l.type = .{ .kind = .time };
+                l.unit = switch (if (e.logical != 0) e.logical_size else e.converted - 6) {
+                    1 => 1000,
+                    2 => 1,
+                    else => -1000,
+                };
+                if (!number or l.unit < 0) l.problem = "a TIME of this kind is";
+            },
             8 => {
                 l.type = .{ .kind = .timestamp };
                 const unit = if (e.logical != 0) e.logical_size else e.converted - 8;
@@ -424,12 +432,11 @@ const Element = struct {
             10 => {
                 const bits = if (e.logical != 0) e.logical_size else @as(i64, 8) << @intCast((e.converted - 11) & 3);
                 l.unsigned = if (e.logical != 0) !e.signed else e.converted < 15;
-                // Without a sign, the next larger type holds all of them.
-                l.type = .{ .kind = .bigint, .bits = switch (if (l.unsigned) bits * 2 else bits) {
-                    8 => 8,
-                    16 => 16,
-                    32 => 32,
-                    else => 64,
+                l.type = .{ .kind = .bigint, .bits = switch (bits) {
+                    8 => if (l.unsigned) 9 else 8,
+                    16 => if (l.unsigned) 17 else 16,
+                    32 => if (l.unsigned) 33 else 32,
+                    else => if (l.unsigned) 63 else 64,
                 } };
                 if (!number) l.problem = "an integer of this kind is";
             },
@@ -443,8 +450,9 @@ const Element = struct {
                     l.type = .{ .kind = .timestamp };
                     l.unit = -1000;
                 },
-                .float, .double => l.type = .{ .kind = .double },
-                .bytes, .fixed => l.problem = "BLOB is",
+                .float, .double => l.type = .{ .kind = .double, .bits = if (l.physical == .float) 32 else 64 },
+                .bytes => l.type = .{ .kind = .varchar, .form = .blob },
+                .fixed => l.problem = "a BLOB of fixed size is",
             },
             else => l.problem = "its type is",
         }
@@ -478,7 +486,7 @@ fn readElement(t: *Thrift) Failure!Element {
                     } else if (z.id == 2) {
                         e.logical_size = try t.integer(z);
                     } else try t.skip(z.type, 0),
-                    8 => if (z.id == 2) {
+                    7, 8 => if (z.id == 2) {
                         try t.expect(z, .structure);
                         var unit: i16 = 0;
                         while (try t.field(&unit)) |u| {
@@ -1030,7 +1038,7 @@ const Worker = struct {
                     if (leaf.type.kind == .varchar) {
                         p.texts = try w.gpa.alloc([]const u8, head.values);
                         try plainTexts(data, p.texts);
-                        try checkTexts(data, p.texts);
+                        if (w.load.leaf.type.isText()) try checkTexts(data, p.texts);
                     } else {
                         p.numbers = try w.gpa.alloc(i64, head.values);
                         try plainNumbers(leaf, data, p.numbers);
@@ -1247,7 +1255,7 @@ const Worker = struct {
             .split, .delta, .rle, .bit_packed => return w.unsupported("its encoding is"),
             .plain_dictionary, .dictionary => unreachable, // see readCodes
         }
-        try checkTexts(where, page.texts);
+        if (w.load.leaf.type.isText()) try checkTexts(where, page.texts);
     }
 
     /// Changes units, and checks that all values are in the range of the type.
@@ -1269,6 +1277,12 @@ const Worker = struct {
                 const min, const max = leaf.type.range();
                 const least, const most = rangeOf(i64, values);
                 if (values.len > 0 and (least < min or most > max)) return error.Damaged;
+            },
+            .time => {
+                if (leaf.unit > 1) for (values) |*v| {
+                    v.* = std.math.mul(i64, v.*, leaf.unit) catch return error.Damaged;
+                };
+                for (values) |v| if (v < 0 or v > table.day_micros) return error.Damaged;
             },
             .varchar, .boolean, .double => {},
         }

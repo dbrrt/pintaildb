@@ -2,6 +2,7 @@
 const std = @import("std");
 const Pool = @import("pool.zig").Pool;
 const run = @import("run.zig");
+const boxed = @import("boxed.zig");
 const table = @import("table.zig");
 const Write = @import("sql.zig").Write;
 const parquet = @import("parquet_write.zig");
@@ -31,12 +32,23 @@ pub const Style = struct {
 pub fn writeCell(w: *Writer, c: *const table.Column, row: usize, style: Style) Writer.Error!void {
     switch (run.cellOf(c, row)) {
         .null => try w.writeAll(style.null_text),
-        .double => |v| if (style.point) try writeDouble(w, v) else try w.print("{d}", .{v}),
-        .integer => |v| if (c.type.kind == .varchar)
+        .double => |v| if (style.point) try writeFloating(w, c.type, v) else if (c.type.bits == 32) try w.print("{d}", .{@as(f32, @floatCast(v))}) else try w.print("{d}", .{v}),
+        .integer => |v| if (c.type.isBoxed())
+            try writeBoxed(w, c, @intCast(v), style)
+        else if (c.type.kind == .varchar)
             try writeText(w, c.strings.?.items[@intCast(v)], style)
         else
             try writeInteger(w, c.type, @intCast(v)),
     }
+}
+
+fn writeBoxed(w: *Writer, c: *const table.Column, code: usize, style: Style) Writer.Error!void {
+    var memory = std.heap.stackFallback(1024, std.heap.page_allocator);
+    var arena: std.heap.ArenaAllocator = .init(memory.get());
+    defer arena.deinit();
+    var out: Writer.Allocating = .init(arena.allocator());
+    boxed.print(arena.allocator(), &out.writer, c.type, c.strings.?.items[code]) catch return error.WriteFailed;
+    try writeText(w, out.written(), style);
 }
 
 /// Writes a whole number, and returns how many bytes it took.
@@ -90,17 +102,11 @@ pub fn writeInteger(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
         .date => try writeDate(w, v),
         .timestamp => {
             const day = @divFloor(v, table.day_micros);
-            const micros: u64 = @intCast(v - day * table.day_micros);
             try writeDate(w, day);
-            const second = micros / 1_000_000;
-            try w.print(" {d:0>2}:{d:0>2}:{d:0>2}", .{ second / 3600, second / 60 % 60, second % 60 });
-            var fraction = micros % 1_000_000;
-            if (fraction == 0) return;
-            var width: usize = 6;
-            while (fraction % 10 == 0) : (width -= 1) fraction /= 10;
-            try w.writeByte('.');
-            try w.printInt(fraction, 10, .lower, .{ .width = width, .fill = '0' });
+            try w.writeByte(' ');
+            try writeClock(w, @intCast(v - day * table.day_micros));
         },
+        .time => try writeClock(w, @abs(v)),
         .bigint, .decimal => {
             if (t.scale == 0) {
                 var buffer: [24]u8 = undefined;
@@ -113,6 +119,18 @@ pub fn writeInteger(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
             try w.printInt(@abs(v) % unit, 10, .lower, .{ .width = t.scale, .fill = '0' });
         },
     }
+}
+
+/// Microseconds as 01:02:03.5.
+pub fn writeClock(w: *Writer, micros: u64) Writer.Error!void {
+    const second = micros / 1_000_000;
+    try w.print("{d:0>2}:{d:0>2}:{d:0>2}", .{ second / 3600, second / 60 % 60, second % 60 });
+    var fraction = micros % 1_000_000;
+    if (fraction == 0) return;
+    var width: usize = 6;
+    while (fraction % 10 == 0) : (width -= 1) fraction /= 10;
+    try w.writeByte('.');
+    try w.printInt(fraction, 10, .lower, .{ .width = width, .fill = '0' });
 }
 
 fn writeDate(w: *Writer, days: i64) Writer.Error!void {
@@ -187,6 +205,15 @@ pub const months = [_][]const u8{ "January", "February", "March", "April", "May"
 
 /// The shortest text that gives the same number, written like in DuckDB: 2.0, 0.001, 1e+16.
 pub fn writeDouble(w: *Writer, v: f64) Writer.Error!void {
+    return writeShortest(w, v);
+}
+
+/// A DOUBLE, or a FLOAT with the digits that it needs.
+pub fn writeFloating(w: *Writer, t: table.Type, v: f64) Writer.Error!void {
+    return if (t.bits == 32) writeShortest(w, @as(f32, @floatCast(v))) else writeShortest(w, v);
+}
+
+fn writeShortest(w: *Writer, v: anytype) Writer.Error!void {
     if (std.math.isNan(v)) return w.writeAll("nan");
     if (std.math.isInf(v)) return w.writeAll(if (v < 0) "-inf" else "inf");
     if (v == 0) return w.writeAll(if (std.math.signbit(v)) "-0.0" else "0.0");
@@ -280,26 +307,40 @@ fn writeJson(w: *Writer, c: *const table.Column, row: usize) Writer.Error!void {
     switch (run.cellOf(c, row)) {
         .null => try w.writeAll("null"),
         // Not in the standard, but many programs read these.
-        .double => |v| if (std.math.isNan(v)) try w.writeAll("NaN") else if (std.math.isInf(v)) try w.writeAll(if (v < 0) "-Infinity" else "Infinity") else try writeDouble(w, v),
-        .integer => |v| switch (c.type.kind) {
-            .varchar => try writeJsonText(w, c.strings.?.items[@intCast(v)]),
-            .date, .timestamp => {
-                try w.writeByte('"');
-                try writeInteger(w, c.type, @intCast(v));
-                try w.writeByte('"');
-            },
-            .decimal => {
-                var buffer: [32]u8 = undefined;
-                var fixed: Writer = .fixed(&buffer);
-                writeInteger(&fixed, c.type, @intCast(v)) catch unreachable;
-                var text = fixed.buffered();
-                if (c.type.scale > 0) while (text[text.len - 1] == '0' and text[text.len - 2] != '.') {
-                    text.len -= 1;
-                };
-                try w.writeAll(text);
-            },
-            else => try writeInteger(w, c.type, @intCast(v)),
+        .double => |v| try writeJsonNumber(w, c.type, @bitCast(v)),
+        .integer => |v| {
+            if (!c.type.isBoxed()) return if (c.type.kind == .varchar) writeJsonText(w, c.strings.?.items[@intCast(v)]) else writeJsonNumber(w, c.type, @intCast(v));
+            var memory = std.heap.stackFallback(1024, std.heap.page_allocator);
+            var arena: std.heap.ArenaAllocator = .init(memory.get());
+            defer arena.deinit();
+            boxed.printJson(arena.allocator(), w, c.type, .{ .bytes = c.strings.?.items[@intCast(v)] }) catch return error.WriteFailed;
         },
+    }
+}
+
+/// A value that has no text.
+pub fn writeJsonNumber(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
+    switch (t.kind) {
+        .double => {
+            const x: f64 = @bitCast(v);
+            if (std.math.isNan(x)) try w.writeAll("NaN") else if (std.math.isInf(x)) try w.writeAll(if (x < 0) "-Infinity" else "Infinity") else try writeFloating(w, t, x);
+        },
+        .date, .timestamp, .time => {
+            try w.writeByte('"');
+            try writeInteger(w, t, v);
+            try w.writeByte('"');
+        },
+        .decimal => {
+            var buffer: [32]u8 = undefined;
+            var fixed: Writer = .fixed(&buffer);
+            writeInteger(&fixed, t, v) catch unreachable;
+            var text = fixed.buffered();
+            if (t.scale > 0) while (text[text.len - 1] == '0' and text[text.len - 2] != '.') {
+                text.len -= 1;
+            };
+            try w.writeAll(text);
+        },
+        else => try writeInteger(w, t, v),
     }
 }
 
@@ -321,7 +362,7 @@ pub fn writeJsonText(w: *Writer, text: []const u8) Writer.Error!void {
 /// The text of a value, without quotes. NULL is nothing.
 pub fn writePlain(w: *Writer, c: *const table.Column, row: usize) Writer.Error!void {
     switch (run.cellOf(c, row)) {
-        .integer => |v| if (c.type.kind == .varchar) return w.writeAll(c.strings.?.items[@intCast(v)]),
+        .integer => |v| if (c.type.isText()) return w.writeAll(c.strings.?.items[@intCast(v)]),
         else => {},
     }
     return writeCell(w, c, row, .{ .null_text = "", .point = true });

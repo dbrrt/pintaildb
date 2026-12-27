@@ -1,6 +1,7 @@
 //! Aggregates that read all values of a group again, instead of keeping a small state for each
 //! group. They also are what window functions use for frames that have no quicker way.
 const std = @import("std");
+const boxed = @import("boxed.zig");
 const functions = @import("function.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
@@ -29,7 +30,15 @@ pub const Function = struct {
     name: []const u8,
     /// How many arguments vary by row.
     args: u8 = 1,
-    gives: enum { same, double, int, text, middle } = .double,
+    gives: enum {
+        same,
+        double,
+        int,
+        text,
+        middle,
+        /// A number of 128 bits, as bytes.
+        wide,
+    } = .double,
     /// NULLs are values too.
     nulls: bool = false,
     /// Which argument is compared, so that strings need codes in order.
@@ -39,6 +48,10 @@ pub const Function = struct {
     /// A constant after the arguments.
     constant: enum { none, separator, fraction } = .none,
     run: *const fn (*Context, *const Input) Error!Value,
+
+    pub fn givesText(f: *const Function) bool {
+        return f.gives == .text or f.gives == .wide;
+    }
 };
 
 /// The place in the list.
@@ -98,6 +111,7 @@ pub const list = [_]Function{
     // For frames in window functions.
     .{ .name = "count", .gives = .int, .needs = .any, .run = count },
     .{ .name = "sum", .gives = .same, .run = sum },
+    .{ .name = "wide_sum", .gives = .wide, .run = wideSum },
     .{ .name = "avg", .run = avg },
     .{ .name = "min", .gives = .same, .needs = .any, .compares = 0, .run = min },
     .{ .name = "max", .gives = .same, .needs = .any, .compares = 0, .run = max },
@@ -327,6 +341,20 @@ fn sum(c: *Context, in: *const Input) Error!Value {
     } } else .null;
 }
 
+fn wideSum(c: *Context, in: *const Input) Error!Value {
+    const x = in.args[0];
+    var rows: Rows = .{ .in = in };
+    var total: ?i128 = null;
+    while (try rows.next(c)) |id| {
+        const v = if (x.strings) |s| boxed.wideOf(s.items[@intCast(raw(x, id))]) else raw(x, id);
+        total = std.math.add(i128, total orelse 0, v) catch {
+            c.problem = "a sum does not fit in 128 bits";
+            return error.Refused;
+        };
+    }
+    return if (total) |t| .{ .text = try c.keep.dupe(u8, &boxed.putWide(t)) } else .null;
+}
+
 fn fsum(c: *Context, in: *const Input) Error!Value {
     var rows: Rows = .{ .in = in };
     var total: f64 = 0;
@@ -531,6 +559,6 @@ test "any values give a result" {
             try std.testing.expect(e == error.Refused);
             continue;
         };
-        try std.testing.expect(v != .text);
+        try std.testing.expect(v != .text or f.gives == .wide);
     };
 }

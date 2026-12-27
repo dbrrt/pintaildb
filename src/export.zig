@@ -14,9 +14,31 @@ const Io = std.Io;
 /// COPY ... TO.
 pub fn copyTo(db: *Database, arena: Allocator, select: *const sql.Select, how: *const sql.Write) !void {
     var e = try db.engine(arena);
-    const t = try e.select(select);
+    var t = try e.select(select);
+    if (how.format == .parquet) t = try forParquet(&e, t);
     if (how.partition_by.len > 0) return partitions(db, &e, t, how);
     try toFile(db, t, how, how.path);
+}
+
+/// Parquet files get some types in the form of others.
+fn forParquet(e: *plan.Engine, t: *const Table) !*const Table {
+    const types = try e.arena.alloc(table.Type, t.columns.len);
+    const names = try e.arena.alloc([]const u8, t.columns.len);
+    for (types, names, t.columns) |*to, *name, c| {
+        name.* = c.name;
+        to.* = c.type;
+        if (!c.type.isBoxed()) continue;
+        switch (c.type.form) {
+            .text, .blob => {},
+            // As in DuckDB.
+            .wide => if (c.type.precision > 38) {
+                to.* = .{ .kind = .double };
+            } else return e.diag.fail("the column {s} is {s}, which Parquet files cannot get yet. A cast to DOUBLE or VARCHAR helps", .{ c.name, try c.type.name(e.arena) }),
+            .uuid, .member => to.* = .{ .kind = .varchar },
+            else => return e.diag.fail("the column {s} is {s}, which Parquet files cannot get yet. A cast to VARCHAR helps", .{ c.name, try c.type.name(e.arena) }),
+        }
+    }
+    return e.convert(t, types, names);
 }
 
 fn toFile(db: *Database, t: *const Table, how: *const sql.Write, path: []const u8) !void {
@@ -171,6 +193,7 @@ fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!v
             }
             try w.print(") AS {s}{s}", .{ if (d.kind == .table_macro) "TABLE " else "", d.text });
         },
+        .type => try w.print(" AS {s}", .{d.text}),
         .prepared, .variable => return,
     }
     try w.writeAll(";\n");
@@ -178,7 +201,7 @@ fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!v
 
 /// What makes the current database again, without its rows.
 pub fn writeSchema(db: *Database, arena: Allocator, w: *Io.Writer) !void {
-    const kinds = [_]define.Kind{ .schema, .sequence, .macro, .table_macro, .view };
+    const kinds = [_]define.Kind{ .schema, .type, .sequence, .macro, .table_macro, .view };
     for (kinds) |kind| {
         // Defaults of tables can use what comes before them, and views read tables.
         if (kind == .view) for (db.tables.items) |*t| if (t.store == db.current and !t.temporary) try writeTable(w, arena, t);

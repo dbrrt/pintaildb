@@ -107,10 +107,13 @@ const Leaf = struct {
 const Place = struct { leaf: usize, column: usize };
 
 /// What can be compared without a cast that changes the meaning.
-const Class = enum { number, double, date, timestamp, varchar, boolean };
+const Class = enum { number, double, single, date, timestamp, time, varchar, boxed, boolean };
 
-fn classOf(kind: table.Kind) Class {
-    return switch (kind) {
+fn classOf(t: table.Type) Class {
+    if (t.isBoxed()) return .boxed;
+    if (t.kind == .double and t.bits == 32) return .single;
+    return switch (t.kind) {
+        .time => .time,
         .bigint, .decimal => .number,
         .double => .double,
         .date => .date,
@@ -290,7 +293,7 @@ const Rewriter = struct {
 
     fn classAt(r: *Rewriter, leaves: []const Leaf, place: Place, scope: ?*Cte) Error!?Class {
         return switch (leaves[place.leaf].what) {
-            .base => |t| classOf(t.columns[place.column].type.kind),
+            .base => |t| classOf(t.columns[place.column].type),
             .query => |x| r.classOfColumn(x.query.select, place.column, scope),
             .cte => |cte| if (cte.with.recursive) null else r.classOfColumn(cte.with.select, place.column, cte.outer),
             .set => |x| r.classOfBoth(x.set, place.column, scope),
@@ -316,7 +319,7 @@ const Rewriter = struct {
             .string => .varchar,
             .date => .date,
             .timestamp => .timestamp,
-            .cast => |x| classOf(x.type.kind),
+            .cast => |x| classOf(x.type),
             else => null,
         };
     }

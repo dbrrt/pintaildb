@@ -616,7 +616,7 @@ fn openParquet(e: *Engine, item: *const sql.From, paths: []const []const u8, ext
             };
             const known = &schema.types.items[at];
             // The first file says what the types are, unless all count the same.
-            if (wanted.by_name and !std.meta.eql(known.*, l.type)) known.* = wider(known.*, l.type);
+            if (wanted.by_name and !known.same(l.type)) known.* = wider(known.*, l.type);
         }
         if (!wanted.by_name) for (schema.names.items) |name| {
             _ = f.find(name) orelse return e.diag.fail("{s} has no column {s}, which {s} has. union_by_name = true gives NULL for it", .{ paths[i], name, paths[0] });
@@ -753,14 +753,14 @@ pub fn describe(e: *Engine, schema: bool, path: []const u8) Error!*const Table {
 
 fn wider(a: Type, b: Type) Type {
     const text: Type = .{ .kind = .varchar };
-    if (a.kind == b.kind and a.kind == .bigint) return .{ .kind = .bigint, .bits = @max(a.bits, b.bits) };
+    if (a.kind == b.kind and a.kind == .bigint) return .{ .kind = .bigint, .bits = if (a.isUnsigned() == b.isUnsigned()) @max(a.bits, b.bits) else 64 };
     const whole = struct {
         /// Digits before the point.
         fn digits(t: Type) u8 {
             return if (t.kind == .decimal) t.precision - t.scale else switch (t.bits) {
-                8 => 3,
-                16 => 5,
-                32 => 10,
+                8, 9 => 3,
+                16, 17 => 5,
+                32, 33 => 10,
                 else => 19,
             };
         }

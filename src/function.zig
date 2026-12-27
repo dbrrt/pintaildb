@@ -1,19 +1,23 @@
 //! Functions that are computed one row at a time, or once for each different string. The planner
 //! casts the arguments to the kinds that a function takes. If one of them is NULL, so is the result.
 const std = @import("std");
+const boxed = @import("boxed.zig");
 const json = @import("json.zig");
 const regex = @import("regex.zig");
 const table = @import("table.zig");
 const unicode = @import("unicode.zig");
 const write = @import("write.zig");
 const Allocator = std.mem.Allocator;
+const Interval = boxed.Interval;
+const Type = table.Type;
 const day_micros = table.day_micros;
 
-pub const Kind = enum { text, int, double, date, timestamp, boolean };
+pub const Kind = enum { text, int, double, date, timestamp, boolean, time, blob, uuid, interval, any };
 pub const Value = union(enum) {
     null,
+    /// Also the bytes of `boxed.zig`.
     text: []const u8,
-    /// Also dates, timestamps and booleans.
+    /// Also dates, timestamps, times and booleans.
     int: i64,
     double: f64,
 };
@@ -32,6 +36,11 @@ pub const Context = struct {
     kind: Compiled = .none,
     searcher: regex.Searcher = undefined,
     row: std.ArrayList(usize) = .empty,
+    /// The types of the arguments and of the result, for functions that take or give any.
+    types: []const Type = &.{},
+    to: Type = .{ .kind = .bigint },
+    /// Whether a value that does not fit is an error, and not NULL.
+    strict: bool = true,
 
     const Compiled = enum { none, search, whole };
 
@@ -84,6 +93,289 @@ pub const Function = struct {
 
 /// Any number of texts after the separator. Those that are NULL are left out.
 pub const concat_ws: Function = .{ .name = "concat_ws", .takes = &.{}, .gives = .text, .nulls = true, .run = concatWith };
+
+/// Those that the planner calls for operators and casts, with the type of the result.
+pub const cast: Function = .{ .name = "", .takes = &.{.any}, .gives = .any, .run = castAny };
+pub const wide = struct {
+    pub const add: Function = .{ .name = "", .takes = &.{ .any, .any }, .gives = .any, .run = wideMath(.add) };
+    pub const sub: Function = .{ .name = "", .takes = &.{ .any, .any }, .gives = .any, .run = wideMath(.sub) };
+    pub const mul: Function = .{ .name = "", .takes = &.{ .any, .any }, .gives = .any, .run = wideMath(.mul) };
+    pub const div: Function = .{ .name = "", .takes = &.{ .any, .any }, .gives = .any, .run = wideMath(.div) };
+    pub const mod: Function = .{ .name = "", .takes = &.{ .any, .any }, .gives = .any, .run = wideMath(.mod) };
+    pub const round: Function = .{ .name = "round", .takes = &.{ .any, .int }, .gives = .any, .run = wideRound };
+    pub const abs: Function = .{ .name = "abs", .takes = &.{.any}, .gives = .any, .run = wideAbs };
+    /// Two columns with the upper and the lower half.
+    pub const join: Function = .{ .name = "sum", .takes = &.{ .int, .int }, .gives = .any, .run = wideJoin };
+};
+pub const span = struct {
+    pub const add: Function = .{ .name = "", .takes = &.{ .any, .interval }, .gives = .any, .run = spanAdd };
+    pub const sub: Function = .{ .name = "", .takes = &.{ .any, .interval }, .gives = .any, .run = spanSub };
+    pub const mul: Function = .{ .name = "", .takes = &.{ .interval, .double }, .gives = .interval, .run = spanMul };
+    pub const div: Function = .{ .name = "", .takes = &.{ .interval, .double }, .gives = .interval, .run = spanDiv };
+    /// Its length only, by which intervals are compared.
+    pub const length: Function = .{ .name = "", .takes = &.{.interval}, .gives = .interval, .run = spanLength };
+    pub const between: Function = .{ .name = "", .takes = &.{ .timestamp, .timestamp }, .gives = .interval, .run = spanBetween };
+};
+pub const join_bytes: Function = .{ .name = "", .takes = &.{ .blob, .blob }, .gives = .blob, .run = joinBytes };
+pub const date_and_time: Function = .{ .name = "", .takes = &.{ .date, .time }, .gives = .timestamp, .run = dateAndTime };
+pub const random_uuid: Function = .{ .name = "uuid", .takes = &.{ .double, .double }, .gives = .uuid, .run = randomUuid };
+
+fn cellOf(v: Value) boxed.Cell {
+    return switch (v) {
+        .null => .null,
+        .int => |x| .{ .int = x },
+        .double => |x| .{ .int = @bitCast(x) },
+        .text => |x| .{ .bytes = x },
+    };
+}
+
+fn valueOf(t: Type, cell: boxed.Cell) Value {
+    return switch (cell) {
+        .null => .null,
+        .int => |x| if (t.kind == .double) .{ .double = @bitCast(x) } else .{ .int = x },
+        .bytes => |x| .{ .text = x },
+    };
+}
+
+fn castAny(c: *Context, a: []const Value) Error!Value {
+    const from = c.types[0];
+    if (try boxed.cast(c.arena, from, c.to, cellOf(a[0]))) |cell| return valueOf(c.to, cell);
+    if (!c.strict) return .null;
+    var text: std.Io.Writer.Allocating = .init(c.arena);
+    const w = &text.writer;
+    const quote = if (from.isText()) "'" else "";
+    w.writeAll(quote) catch return error.OutOfMemory;
+    boxed.printCell(c.arena, w, from, cellOf(a[0])) catch return error.OutOfMemory;
+    w.print("{s} cannot be cast to {s}", .{ quote, try c.to.name(c.arena) }) catch return error.OutOfMemory;
+    return c.refuse(try c.keep.dupe(u8, text.written()));
+}
+
+fn wideValue(t: Type, v: Value) i128 {
+    return if (v == .text) boxed.wideOf(v.text) else if (t.kind == .double) 0 else v.int;
+}
+
+fn wideResult(c: *Context, v: ?i128) Error!Value {
+    const x = v orelse return c.refuse("a number is out of range");
+    if (!boxed.fitsWide(x, c.to)) return c.refuse("a number is out of range");
+    return .{ .text = try c.arena.dupe(u8, &boxed.putWide(x)) };
+}
+
+fn wideMath(comptime op: enum { add, sub, mul, div, mod }) *const fn (*Context, []const Value) Error!Value {
+    return struct {
+        fn f(c: *Context, a: []const Value) Error!Value {
+            var x = wideValue(c.types[0], a[0]);
+            var y = wideValue(c.types[1], a[1]);
+            if (op == .mul) return wideResult(c, std.math.mul(i128, x, y) catch null);
+            const scale = @max(c.types[0].scale, c.types[1].scale);
+            x = boxed.rescale(x, c.types[0].scale, scale) orelse return wideResult(c, null);
+            y = boxed.rescale(y, c.types[1].scale, scale) orelse return wideResult(c, null);
+            if (op == .div or op == .mod) {
+                if (y == 0) return .null;
+                if (y == -1) return wideResult(c, if (op == .mod) 0 else std.math.negate(x) catch null);
+            }
+            return wideResult(c, switch (op) {
+                .add => std.math.add(i128, x, y) catch null,
+                .sub => std.math.sub(i128, x, y) catch null,
+                .div => @divTrunc(x, y),
+                .mod => @rem(x, y),
+                .mul => comptime unreachable,
+            });
+        }
+    }.f;
+}
+
+fn wideRound(c: *Context, a: []const Value) Error!Value {
+    const scale = c.types[0].scale;
+    if (a[1].int >= scale) return a[0];
+    // First to fewer digits, and then zeros in their place.
+    const fewer: u8 = @intCast(@min(scale - a[1].int, 38));
+    const v = boxed.rescale(wideValue(c.types[0], a[0]), fewer, 0).?;
+    return wideResult(c, boxed.rescale(v, 0, fewer - (scale - c.to.scale)));
+}
+
+fn wideAbs(c: *Context, a: []const Value) Error!Value {
+    const v = wideValue(c.types[0], a[0]);
+    return wideResult(c, if (v < 0) std.math.negate(v) catch null else v);
+}
+
+fn wideJoin(c: *Context, a: []const Value) Error!Value {
+    return wideResult(c, (@as(i128, a[0].int) << 63) + a[1].int);
+}
+
+fn putSpan(c: *Context, x: ?Interval) Error!Value {
+    return .{ .text = try c.arena.dupe(u8, &boxed.putInterval(x orelse return c.refuse("an interval is out of range"))) };
+}
+
+/// To an interval, a time, or a date or timestamp.
+fn spanAdd(c: *Context, a: []const Value) Error!Value {
+    return addSpan(c, a[0], boxed.intervalOf(a[1].text), 1);
+}
+fn spanSub(c: *Context, a: []const Value) Error!Value {
+    return addSpan(c, a[0], boxed.intervalOf(a[1].text), -1);
+}
+fn addSpan(c: *Context, to: Value, by: Interval, sign: i64) Error!Value {
+    if (to == .text) {
+        const x = boxed.intervalOf(to.text);
+        return putSpan(c, boxed.make(x.months + by.months * sign, x.days + by.days * sign, @as(i128, x.micros) + @as(i128, by.micros) * sign));
+    }
+    if (c.types[0].kind == .time) return .{ .int = @intCast(@mod(@as(i128, to.int) + @as(i128, by.micros) * sign, day_micros)) };
+    return shiftTime(c, &.{ to, .{ .int = by.months * sign }, .{ .int = std.math.cast(i64, (@as(i128, by.days) * day_micros + by.micros) * sign) orelse return c.refuse("an interval is out of range") } });
+}
+
+fn spanLength(c: *Context, a: []const Value) Error!Value {
+    const out = try c.arena.dupe(u8, a[0].text);
+    if (out.len == 32) @memset(out[16..], 0);
+    return .{ .text = out };
+}
+
+fn spanMul(c: *Context, a: []const Value) Error!Value {
+    return scaleSpan(c, a[0].text, a[1].double, false);
+}
+fn spanDiv(c: *Context, a: []const Value) Error!Value {
+    return if (a[1].double == 0) .null else scaleSpan(c, a[0].text, a[1].double, true);
+}
+/// What is left of a month becomes days, and what is left of a day becomes time.
+fn scaleSpan(c: *Context, bytes: []const u8, by: f64, divide: bool) Error!Value {
+    const x = boxed.intervalOf(bytes);
+    var parts: [3]f64 = .{ @floatFromInt(x.months), @floatFromInt(x.days), @floatFromInt(x.micros) };
+    for (&parts) |*p| p.* = if (divide) p.* / by else p.* * by;
+    for (0..2) |i| {
+        const whole = @trunc(parts[i]);
+        // Without the noise of fractions such as 0.1.
+        parts[i + 1] += @round((parts[i] - whole) * @as(f64, if (i == 0) 30 else day_micros) * 1e6) / 1e6;
+        parts[i] = whole;
+    }
+    for (parts, [_]f64{ 0x1p31, 0x1p31, 0x1p63 }) |p, limit| if (!(@abs(p) < limit)) return putSpan(c, null);
+    return putSpan(c, .{ .months = @intFromFloat(parts[0]), .days = @intFromFloat(parts[1]), .micros = @intFromFloat(@round(parts[2])) });
+}
+
+fn spanBetween(c: *Context, a: []const Value) Error!Value {
+    const d = @as(i128, a[0].int) - a[1].int;
+    return putSpan(c, boxed.make(0, @divTrunc(d, day_micros), @rem(d, day_micros)));
+}
+
+/// In years, months and days of the calendar.
+fn age(c: *Context, a: []const Value) Error!Value {
+    const negative = a[0].int < a[1].int;
+    const late = if (negative) a[1].int else a[0].int;
+    const early = if (negative) a[0].int else a[1].int;
+    const x = table.dateFromDays(@divFloor(late, day_micros));
+    const y = table.dateFromDays(@divFloor(early, day_micros));
+    var months = (@as(i64, x.year) - y.year) * 12 + @as(i64, x.month) - y.month;
+    var days = @as(i64, x.day) - y.day;
+    var micros = @mod(late, day_micros) - @mod(early, day_micros);
+    if (micros < 0) {
+        micros += day_micros;
+        days -= 1;
+    }
+    if (days < 0) {
+        months -= 1;
+        // As many days as the month has that the earlier one is in.
+        days += table.monthLength(y.year, y.month);
+    }
+    const sign: i64 = if (negative) -1 else 1;
+    return putSpan(c, boxed.make(months * sign, days * sign, micros * sign));
+}
+
+fn unitSpan(comptime unit: table.TimeUnit) *const fn (*Context, []const Value) Error!Value {
+    return struct {
+        fn f(c: *Context, a: []const Value) Error!Value {
+            const n: i128 = a[0].int;
+            if (unit.months()) |m| return putSpan(c, boxed.make(n * m, 0, 0));
+            if (unit == .day or unit == .week) return putSpan(c, boxed.make(0, n * @as(i128, if (unit == .week) 7 else 1), 0));
+            return putSpan(c, boxed.make(0, 0, n * unit.micros().?));
+        }
+    }.f;
+}
+
+fn partOfTime(c: *Context, a: []const Value) Error!Value {
+    return partOf(c, a[0].text, .{ .micros = a[1].int }, true);
+}
+fn partOfSpan(c: *Context, a: []const Value) Error!Value {
+    return partOf(c, a[0].text, boxed.intervalOf(a[1].text), false);
+}
+fn partOf(c: *Context, name: []const u8, x: Interval, clock: bool) Error!Value {
+    const unit = std.meta.stringToEnum(table.TimeUnit, name) orelse return c.refuse("there is no such part");
+    if (clock and (unit.months() != null or unit == .day or unit == .week)) return c.refuse("a time has no such part");
+    const minute = @rem(x.micros, 60_000_000);
+    return .{ .int = switch (unit) {
+        .microsecond => minute,
+        .millisecond => @divTrunc(minute, 1000),
+        .second => @divTrunc(minute, 1_000_000),
+        .minute => @divTrunc(@rem(x.micros, 3_600_000_000), 60_000_000),
+        .hour => @divTrunc(x.micros, 3_600_000_000),
+        .day => x.days,
+        .week => return c.refuse("an interval has no weeks"),
+        .month => @rem(x.months, 12),
+        .quarter => @divTrunc(@rem(x.months, 12), 3) + 1,
+        .year => @divTrunc(x.months, 12),
+        .decade => @divTrunc(x.months, 120),
+    } };
+}
+
+fn epochOfTime(_: *Context, a: []const Value) Error!Value {
+    return .{ .double = @as(f64, @floatFromInt(a[0].int)) / 1e6 };
+}
+fn epochOfSpan(_: *Context, a: []const Value) Error!Value {
+    const x = boxed.intervalOf(a[0].text);
+    // Years have 365.25 days here, and months 30.
+    const days = @as(f64, @floatFromInt(@divTrunc(x.months, 12))) * 365.25 + @as(f64, @floatFromInt(@rem(x.months, 12))) * 30 + @as(f64, @floatFromInt(x.days));
+    return .{ .double = days * 86400 + @as(f64, @floatFromInt(x.micros)) / 1e6 };
+}
+
+fn dateAndTime(c: *Context, a: []const Value) Error!Value {
+    return inRange(c, @as(i128, a[0].int) * day_micros + a[1].int);
+}
+
+fn makeTime(c: *Context, a: []const Value) Error!Value {
+    const s = a[2].double;
+    if (a[0].int < 0 or a[0].int > 24 or a[1].int < 0 or a[1].int > 59 or !(s >= 0 and s < 60)) return c.refuse("there is no such time");
+    const v = (a[0].int * 60 + a[1].int) * 60_000_000 + @as(i64, @intFromFloat(@round(s * 1e6)));
+    return if (v > day_micros) c.refuse("there is no such time") else .{ .int = v };
+}
+
+fn joinBytes(c: *Context, a: []const Value) Error!Value {
+    return .{ .text = try std.mem.concat(c.arena, u8, &.{ a[0].text, a[1].text }) };
+}
+
+/// The bytes of a text, which stay as they are.
+fn sameBytes(_: *Context, a: []const Value) Error!Value {
+    return a[0];
+}
+
+fn decodeText(c: *Context, a: []const Value) Error!Value {
+    return if (std.unicode.utf8ValidateSlice(a[0].text)) a[0] else c.refuse("the bytes are no text in UTF-8");
+}
+
+fn fromHex(c: *Context, a: []const Value) Error!Value {
+    // A missing digit is one in front.
+    const text = if (a[0].text.len % 2 == 0) a[0].text else try std.mem.concat(c.arena, u8, &.{ "0", a[0].text });
+    const out = try c.arena.alloc(u8, text.len / 2);
+    return .{ .text = std.fmt.hexToBytes(out, text) catch return c.refuse("the text has other signs than hexadecimal digits") };
+}
+
+fn toBase64(c: *Context, a: []const Value) Error!Value {
+    const coder = std.base64.standard.Encoder;
+    return .{ .text = coder.encode(try c.arena.alloc(u8, coder.calcSize(a[0].text.len)), a[0].text) };
+}
+
+fn fromBase64(c: *Context, a: []const Value) Error!Value {
+    const coder = std.base64.standard.Decoder;
+    const out = try c.arena.alloc(u8, coder.calcSizeForSlice(a[0].text) catch return c.refuse("the text is not base64"));
+    coder.decode(out, a[0].text) catch return c.refuse("the text is not base64");
+    return .{ .text = out };
+}
+
+fn randomUuid(c: *Context, a: []const Value) Error!Value {
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], std.hash.int(@as(u64, @bitCast(a[0].double))), .big);
+    std.mem.writeInt(u64, bytes[8..], std.hash.int(@as(u64, @bitCast(a[1].double))), .big);
+    // Version 4, variant 1.
+    bytes[6] = bytes[6] & 15 | 0x40;
+    bytes[8] = bytes[8] & 63 | 0x80;
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    return .{ .text = try std.fmt.allocPrint(c.arena, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) };
+}
 
 fn concatWith(c: *Context, a: []const Value) Error!Value {
     if (a[0] == .null) return .null;
@@ -195,6 +487,20 @@ pub const list = [_]Function{
     .{ .name = "regexp_extract", .takes = &.{ T, T, I }, .gives = T, .run = regexpExtract },
     .{ .name = "regexp_extract", .takes = &.{ T, T, I, T }, .gives = T, .run = regexpExtract },
     .{ .name = "regexp_escape", .takes = &.{T}, .gives = T, .run = regexpEscape },
+    // Bytes
+    .{ .name = "encode", .takes = &.{T}, .gives = .blob, .run = sameBytes },
+    .{ .name = "decode", .takes = &.{.blob}, .gives = T, .run = decodeText },
+    .{ .name = "from_hex", .takes = &.{T}, .gives = .blob, .run = fromHex },
+    .{ .name = "unhex", .takes = &.{T}, .gives = .blob, .run = fromHex },
+    .{ .name = "hex", .takes = &.{.blob}, .gives = T, .run = hexText },
+    .{ .name = "to_hex", .takes = &.{.blob}, .gives = T, .run = hexText },
+    .{ .name = "octet_length", .takes = &.{.blob}, .gives = I, .run = strlen },
+    .{ .name = "base64", .takes = &.{.blob}, .gives = T, .run = toBase64 },
+    .{ .name = "to_base64", .takes = &.{.blob}, .gives = T, .run = toBase64 },
+    .{ .name = "from_base64", .takes = &.{T}, .gives = .blob, .run = fromBase64 },
+    .{ .name = "md5", .takes = &.{.blob}, .gives = T, .run = hash(std.crypto.hash.Md5) },
+    .{ .name = "sha1", .takes = &.{.blob}, .gives = T, .run = hash(std.crypto.hash.Sha1) },
+    .{ .name = "sha256", .takes = &.{.blob}, .gives = T, .run = hash(std.crypto.hash.sha2.Sha256) },
     // Numbers
     .{ .name = "atan2", .takes = &.{ D, D }, .gives = D, .run = double2(atan2) },
     .{ .name = "fmod", .takes = &.{ D, D }, .gives = D, .run = double2(fmod) },
@@ -239,6 +545,23 @@ pub const list = [_]Function{
     .{ .name = "date_sub", .takes = &.{ T, .timestamp, .timestamp }, .gives = I, .run = dateSub },
     .{ .name = "datesub", .takes = &.{ T, .timestamp, .timestamp }, .gives = I, .run = dateSub },
     .{ .name = "week_diff", .takes = &.{ .date, .date }, .gives = I, .run = weekDiff },
+    .{ .name = "make_time", .takes = &.{ I, I, D }, .gives = .time, .run = makeTime },
+    .{ .name = "age", .takes = &.{ .timestamp, .timestamp }, .gives = .interval, .run = age },
+    .{ .name = "part_of", .takes = &.{ T, .time }, .gives = I, .run = partOfTime },
+    .{ .name = "part_of", .takes = &.{ T, .interval }, .gives = I, .run = partOfSpan },
+    .{ .name = "epoch", .takes = &.{.time}, .gives = D, .run = epochOfTime },
+    .{ .name = "epoch", .takes = &.{.interval}, .gives = D, .run = epochOfSpan },
+    .{ .name = "to_years", .takes = &.{I}, .gives = .interval, .run = unitSpan(.year) },
+    .{ .name = "to_months", .takes = &.{I}, .gives = .interval, .run = unitSpan(.month) },
+    .{ .name = "to_days", .takes = &.{I}, .gives = .interval, .run = unitSpan(.day) },
+    .{ .name = "to_weeks", .takes = &.{I}, .gives = .interval, .run = unitSpan(.week) },
+    .{ .name = "to_hours", .takes = &.{I}, .gives = .interval, .run = unitSpan(.hour) },
+    .{ .name = "to_minutes", .takes = &.{I}, .gives = .interval, .run = unitSpan(.minute) },
+    .{ .name = "to_seconds", .takes = &.{I}, .gives = .interval, .run = unitSpan(.second) },
+    .{ .name = "to_milliseconds", .takes = &.{I}, .gives = .interval, .run = unitSpan(.millisecond) },
+    .{ .name = "to_microseconds", .takes = &.{I}, .gives = .interval, .run = unitSpan(.microsecond) },
+    .{ .name = "to_quarters", .takes = &.{I}, .gives = .interval, .run = unitSpan(.quarter) },
+    .{ .name = "to_decades", .takes = &.{I}, .gives = .interval, .run = unitSpan(.decade) },
     // An interval as its months and microseconds.
     .{ .name = "bucket_of", .takes = &.{ I, I, .timestamp }, .gives = .timestamp, .run = timeBucket },
     .{ .name = "shift_time", .takes = &.{ .timestamp, I, I }, .gives = .timestamp, .run = shiftTime },
@@ -1258,12 +1581,15 @@ test "any arguments give a value or an error" {
                 .boolean => .{ .int = r.uintLessThan(u8, 2) },
                 .date => .{ .int = r.intRangeAtMost(i64, -table.max_days, table.max_days) },
                 .timestamp => .{ .int = r.intRangeAtMost(i64, -table.max_days * day_micros, table.max_days * day_micros) },
+                .time => .{ .int = r.intRangeAtMost(i64, 0, day_micros) },
+                .blob, .uuid, .any => .{ .text = texts[r.uintLessThan(usize, texts.len)] },
+                .interval => .{ .text = if (r.boolean()) texts[r.uintLessThan(usize, texts.len)] else try arena.allocator().dupe(u8, &boxed.putInterval(.{ .months = r.int(i32), .days = r.int(i32), .micros = r.int(i64) })) },
             };
             const v = f.run(&c, args[0..f.takes.len]) catch |e| switch (e) {
                 error.OutOfMemory => return e,
                 error.Refused => continue,
             };
-            try std.testing.expect(v == .null or (v == .text) == (f.gives == .text));
+            try std.testing.expect(v == .null or (v == .text) == (f.gives == .text or f.gives == .blob or f.gives == .uuid or f.gives == .interval));
         }
         _ = arena.reset(.retain_capacity);
         _ = keep.reset(.retain_capacity);

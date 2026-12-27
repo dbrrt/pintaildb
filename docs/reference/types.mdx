@@ -7,12 +7,19 @@ icon: binary
 | Type | Holds | In a query |
 | --- | --- | --- |
 | `TINYINT`, `SMALLINT`, `INTEGER` or `INT`, `BIGINT` | Whole numbers of 8, 16, 32 and 64 bits | `42` |
-| `DECIMAL(p,s)` | Exact numbers of `p` digits, `s` of them after the point. `p` goes from 1 to 18 | `1.50` |
-| `DOUBLE` | Floating-point numbers of 64 bits | `1.5e3` |
+| `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | Whole numbers from 0, of 8, 16, 32 and 63 bits | `42::UINTEGER` |
+| `HUGEINT` | Whole numbers of 128 bits | `10000000000000000000` |
+| `DECIMAL(p,s)` | Exact numbers of `p` digits, `s` of them after the point. `p` goes from 1 to 38 | `1.50` |
+| `FLOAT` or `REAL`, `DOUBLE` | Floating-point numbers of 32 and 64 bits | `1.5e3` |
 | `BOOLEAN` | True or false | `TRUE` |
 | `DATE` | Days, from year 1 to 9999 | `DATE '2026-01-31'` |
 | `TIMESTAMP` | A date with a time, to the microsecond, without a time zone | `TIMESTAMP '2026-01-31 12:30:00'` |
+| `TIME` | A time of the day, to the microsecond | `TIME '12:30:00'` |
+| `INTERVAL` | Months, days and microseconds | `INTERVAL '1 month 2 days'` |
 | `VARCHAR` or `TEXT` | Text of any length | `'Bern'` |
+| `BLOB` or `BYTEA` | Bytes | `'\xAA'::BLOB` |
+| `UUID` | An identifier of 128 bits | `gen_random_uuid()` |
+| `ENUM('a', 'b')` | One of the texts in the list, ordered as in the list | `'a'::ENUM('a', 'b')` |
 
 Other types are refused. A length, as in `VARCHAR(20)`, is accepted and not enforced, as in DuckDB.
 
@@ -20,9 +27,21 @@ You do not have to pick the smallest integer type to save memory. scaupdb looks 
 
 ## Decimals
 
-`DECIMAL` needs its precision. `DECIMAL(5)` has no digits after the point.
+`DECIMAL` without a precision is `DECIMAL(18,3)`. `DECIMAL(5)` has no digits after the point.
 
 A product has the digits after the point of both sides together: `DECIMAL(10,2)` times `DECIMAL(10,2)` has 4. More than 18 is refused. Decimals become floating-point numbers only with `/`, `avg`, a cast, or a `DOUBLE` on the other side.
+
+Numbers of up to 18 digits fit in 64 bits. `HUGEINT` and decimals above 18 digits are stored as bytes, so they need more memory and computing with them is slower. Use them only where the values need it.
+
+## Names for types
+
+```sql
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE people (name VARCHAR, now mood);
+SELECT name FROM people WHERE now > 'sad' ORDER BY now;
+```
+
+`CREATE TYPE id AS INTEGER` gives another name to a type, and `DROP TYPE` removes it. Columns keep their type.
 
 ## NULL
 

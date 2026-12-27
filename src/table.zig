@@ -7,27 +7,113 @@ const parquet = @import("parquet.zig");
 const Allocator = std.mem.Allocator;
 
 /// A timestamp counts microseconds since 1970, and a date days.
-pub const Kind = enum { bigint, decimal, date, timestamp, varchar, boolean, double };
+pub const Kind = enum { bigint, decimal, date, timestamp, varchar, boolean, double, time };
+
+/// What the bytes of a varchar mean, if they are no text. `boxed.zig` reads and writes them.
+pub const Form = enum { text, blob, uuid, interval, wide, member, list, record, map };
+
+/// The names of an ENUM or of the fields of a struct, and the types inside of a list, a struct, or
+/// a map, which has structs of two fields.
+pub const Parts = struct { names: []const []const u8 = &.{}, types: []const Type = &.{} };
+
 pub const Type = struct {
     kind: Kind,
+    form: Form = .text,
+    parts: ?*const Parts = null,
     /// Digits after the point. Only decimals have any.
     scale: u8 = 0,
     precision: u8 = 18,
-    /// How large an integer in a table may get. Expressions always compute with 64 bits.
+    /// How large an integer in a table may get. Expressions always compute with 64 bits. Types
+    /// without a sign have one more than their name says: 9, 17, 33, and 63 for UBIGINT, which has
+    /// no more room. A DOUBLE with 32 bits is a FLOAT.
     bits: u8 = 64,
+
+    pub const huge: Type = .{ .kind = .varchar, .form = .wide, .precision = 39 };
+
+    /// The type of NULL, where nothing else says what it is.
+    pub const unknown: Type = .{ .kind = .bigint, .bits = 0 };
+
+    pub fn isUnknown(t: Type) bool {
+        return t.kind == .bigint and t.bits == 0;
+    }
+
+    pub fn isText(t: Type) bool {
+        return t.kind == .varchar and t.form == .text;
+    }
+
+    pub fn isBoxed(t: Type) bool {
+        return t.kind == .varchar and t.form != .text;
+    }
+
+    pub fn is(t: Type, form: Form) bool {
+        return t.kind == .varchar and t.form == form;
+    }
+
+    /// What messages call it.
+    pub fn word(t: Type) []const u8 {
+        if (t.kind == .double and t.bits == 32) return "float";
+        if (t.kind != .varchar) return @tagName(t.kind);
+        return switch (t.form) {
+            .text => "varchar",
+            .wide => if (t.precision > 38) "hugeint" else "a wide decimal",
+            .member => "an enum",
+            .list => "a list",
+            .record => "a struct",
+            .map => "a map",
+            else => @tagName(t.form),
+        };
+    }
+
+    pub fn isUnsigned(t: Type) bool {
+        return t.kind == .bigint and t.bits % 2 == 1;
+    }
+
+    pub fn same(a: Type, b: Type) bool {
+        if (a.kind != b.kind or a.form != b.form or a.scale != b.scale) return false;
+        if (a.kind == .double or a.kind == .bigint) return a.bits == b.bits;
+        if (a.kind == .decimal or a.is(.wide)) return a.precision == b.precision;
+        if (a.parts == b.parts) return true;
+        const x = a.parts orelse return false;
+        const y = b.parts orelse return false;
+        if (x.names.len != y.names.len or x.types.len != y.types.len) return false;
+        for (x.names, y.names) |m, n| if (!std.mem.eql(u8, m, n)) return false;
+        for (x.types, y.types) |m, n| if (!m.same(n)) return false;
+        return true;
+    }
+
+    /// With all that it points to on `arena`.
+    pub fn copy(t: Type, arena: Allocator) Allocator.Error!Type {
+        const parts = t.parts orelse return t;
+        const names = try arena.alloc([]const u8, parts.names.len);
+        for (names, parts.names) |*to, name_| to.* = try arena.dupe(u8, name_);
+        const types = try arena.alloc(Type, parts.types.len);
+        for (types, parts.types) |*to, x| to.* = try x.copy(arena);
+        const own = try arena.create(Parts);
+        own.* = .{ .names = names, .types = types };
+        var result = t;
+        result.parts = own;
+        return result;
+    }
 
     /// The smallest and largest integer of a number.
     pub fn range(t: Type) [2]i64 {
         if (t.kind == .decimal) return .{ 1 - pow10(t.precision), pow10(t.precision) - 1 };
-        if (t.bits == 64) return .{ std.math.minInt(i64), std.math.maxInt(i64) };
+        if (t.isUnsigned()) return .{ 0, if (t.bits == 63) std.math.maxInt(i64) else (@as(i64, 1) << @intCast(t.bits - 1)) - 1 };
+        if (t.bits == 64 or t.bits == 0) return .{ std.math.minInt(i64), std.math.maxInt(i64) };
         const limit = @as(i64, 1) << @intCast(t.bits - 1);
         return .{ -limit, limit - 1 };
     }
 
     /// As SQL calls it.
     pub fn name(t: Type, arena: Allocator) Allocator.Error![]const u8 {
+        if (t.isBoxed()) return t.formName(arena);
         return switch (t.kind) {
             .bigint => switch (t.bits) {
+                0 => "\"NULL\"",
+                9 => "UTINYINT",
+                17 => "USMALLINT",
+                33 => "UINTEGER",
+                63 => "UBIGINT",
                 8 => "TINYINT",
                 16 => "SMALLINT",
                 32 => "INTEGER",
@@ -38,8 +124,48 @@ pub const Type = struct {
             .timestamp => "TIMESTAMP",
             .varchar => "VARCHAR",
             .boolean => "BOOLEAN",
-            .double => "DOUBLE",
+            .double => if (t.bits == 32) "FLOAT" else "DOUBLE",
+            .time => "TIME",
         };
+    }
+
+    fn formName(t: Type, arena: Allocator) Allocator.Error![]const u8 {
+        const print = std.fmt.allocPrint;
+        const parts: Parts = if (t.parts) |p| p.* else .{};
+        switch (t.form) {
+            .text => return "VARCHAR",
+            .blob => return "BLOB",
+            .uuid => return "UUID",
+            .interval => return "INTERVAL",
+            .wide => return if (t.precision > 38) "HUGEINT" else print(arena, "DECIMAL({d},{d})", .{ t.precision, t.scale }),
+            .list => return print(arena, "{s}[]", .{try parts.types[0].name(arena)}),
+            .map => {
+                const pair = parts.types[0].parts.?.types;
+                return print(arena, "MAP({s}, {s})", .{ try pair[0].name(arena), try pair[1].name(arena) });
+            },
+            .member, .record => {},
+        }
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, if (t.form == .member) "ENUM(" else "STRUCT(");
+        for (0..@max(parts.names.len, parts.types.len)) |i| {
+            if (i > 0) try out.appendSlice(arena, ", ");
+            if (i < parts.names.len) {
+                const quote: u8 = if (t.form == .member) '\'' else '"';
+                const plain = t.form == .record and std.mem.indexOfNone(u8, parts.names[i], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == null and parts.names[i].len > 0 and !std.ascii.isDigit(parts.names[i][0]);
+                if (!plain) try out.append(arena, quote);
+                for (parts.names[i]) |c| {
+                    if (c == quote and !plain) try out.append(arena, quote);
+                    try out.append(arena, c);
+                }
+                if (!plain) try out.append(arena, quote);
+            }
+            if (t.form == .record) {
+                if (i < parts.names.len) try out.append(arena, ' ');
+                try out.appendSlice(arena, try parts.types[i].name(arena));
+            }
+        }
+        try out.append(arena, ')');
+        return out.items;
     }
 };
 
@@ -693,7 +819,13 @@ pub fn parseValue(given: []const u8, to: Type) ?i64 {
             for ([_][]const u8{ "false", "f", "no", "n", "0" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 0;
             return null;
         },
-        .double => return @bitCast(parseDouble(text) orelse return null),
+        .double => {
+            return parseRounded(parseDouble(text) orelse return null, to);
+        },
+        .time => return parseClock(text, false) orelse {
+            const moment = parseTimestamp(text) orelse return null;
+            return if (text.len > 10) @mod(moment, day_micros) else null;
+        },
         .bigint, .decimal => {
             const limits = to.range();
             const unit = pow10(to.scale);
@@ -713,6 +845,44 @@ pub fn parseValue(given: []const u8, to: Type) ?i64 {
             return if (v >= limits[0] and v <= limits[1]) @intCast(v) else null;
         },
     }
+}
+
+/// The bits of a number as DOUBLE or FLOAT.
+pub fn parseRounded(v: f64, to: Type) i64 {
+    return @bitCast(if (to.bits == 32) @as(f64, @as(f32, @floatCast(v))) + 0.0 else v + 0.0);
+}
+
+/// The microseconds of a time such as 1:02:03.5. If `long`, it can have more than a day.
+pub fn parseClock(text: []const u8, long: bool) ?i64 {
+    var parts = std.mem.splitScalar(u8, text, ':');
+    var result: i64 = 0;
+    for ([_]i64{ 3_600_000_000, 60_000_000 }, 0..) |unit, i| {
+        const part = parts.next() orelse return null;
+        if (part.len == 0 or part.len > @as(usize, if (long and i == 0) 7 else 2)) return null;
+        for (part) |c| if (!std.ascii.isDigit(c)) return null;
+        const v = std.fmt.parseInt(i64, part, 10) catch return null;
+        if (i == 1 and v > 59) return null;
+        result += v * unit;
+    }
+    if (parts.next()) |part| {
+        const point = std.mem.indexOfScalar(u8, part, '.') orelse part.len;
+        if (point == 0 or point > 2 or part.len > point + 10) return null;
+        const v = std.fmt.parseInt(i64, part[0..point], 10) catch return null;
+        if (v > 59 or part[0] == '-' or part[0] == '+') return null;
+        result += v * 1_000_000;
+        if (point < part.len) {
+            if (part.len == point + 1) return null;
+            var micros: i64 = 0;
+            for (0..6) |i| {
+                const c = if (point + 1 + i < part.len) part[point + 1 + i] else '0';
+                if (!std.ascii.isDigit(c)) return null;
+                micros = micros * 10 + (c - '0');
+            }
+            result += micros;
+        }
+    }
+    if (parts.next() != null or (!long and result > day_micros)) return null;
+    return result;
 }
 
 fn parseDouble(text: []const u8) ?f64 {

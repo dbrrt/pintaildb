@@ -60,6 +60,9 @@ pub const Database = struct {
     changed: ?*Store = null,
     /// Views, macros, sequences, variables and prepared statements.
     definitions: define.Definitions = .{},
+    /// Types of columns that have parts, which live as long as the database.
+    types: std.ArrayList(table.Type) = .empty,
+    types_memory: std.heap.ArenaAllocator.State = .{},
     transaction: ?Transaction = null,
     last_id: u64 = 0,
     /// Says what went wrong after `error.Sql`.
@@ -188,6 +191,8 @@ pub const Database = struct {
         db.definitions.deinit(db.allocator());
         for (db.stores.items) |s| s.close();
         db.stores.deinit(db.allocator());
+        db.types.deinit(db.allocator());
+        db.types_memory.promote(db.allocator()).deinit();
         db.recycler.deinit();
     }
 
@@ -325,14 +330,14 @@ pub const Database = struct {
                 const c = &result.columns[0];
                 const missing = c.valid != null and !table.getBit(c.valid.?, 0);
                 // As text, which is read again where the variable is used.
-                if (!missing) if (c.type.kind == .varchar) {
+                if (!missing) if (c.type.isText()) {
                     text.writer.writeAll(c.strings.?.items[
                         @intCast(switch (c.values) {
                             inline else => |items| items[0],
                         })
                     ]) catch return error.OutOfMemory;
                 } else write.writeCell(&text.writer, c, 0, .{}) catch return error.OutOfMemory;
-                try db.definitions.put(db.allocator(), .{ .kind = .variable, .name = v.name, .text = text.written(), .type = c.type, .missing = missing });
+                try db.definitions.put(db.allocator(), .{ .kind = .variable, .name = v.name, .text = text.written(), .type = try db.keepType(c.type), .missing = missing });
             },
             .alter => |a| try change.alter(db, arena, a.name, a.if_exists, a.what),
             .merge => |m| try change.merge(db, arena, m),
@@ -366,7 +371,10 @@ pub const Database = struct {
                 const paths = try files.expand(arena, db.io, &db.diag, &.{c.path});
                 var how = c.read;
                 try files.formatFor(db, arena, t, c.columns, paths[0], &how);
-                if (t.rules.checks.len > 0 or t.rules.keys.len > 0 or c.columns.len > 0 or paths.len > 1) {
+                const plain = for (t.columns) |x| {
+                    if (x.type.isBoxed()) break false;
+                } else true;
+                if (!plain or t.rules.checks.len > 0 or t.rules.keys.len > 0 or c.columns.len > 0 or paths.len > 1) {
                     // The rows have to be looked at, or put in order, before they are in the table.
                     const from = try arena.create(sql.From);
                     from.* = .{ .file = .{ .paths = paths, .format = .csv, .read = how, .alias = "", .columns = &.{} } };
@@ -535,6 +543,18 @@ pub const Database = struct {
         return p;
     }
 
+    /// The same type, with all of it in memory that stays.
+    pub fn keepType(db: *Database, t: table.Type) Allocator.Error!table.Type {
+        if (t.parts == null) return t;
+        for (db.types.items) |known| if (known.same(t)) return known;
+        var arena = db.types_memory.promote(db.allocator());
+        defer db.types_memory = arena.state;
+        try db.types.ensureUnusedCapacity(db.allocator(), 1);
+        const own = try t.copy(arena.allocator());
+        db.types.appendAssumeCapacity(own);
+        return own;
+    }
+
     fn find(db: *Database, name: []const u8) !*table.Table {
         if (db.position(name)) |i| return &db.tables.items[i];
         return db.noTable(name);
@@ -618,7 +638,8 @@ pub const Database = struct {
         var done: usize = 0;
         errdefer for (columns[0..done]) |c| gpa.free(c.name);
         for (columns, defs) |*c, def| {
-            c.* = .{ .name = try gpa.dupe(u8, def.name), .type = def.type, .not_null = def.not_null };
+            const t = try db.keepType(def.type);
+            c.* = .{ .name = try gpa.dupe(u8, def.name), .type = t, .not_null = def.not_null };
             done += 1;
         }
         db.last_id += 1;
@@ -1354,6 +1375,7 @@ test {
     _ = @import("store.zig");
     _ = @import("pack.zig");
     _ = @import("codec.zig");
+    _ = @import("boxed.zig");
     _ = @import("compress.zig");
     _ = @import("parquet_write.zig");
     _ = @import("json.zig");

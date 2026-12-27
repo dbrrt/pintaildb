@@ -329,7 +329,7 @@ const Worker = struct {
                     for (fraction..t.scale) |_| wide *= 10;
                     value = std.math.cast(i64, if (negative) -wide else wide) orelse return error.BadValue;
                 }
-                if (t.kind == .bigint and t.bits < 64 and (value < -(@as(i64, 1) << @intCast(t.bits - 1)) or value >= @as(i64, 1) << @intCast(t.bits - 1)))
+                if (t.kind == .bigint and t.bits < 64 and (value < t.range()[0] or value > t.range()[1]))
                     return error.BadValue;
                 if (t.kind == .decimal and @abs(value) >= @abs(table.pow10(t.precision))) return error.BadValue;
             },
@@ -352,14 +352,16 @@ const Worker = struct {
                 }
                 value = last.code;
             },
-            .boolean, .double, .timestamp => {
+            .boolean, .double, .timestamp, .time => {
                 while (text[i] != '\n' and text[i] != delimiter and text[i] != '\r') i += 1;
                 value = if (t.kind == .timestamp)
                     table.parseTimestamp(text[start..i]) orelse return error.BadValue
                 else if (t.kind == .boolean)
                     parseBoolean(text[start..i]) orelse return error.BadValue
+                else if (t.kind == .time)
+                    table.parseClock(text[start..i], false) orelse return error.BadValue
                 else
-                    @bitCast((std.fmt.parseFloat(f64, text[start..i]) catch return error.BadValue) + 0.0);
+                    table.parseRounded(std.fmt.parseFloat(f64, text[start..i]) catch return error.BadValue, t);
             },
         }
         if (is_last) {
@@ -472,13 +474,14 @@ pub const Kinds = struct {
         if ((number and (!plain or fits.contains(.bigint))) or std.ascii.eqlIgnoreCase(text, "nan")) fits.insert(.double);
         if (table.parseDate(text) != null) fits.insert(.date);
         if (text.len > 10 and !std.mem.endsWith(u8, text, "Z") and table.parseTimestamp(text) != null) fits.insert(.timestamp);
+        if (text.len >= 8 and text[2] == ':' and table.parseClock(text, false) != null) fits.insert(.time);
         for ([_][]const u8{ "true", "false", "t", "f" }) |word| if (std.ascii.eqlIgnoreCase(word, text)) fits.insert(.boolean);
         k.fits = k.fits.intersectWith(fits);
     }
 
     pub fn kind(k: Kinds) table.Kind {
         if (k.empty) return .varchar;
-        for ([_]table.Kind{ .bigint, .double, .date, .timestamp, .boolean }) |one| if (k.fits.contains(one)) return one;
+        for ([_]table.Kind{ .bigint, .double, .date, .time, .timestamp, .boolean }) |one| if (k.fits.contains(one)) return one;
         return .varchar;
     }
 };
@@ -512,6 +515,7 @@ pub fn formatFor(arena: Allocator, sample: []const u8, types: []const table.Type
             .bigint, .decimal, .double => (std.fmt.parseFloat(f64, given) catch null) != null,
             .date => table.parseDate(given) != null,
             .timestamp => table.parseTimestamp(given) != null or table.parseDate(given) != null,
+            .time => table.parseClock(given, false) != null,
             .boolean => for ([_][]const u8{ "true", "false", "t", "f", "1", "0", "yes", "no", "y", "n" }) |word| {
                 if (std.ascii.eqlIgnoreCase(word, given)) break true;
             } else false,

@@ -499,7 +499,7 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
             const defs = try arena.alloc(sql.ColumnDef, t.columns.len);
             try keep(arena, t, values, defs);
             if (x.value) |v| values[i] = v;
-            defs[i].type = x.type;
+            defs[i].type = try db.keepType(x.type);
             try rebuild(db, &e, name, at, values, defs, t.rules);
         },
     }

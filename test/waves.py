@@ -14,6 +14,7 @@ import duckdb
 import compare
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+PLAIN = r"(BOOLEAN|TINYINT|SMALLINT|INTEGER|BIGINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|HUGEINT|DOUBLE|DATE|TIMESTAMP|VARCHAR|DECIMAL\(\d+,\d+\)|NUMBER|STRING|DATETIME|\"?NULL\"?)$"
 MET = ROOT / "test/waves-met.txt"
 
 
@@ -81,6 +82,12 @@ def main():
                         con.execute(s).fetchall()
                     rows = con.execute(query).fetchall()
                     names = [d[0] for d in con.description]
+                    # Python has other values for these types, so their text is compared.
+                    special = [k for k, d in enumerate(con.description) if not re.match(PLAIN, str(d[1]))]
+                    floats = [str(d[1]) == "FLOAT" for d in con.description]
+                    if special:
+                        texts = con.execute(f"SELECT COLUMNS(*)::VARCHAR FROM ({query}) ").fetchall()
+                        rows = [tuple((v and float(t[k]) if floats[k] else t[k]) if k in special else v for k, v in enumerate(r)) for r, t in zip(rows, texts, strict=True)]
                 except duckdb.Error as e:
                     return wave, "oracle", line, str(e)[:200]
             *before, query = split(place("o", line))
