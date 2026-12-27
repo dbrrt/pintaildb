@@ -72,7 +72,18 @@
   min-width: 0; padding: 1.15rem 1.2rem 1.2rem;
   border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
 }
-.pair h2 { font-size: 1.05rem; margin-bottom: .35rem; }
+.engine {
+  display: grid; grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: .7rem; align-items: center; margin-bottom: .55rem;
+}
+.engine img { width: 28px; height: 28px; border-radius: 7px; }
+.engine h2 { font-size: 1.05rem; margin: 0; }
+.engine .tech { margin: .1rem 0 0; color: var(--muted); font-size: 12px; }
+.engine .latency {
+  margin: 0; color: var(--ink); font-weight: 560;
+  font-variant-numeric: tabular-nums; letter-spacing: -.03em; font-size: 1.15rem;
+}
+.race-note { margin: 0 0 .75rem; color: var(--soft); font-size: 13px; }
 .mismatch { margin-top: .8rem; color: #9a2f2f; }
 .out table { margin-top: .35rem; }
 .out th, .out td { padding: .55rem .15rem; }

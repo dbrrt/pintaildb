@@ -29,6 +29,38 @@ function setStatus(text) {
   statusEl.textContent = text;
 }
 
+function formatMs(ms) {
+  if (!Number.isFinite(ms)) return "—";
+  if (ms < 1) return `${ms.toFixed(2)} ms`;
+  if (ms < 10) return `${ms.toFixed(2)} ms`;
+  return `${ms.toFixed(1)} ms`;
+}
+
+function engineHead(kind, ms) {
+  const head = document.createElement("div");
+  head.className = "engine";
+  const img = document.createElement("img");
+  img.src = kind === "duck" ? "duckdb.svg" : "../logo.svg";
+  img.alt = "";
+  img.width = 28;
+  img.height = 28;
+  const copy = document.createElement("div");
+  const title = document.createElement("h2");
+  title.textContent = kind === "duck" ? "DuckDB" : "scaupdb";
+  const tech = document.createElement("p");
+  tech.className = "tech";
+  tech.textContent = kind === "duck" ? "DuckDB-Wasm 1.32.0" : "scaupdb Wasm · 1 thread";
+  copy.append(title, tech);
+  head.append(img, copy);
+  if (ms != null) {
+    const time = document.createElement("p");
+    time.className = "latency";
+    time.textContent = formatMs(ms);
+    head.append(time);
+  }
+  return head;
+}
+
 function showError(err) {
   lastTable = null;
   csvBtn.hidden = true;
@@ -36,12 +68,10 @@ function showError(err) {
   const pair = document.createElement("div");
   pair.className = "pair";
   const duckBox = document.createElement("section");
-  const duckTitle = document.createElement("h2");
-  duckTitle.textContent = "DuckDB";
   const p = document.createElement("p");
   p.className = "fail";
   p.textContent = err && err.message ? err.message : String(err);
-  duckBox.append(duckTitle, p);
+  duckBox.append(engineHead("duck"), p);
   pair.append(duckBox);
   outEl.append(pair);
 }
@@ -148,19 +178,15 @@ function showTable(table, ms, scaupResult, scaupMs) {
   const pair = document.createElement("div");
   pair.className = "pair";
   const duckBox = document.createElement("section");
-  const duckTitle = document.createElement("h2");
-  duckTitle.textContent = "DuckDB";
-  duckBox.append(duckTitle, tableNode(lastNames, rows, types));
+  duckBox.append(engineHead("duck", ms), tableNode(lastNames, rows, types));
   const duckTime = document.createElement("p");
   duckTime.className = "time";
-  duckTime.textContent = `${rows.length} ${rows.length === 1 ? "row" : "rows"} in ${ms.toFixed(1)} ms`;
+  duckTime.textContent = `${rows.length} ${rows.length === 1 ? "row" : "rows"}`;
   duckBox.append(duckTime);
   pair.append(duckBox);
   if (scaupResult) {
     const box = document.createElement("section");
-    const title = document.createElement("h2");
-    title.textContent = "scaupdb";
-    box.append(title);
+    box.append(engineHead("us", scaupResult.error ? null : scaupMs));
     if (scaupResult.error) {
       const fail = document.createElement("p");
       fail.className = "fail";
@@ -170,10 +196,19 @@ function showTable(table, ms, scaupResult, scaupMs) {
       box.append(tableNode(scaupResult.names, scaupResult.rows));
       const time = document.createElement("p");
       time.className = "time";
-      time.textContent = `${scaupResult.rows.length} ${scaupResult.rows.length === 1 ? "row" : "rows"} in ${scaupMs.toFixed(1)} ms`;
+      time.textContent = `${scaupResult.rows.length} ${scaupResult.rows.length === 1 ? "row" : "rows"}`;
       box.append(time);
     }
     pair.append(box);
+  }
+  if (scaupResult && !scaupResult.error && Number.isFinite(ms) && Number.isFinite(scaupMs) && scaupMs > 0) {
+    const faster = ms / scaupMs;
+    const note = document.createElement("p");
+    note.className = "race-note";
+    note.textContent = faster >= 1.05
+      ? `scaupdb ${formatMs(scaupMs)} · DuckDB ${formatMs(ms)} · ${faster.toFixed(1)}× faster`
+      : `scaupdb ${formatMs(scaupMs)} · DuckDB ${formatMs(ms)}`;
+    outEl.append(note);
   }
   outEl.append(pair);
   if (rows.length > ROW_CAP) {
@@ -297,16 +332,17 @@ async function run() {
   writeHistory(sql);
   runBtn.disabled = true;
   setStatus("Running…");
-  const begin = performance.now();
   const scaupBegin = performance.now();
   const scaupResult = runScaup(sql);
   const scaupMs = performance.now() - scaupBegin;
   try {
     let table = null;
+    const begin = performance.now();
     for (const statement of statements(sql)) {
       table = await conn.query(statement);
     }
-    showTable(table, performance.now() - begin, scaupResult, scaupMs);
+    const duckMs = performance.now() - begin;
+    showTable(table, duckMs, scaupResult, scaupMs);
     delete statusEl.dataset.fail;
     setStatus(statusEl.dataset.ready || "DuckDB is ready.");
   } catch (err) {
@@ -314,9 +350,7 @@ async function run() {
     if (scaupResult) {
       const pair = outEl.querySelector(".pair");
       const box = document.createElement("section");
-      const title = document.createElement("h2");
-      title.textContent = "scaupdb";
-      box.append(title);
+      box.append(engineHead("us", scaupResult.error ? null : scaupMs));
       if (scaupResult.error) {
         const fail = document.createElement("p");
         fail.className = "fail";

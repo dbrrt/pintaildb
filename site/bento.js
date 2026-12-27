@@ -31,6 +31,47 @@ if (button) {
   };
 }
 
+const formats = {
+  csv: { file: "sales.csv", path: "sales.csv" },
+  tsv: { file: "sales.tsv", path: "sales.tsv" },
+  parquet: { file: "sales.parquet", path: "sales.parquet" },
+  s3: { file: "s3://acme-lake/sales.parquet", path: "s3://acme-lake/sales.parquet" },
+  r2: { file: "r2://acme-lake/sales.parquet", path: "r2://acme-lake/sales.parquet" },
+};
+const formatTabs = [...document.querySelectorAll(".format-tabs [role='tab']")];
+const heroFile = document.querySelector("#hero-file");
+const heroPath = document.querySelector("#hero-path");
+const heroQuery = document.querySelector("#hero-query");
+
+function showFormat(name) {
+  const format = formats[name];
+  if (!format || !heroFile || !heroPath || !heroQuery) return;
+  heroFile.textContent = `scaupdb · ${format.file}`;
+  heroPath.textContent = `'${format.path}'`;
+  formatTabs.forEach((tab) => {
+    const on = tab.dataset.format === name;
+    tab.setAttribute("aria-selected", on ? "true" : "false");
+    tab.tabIndex = on ? 0 : -1;
+    if (on) heroQuery.setAttribute("aria-labelledby", tab.id);
+  });
+}
+
+formatTabs.forEach((tab, index) => {
+  tab.onclick = () => showFormat(tab.dataset.format);
+  tab.onkeydown = (event) => {
+    const next = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
+      : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1
+      : event.key === "Home" ? -index
+      : event.key === "End" ? formatTabs.length - 1 - index
+      : 0;
+    if (!next && event.key !== "Home" && event.key !== "End") return;
+    event.preventDefault();
+    const target = formatTabs[(index + next + formatTabs.length) % formatTabs.length];
+    showFormat(target.dataset.format);
+    target.focus();
+  };
+});
+
 const cards = document.querySelectorAll("[data-animate]");
 if (reduce.matches) {
   cards.forEach((card) => card.classList.add("in"));

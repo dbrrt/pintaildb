@@ -43,20 +43,27 @@
           <a class="button light" href="play/">Open the playground</a>
           <a class="button text" href="docs/">Read the docs</a>
         </p>
-        <ul class="works"><li>Works with</li><li>CSV</li><li>Parquet</li><li>Zig</li><li>CLI</li></ul>
+        <ul class="works"><li>Works with</li><li>CSV</li><li>TSV</li><li>Parquet</li><li>Zig</li><li>CLI</li></ul>
       </div>
     </div>
     <div class="wrap">
       <figure class="window">
         <figcaption class="chrome">
           <i></i><i></i><i></i>
-          <span>scaupdb · sales.csv</span>
+          <span id="hero-file">scaupdb · sales.csv</span>
         </figcaption>
         <div class="window-body">
           <div class="editor">
+            <div class="format-tabs" role="tablist" aria-label="File format">
+              <button type="button" role="tab" id="tab-csv" aria-selected="true" aria-controls="hero-query" data-format="csv">CSV</button>
+              <button type="button" role="tab" id="tab-tsv" aria-selected="false" aria-controls="hero-query" data-format="tsv" tabindex="-1">TSV</button>
+              <button type="button" role="tab" id="tab-parquet" aria-selected="false" aria-controls="hero-query" data-format="parquet" tabindex="-1">Parquet</button>
+              <button type="button" role="tab" id="tab-s3" aria-selected="false" aria-controls="hero-query" data-format="s3" tabindex="-1">S3</button>
+              <button type="button" role="tab" id="tab-r2" aria-selected="false" aria-controls="hero-query" data-format="r2" tabindex="-1">R2</button>
+            </div>
             <p class="pane-label">Query</p>
-            <pre><code><span class="k">SELECT</span> city, <span class="k">sum</span>(sold * price) <span class="k">AS</span> revenue
-<span class="k">FROM</span> <span class="s">'sales.csv'</span>
+            <pre id="hero-query" role="tabpanel" aria-labelledby="tab-csv"><code><span class="k">SELECT</span> city, <span class="k">sum</span>(sold * price) <span class="k">AS</span> revenue
+<span class="k">FROM</span> <span class="s" id="hero-path">'sales.csv'</span>
 <span class="k">GROUP BY</span> city
 <span class="k">ORDER BY</span> revenue <span class="k">DESC</span></code></pre>
           </div>
@@ -80,6 +87,7 @@
     <div class="wrap">
       <ul>
         <li>CSV</li>
+        <li>TSV</li>
         <li>Parquet</li>
         <li>In process</li>
         <li>Command line</li>
@@ -94,7 +102,7 @@
       <h2 id="files-title">Point it at a file.<br>Ask in SQL.</h2>
       <p class="sub">Write <code>FROM 'sales.csv'</code> or <code>FROM 'sales.parquet'</code>. There is nothing to import first.</p>
       <ol class="steps">
-        <li><b>Files are tables.</b> CSV and Parquet open as relations, with the file name in the query.</li>
+        <li><b>Files are tables.</b> CSV, TSV and Parquet open as relations, with the file name in the query.</li>
         <li><b>One process.</b> The same engine runs inside a Zig program or from the command line.</li>
         <li><b>No server.</b> There is no daemon to start and no C library to link.</li>
       </ol>
@@ -103,8 +111,10 @@
       <div class="file-flow">
         <span class="chip csv">sales.csv</span>
         <span class="chip parquet">sales.parquet</span>
+        <span class="chip remote">s3://acme-lake/sales.parquet</span>
+        <span class="chip remote">r2://acme-lake/sales.parquet</span>
         <span class="flow-arrow" aria-hidden="true"></span>
-        <span class="chip query">FROM 'sales.csv'</span>
+        <span class="chip query">FROM 's3://acme-lake/sales.parquet'</span>
       </div>
     </div>
   </section>
