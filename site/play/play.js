@@ -33,10 +33,17 @@ function showError(err) {
   lastTable = null;
   csvBtn.hidden = true;
   outEl.innerHTML = "";
+  const pair = document.createElement("div");
+  pair.className = "pair";
+  const duckBox = document.createElement("section");
+  const duckTitle = document.createElement("h2");
+  duckTitle.textContent = "DuckDB";
   const p = document.createElement("p");
   p.className = "fail";
   p.textContent = err && err.message ? err.message : String(err);
-  outEl.append(p);
+  duckBox.append(duckTitle, p);
+  pair.append(duckBox);
+  outEl.append(pair);
 }
 
 function cell(value) {
@@ -300,10 +307,12 @@ async function run() {
       table = await conn.query(statement);
     }
     showTable(table, performance.now() - begin, scaupResult, scaupMs);
+    delete statusEl.dataset.fail;
     setStatus(statusEl.dataset.ready || "DuckDB is ready.");
   } catch (err) {
     showError(err);
     if (scaupResult) {
+      const pair = outEl.querySelector(".pair");
       const box = document.createElement("section");
       const title = document.createElement("h2");
       title.textContent = "scaupdb";
@@ -316,8 +325,9 @@ async function run() {
       } else {
         box.append(tableNode(scaupResult.names, scaupResult.rows));
       }
-      outEl.append(box);
+      pair.append(box);
     }
+    statusEl.dataset.fail = "1";
     setStatus("The query failed.");
   } finally {
     runBtn.disabled = false;

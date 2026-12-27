@@ -1,4 +1,24 @@
 const reduce = matchMedia("(prefers-reduced-motion: reduce)");
+const headerEl = document.querySelector(".top");
+const menu = document.querySelector(".menu");
+
+if (headerEl) {
+  const sync = () => headerEl.classList.toggle("solid", window.scrollY > 18);
+  sync();
+  addEventListener("scroll", sync, { passive: true });
+}
+
+if (menu && headerEl) {
+  const close = () => {
+    headerEl.classList.remove("open");
+    menu.setAttribute("aria-expanded", "false");
+  };
+  menu.onclick = () => {
+    const open = headerEl.classList.toggle("open");
+    menu.setAttribute("aria-expanded", open ? "true" : "false");
+  };
+  headerEl.querySelectorAll("nav a").forEach((link) => link.addEventListener("click", close));
+}
 
 const button = document.querySelector(".bench button");
 if (button) {
@@ -11,22 +31,9 @@ if (button) {
   };
 }
 
-const race = document.querySelector(".race");
-const mini = document.querySelector(".race-mini");
-if (race && mini) {
-  const rows = [...race.children];
-  mini.querySelectorAll(".lane").forEach((lane, i) => {
-    const row = rows[i];
-    if (!row) return;
-    lane.querySelector("b").textContent = row.querySelector("dd").textContent;
-    const size = row.querySelector(".bar").style.getPropertyValue("--size");
-    if (size) lane.querySelector("i").style.setProperty("--w", size);
-  });
-}
-
-const cells = document.querySelectorAll("[data-animate]");
+const cards = document.querySelectorAll("[data-animate]");
 if (reduce.matches) {
-  cells.forEach((cell) => cell.classList.add("in"));
+  cards.forEach((card) => card.classList.add("in"));
 } else {
   const watch = new IntersectionObserver((entries) => {
     for (const entry of entries) {
@@ -36,5 +43,5 @@ if (reduce.matches) {
       }
     }
   }, { threshold: 0.35 });
-  cells.forEach((cell) => watch.observe(cell));
+  cards.forEach((card) => watch.observe(card));
 }

@@ -11,145 +11,144 @@
 <link rel="canonical" href="https://dbrrt.github.io/scaupdb/">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="sky.jpg" as="image">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="home">
 <a class="skip" href="#main">Skip to content</a>
 <header class="top">
   <div class="wrap topbar">
     <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">scaupdb</a>
-    <nav aria-label="Main">
+    <button class="menu" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav id="nav" aria-label="Main">
       <a href="docs/">Docs</a>
       <a href="play/">Playground</a>
       <a href="#benchmark">Benchmark</a>
-      <a class="nav-cta" href="play/">Open the playground</a>
       <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
+      <a class="nav-cta" href="play/">Open the playground</a>
     </nav>
   </div>
 </header>
 
 <main id="main">
   <section class="hero">
-    <div class="wrap hero-copy">
-      <p class="eyebrow">Analytical database in pure Zig</p>
-      <h1>Analytical SQL<br>in pure Zig</h1>
-      <p class="lead">An alternative to DuckDB, faster on every TPC-H query. It runs inside your program or from the command line, with no dependencies.</p>
-      <p class="actions">
-        <a class="button" href="play/">Open the playground</a>
-        <a class="button ghost" href="docs/">Read the docs</a>
-      </p>
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <p class="badge"><span>0.0.1</span> Analytical database in pure Zig</p>
+        <h1>Analytical SQL<br>in pure Zig</h1>
+      </div>
+      <div class="hero-side">
+        <p class="lead">An alternative to DuckDB, faster on every TPC-H query. It runs inside your program or from the command line, with no dependencies.</p>
+        <p class="actions">
+          <a class="button light" href="play/">Open the playground</a>
+          <a class="button text" href="docs/">Read the docs</a>
+        </p>
+        <ul class="works"><li>Works with</li><li>CSV</li><li>Parquet</li><li>Zig</li><li>CLI</li></ul>
+      </div>
     </div>
     <div class="wrap">
       <figure class="window">
-        <figcaption class="chrome"><i></i><i></i><i></i><span>sales.csv</span></figcaption>
+        <figcaption class="chrome">
+          <i></i><i></i><i></i>
+          <span>scaupdb · sales.csv</span>
+        </figcaption>
         <div class="window-body">
-          <pre><code>SELECT city, sum(sold * price) AS revenue
-FROM 'sales.csv'
-GROUP BY city
-ORDER BY revenue DESC</code></pre>
-          <table>
-            <thead><tr><th>city</th><th>revenue</th></tr></thead>
-            <tbody>
-              <tr><td>Bern</td><td>6.10</td></tr>
-              <tr><td>Zug</td><td>5.60</td></tr>
-              <tr><td>Basel</td><td>2.25</td></tr>
-            </tbody>
-          </table>
+          <div class="editor">
+            <p class="pane-label">Query</p>
+            <pre><code><span class="k">SELECT</span> city, <span class="k">sum</span>(sold * price) <span class="k">AS</span> revenue
+<span class="k">FROM</span> <span class="s">'sales.csv'</span>
+<span class="k">GROUP BY</span> city
+<span class="k">ORDER BY</span> revenue <span class="k">DESC</span></code></pre>
+          </div>
+          <div class="result">
+            <p class="pane-label">Result · 3 rows</p>
+            <table>
+              <thead><tr><th>city</th><th>revenue</th></tr></thead>
+              <tbody>
+                <tr><td>Bern</td><td>6.10</td></tr>
+                <tr><td>Zug</td><td>5.60</td></tr>
+                <tr><td>Basel</td><td>2.25</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </figure>
     </div>
   </section>
 
-  <section class="wrap chips-band" aria-label="What it reads and how it runs">
-    <ul class="chips">
-      <li>CSV</li>
-      <li>Parquet</li>
-      <li>In process</li>
-      <li>Command line</li>
-      <li>TPC-H</li>
-      <li>TPC-DS</li>
-    </ul>
+  <section class="strip" aria-label="What it reads and how it runs">
+    <div class="wrap">
+      <ul>
+        <li>CSV</li>
+        <li>Parquet</li>
+        <li>In process</li>
+        <li>Command line</li>
+        <li>TPC-H</li>
+        <li>TPC-DS</li>
+      </ul>
+    </div>
   </section>
 
-  <section class="wrap showcase" aria-labelledby="showcase-title">
-    <div class="section-head">
-      <h2 id="showcase-title">The same job as DuckDB.<br>Written in Zig.</h2>
-      <p class="sub">Point it at a file, ask a question in SQL, and get the answer. Each card is one part of that.</p>
+  <section class="wrap feature" aria-labelledby="files-title">
+    <div class="feature-copy">
+      <h2 id="files-title">Point it at a file.<br>Ask in SQL.</h2>
+      <p class="sub">Write <code>FROM 'sales.csv'</code> or <code>FROM 'sales.parquet'</code>. There is nothing to import first.</p>
+      <ol class="steps">
+        <li><b>Files are tables.</b> CSV and Parquet open as relations, with the file name in the query.</li>
+        <li><b>One process.</b> The same engine runs inside a Zig program or from the command line.</li>
+        <li><b>No server.</b> There is no daemon to start and no C library to link.</li>
+      </ol>
     </div>
-    <div class="bento">
-      <article class="cell wide" data-animate>
-        <header>
-          <h3>Faster than DuckDB</h3>
-          <p>Ahead on all 22 TPC-H queries, on 1 and on 8 threads.</p>
-        </header>
-        <div class="viz race-mini" aria-hidden="true">
-          <div class="lane us"><span>scaupdb</span><i style="--w: 47%"></i><b>299 ms</b></div>
-          <div class="lane duck"><span>DuckDB</span><i style="--w: 100%"></i><b>632 ms</b></div>
-        </div>
-      </article>
+    <div class="feature-card sky-card" data-animate>
+      <div class="file-flow">
+        <span class="chip csv">sales.csv</span>
+        <span class="chip parquet">sales.parquet</span>
+        <span class="flow-arrow" aria-hidden="true"></span>
+        <span class="chip query">FROM 'sales.csv'</span>
+      </div>
+    </div>
+  </section>
 
-      <article class="cell" data-animate>
-        <header>
-          <h3>Files are tables</h3>
-          <p>Write <code>FROM 'sales.csv'</code> or <code>FROM 'sales.parquet'</code>, with nothing to import first.</p>
-        </header>
-        <div class="viz files" aria-hidden="true">
-          <span class="file csv">sales.csv</span>
-          <span class="file parquet">sales.parquet</span>
-          <span class="arrow"></span>
-          <span class="table">FROM 'sales.csv'</span>
-        </div>
-      </article>
+  <section class="wrap feature reverse" aria-labelledby="zig-title">
+    <div class="feature-copy">
+      <h2 id="zig-title">Zig all the way down.<br>One build.</h2>
+      <p class="sub">One <code>zig build</code> makes the program and the library. The only dependency is the Zig standard library.</p>
+      <ol class="steps">
+        <li><b>The program.</b> <code>zig-out/bin/scaupdb</code> runs a script or one query.</li>
+        <li><b>The module.</b> Add it with <code>zig fetch</code> and import it in your own process.</li>
+        <li><b>The browser.</b> A single-thread Wasm build runs the same SQL in the playground.</li>
+      </ol>
+    </div>
+    <div class="feature-card" data-animate>
+      <div class="term">
+        <p><span>$</span> zig build -Doptimize=ReleaseFast</p>
+        <p class="ok">zig-out/bin/scaupdb</p>
+      </div>
+    </div>
+  </section>
 
-      <article class="cell" data-animate>
-        <header>
-          <h3>Zig all the way down</h3>
-          <p>One <code>zig build</code> makes the program and the library. There is no C library to link.</p>
-        </header>
-        <div class="viz term" aria-hidden="true">
-          <span class="prompt">$</span>
-          <span class="typed">zig build</span>
-        </div>
-      </article>
-
-      <article class="cell" data-animate>
-        <header>
-          <h3>Real SQL</h3>
-          <p>Joins, subqueries, recursive <code>WITH</code>, <code>ROLLUP</code>, <code>CUBE</code>, set operations and window functions.</p>
-        </header>
-        <div class="viz sql" aria-hidden="true">
-          <code>SELECT city, sum(sold * price)</code>
-          <code>FROM 'sales.csv'</code>
-          <code>GROUP BY city</code>
-          <ol>
-            <li><span>Bern</span><b>6.10</b></li>
-            <li><span>Zug</span><b>5.60</b></li>
-            <li><span>Basel</span><b>2.25</b></li>
-          </ol>
-        </div>
-      </article>
-
-      <article class="cell" data-animate>
-        <header>
-          <h3>One file, safe writes</h3>
-          <p>Each statement is written completely or not at all, and checksums find damage.</p>
-        </header>
-        <div class="viz store" aria-hidden="true">
-          <span class="db">sales.db</span>
-          <span class="check">written</span>
-        </div>
-      </article>
-
-      <article class="cell full" data-animate>
-        <header>
-          <h3>No guesses</h3>
-          <p>What is not supported gives an error instead of a wrong answer.</p>
-        </header>
-        <div class="viz refuse" aria-hidden="true">
-          <code>SELECT … TABLESAMPLE</code>
-          <span class="err">error</span>
-        </div>
-      </article>
+  <section class="wrap feature" aria-labelledby="sql-title">
+    <div class="feature-copy">
+      <h2 id="sql-title">Real SQL.<br>Errors, not guesses.</h2>
+      <p class="sub">Joins, subqueries, recursive <code>WITH</code>, <code>ROLLUP</code>, <code>CUBE</code>, set operations and window functions. What is not supported gives an error.</p>
+      <ol class="steps">
+        <li><b>Analytical SQL.</b> Groups, windows, and recursive queries that TPC-H and TPC-DS need.</li>
+        <li><b>Safe writes.</b> Each statement is written completely or not at all, and checksums find damage.</li>
+        <li><b>Clear refusals.</b> <code>TABLESAMPLE</code> and other missing pieces stop with an error.</li>
+      </ol>
+    </div>
+    <div class="feature-card sky-card" data-animate>
+      <div class="sql-card">
+        <code>SELECT city, sum(sold * price)</code>
+        <code>FROM 'sales.csv'</code>
+        <code>GROUP BY city</code>
+        <ol>
+          <li><span>Bern</span><b>6.10</b></li>
+          <li><span>Zug</span><b>5.60</b></li>
+          <li><span>Basel</span><b>2.25</b></li>
+        </ol>
+        <p class="refuse-line"><code>SELECT … TABLESAMPLE</code> <span>error</span></p>
+      </div>
     </div>
   </section>
 
@@ -234,15 +233,25 @@ zig build run -Doptimize=ReleaseFast -- -c "
     </div>
   </section>
 
-  <section class="wrap today" aria-labelledby="get-title">
-    <h2 id="get-title">What works today</h2>
-    <ul>
-      <li><b>Full analytical SQL.</b> Joins, subqueries, window functions, <code>ROLLUP</code> and recursive <code>WITH</code>.</li>
-      <li><b>Files are tables.</b> Query CSV and Parquet with <code>FROM 'sales.parquet'</code>.</li>
-      <li><b>One file on disk.</b> Each statement is written completely or not at all.</li>
-      <li><b>Errors, not guesses.</b> SQL that is not supported is refused.</li>
-    </ul>
-    <p class="note">It is version 0.0.1. It reads Parquet files, but does not write them. There are no transactions yet, and the columns that a query reads have to fit in memory. <a href="docs/reference/limits/">All limits</a></p>
+  <section class="today" aria-labelledby="get-title">
+    <div class="wrap">
+      <h2 id="get-title">What works today</h2>
+      <div class="today-grid">
+        <article>
+          <h3>Full analytical SQL</h3>
+          <p>Joins, subqueries, window functions, <code>ROLLUP</code> and recursive <code>WITH</code>.</p>
+        </article>
+        <article>
+          <h3>Files are tables</h3>
+          <p>Query CSV and Parquet with <code>FROM 'sales.parquet'</code>.</p>
+        </article>
+        <article>
+          <h3>One file on disk</h3>
+          <p>Each statement is written completely or not at all.</p>
+        </article>
+      </div>
+      <p class="note">It is version 0.0.1. It reads Parquet files, but does not write them. There are no transactions yet, and the columns that a query reads have to fit in memory. <a href="docs/reference/limits/">All limits</a></p>
+    </div>
   </section>
 
   <section class="wrap close" aria-labelledby="close-title">
@@ -257,7 +266,10 @@ zig build run -Doptimize=ReleaseFast -- -c "
 
 <footer>
   <div class="wrap foot">
-    <p>scaupdb 0.0.1</p>
+    <div class="foot-brand">
+      <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">scaupdb</a>
+      <p>Analytical SQL in pure Zig. Version 0.0.1.</p>
+    </div>
     <nav aria-label="Footer">
       <a href="docs/">Docs</a>
       <a href="play/">Playground</a>

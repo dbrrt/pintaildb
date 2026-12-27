@@ -13,20 +13,23 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<header class="top">
+<header class="top solid">
   <div class="wrap topbar">
     <a class="brand" href="../"><img src="../logo.svg" alt="" width="28" height="28">scaupdb</a>
-    <nav aria-label="Main">
+    <button class="menu" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav id="nav" aria-label="Main">
       <a href="../">Home</a>
       <a href="../docs/">Docs</a>
       <a href="./" aria-current="page">Playground</a>
       <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
+      <a class="nav-cta" href="../docs/playground/">Playground docs</a>
     </nav>
   </div>
 </header>
 
 <main id="main" class="wrap play">
   <div class="play-head">
+    <p class="badge dark"><span>Browser</span> DuckDB and scaupdb, side by side</p>
     <h1>SQL in the browser</h1>
     <p class="lead">This shell runs DuckDB-Wasm 1.32.0 and a single-thread scaupdb module in the page. Queries and files stay on this machine.</p>
     <p class="ready">
@@ -71,7 +74,10 @@
 
 <footer>
   <div class="wrap foot">
-    <p>scaupdb 0.0.1</p>
+    <div class="foot-brand">
+      <a class="brand" href="../"><img src="../logo.svg" alt="" width="28" height="28">scaupdb</a>
+      <p>Analytical SQL in pure Zig. Version 0.0.1.</p>
+    </div>
     <nav aria-label="Footer">
       <a href="../docs/playground/">Playground docs</a>
       <a href="../docs/project/waves/">Browser waves</a>
@@ -79,6 +85,7 @@
     </nav>
   </div>
 </footer>
+<script src="../bento.js"></script>
 <script type="module" src="play.js"></script>
 </body>
 </html>
