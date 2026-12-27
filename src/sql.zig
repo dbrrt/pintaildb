@@ -2124,12 +2124,31 @@ pub const Parser = struct {
     /// columns then are expressions, or subqueries that are values.
     fn lateral(p: *Parser) Error!void {
         try p.expect("(");
-        const query = try p.select();
+        const parsed = try p.select();
         try p.expect(")");
         const as = try p.alias() orelse "";
         const names = try p.columnNames();
+        const query = try p.arena.create(Select);
+        query.* = parsed.*;
+        var listed: std.ArrayList(SelectItem) = .empty;
+        for (query.items) |item| switch (item) {
+            .expr => try listed.append(p.arena, item),
+            .star => {
+                if (query.from.len != 1 or query.from[0].* != .query) return p.diag.fail("* in LATERAL is not supported yet", .{});
+                for (query.from[0].query.select.items) |inner| {
+                    if (inner != .expr) return p.diag.fail("* in LATERAL is not supported yet", .{});
+                    try listed.append(p.arena, inner);
+                }
+            },
+            .each => return p.diag.fail("* in LATERAL is not supported yet", .{}),
+        };
+        query.items = listed.items;
+        if (query.from.len == 1 and query.from[0].* == .query and query.where == null and query.group_by.len == 0 and query.from[0].query.select.from.len == 0) {
+            const inner = query.from[0].query.select;
+            query.* = inner.*;
+            query.items = listed.items;
+        }
         const grouped = for (query.items) |*item| {
-            if (item.* != .expr) return p.diag.fail("* in LATERAL is not supported yet", .{});
             if (!aggregates(item.expr.expr)) break false;
         } else query.group_by.len == 0 and query.sets == null and !query.group_all;
         const plain = query.from.len == 0 and query.where == null;
@@ -2237,8 +2256,13 @@ pub const Parser = struct {
     fn pivot(p: *Parser) Error!*Select {
         const source_ = try p.pivotSource();
         try p.expect("on");
-        const on = try p.sumOrComparison();
-        if (p.at(",")) return p.diag.fail("PIVOT ON several columns is not supported yet", .{});
+        var on = try p.sumOrComparison();
+        while (try p.accept(",")) {
+            const more = try p.sumOrComparison();
+            const left = try p.new(.{ .cast = .{ .value = on, .type = .{ .kind = .varchar } } });
+            const right = try p.new(.{ .cast = .{ .value = more, .type = .{ .kind = .varchar } } });
+            on = try p.binary(.concat, try p.binary(.concat, left, try p.new(.{ .string = "_" })), right);
+        }
         const values = if (try p.accept("in")) try p.pivotValues() else null;
         var using: std.ArrayList(SelectItem) = .empty;
         if (try p.accept("using")) while (true) {
@@ -2315,23 +2339,50 @@ pub const Parser = struct {
 
     /// One query for each column, one after the other.
     fn unpivoted(p: *Parser, source_: *const Select, columns: []const SelectItem, name: []const u8, value: []const u8, nulls: bool) Error!*Select {
+        var taken: std.ArrayList([]const u8) = .empty;
         const names = try p.arena.alloc([]const u8, columns.len);
         for (names, columns) |*n, c| {
-            if (c != .expr or c.expr.expr.* != .column) return p.diag.fail("UNPIVOT supports only names of columns yet", .{});
-            n.* = c.expr.expr.column.name;
+            if (c != .expr) return p.diag.fail("UNPIVOT needs expressions", .{});
+            var cols: std.ArrayList([]const u8) = .empty;
+            try columnsOfExpr(c.expr.expr, &cols, p.arena);
+            for (cols.items) |name_| {
+                const seen = for (taken.items) |x| {
+                    if (std.ascii.eqlIgnoreCase(x, name_)) break true;
+                } else false;
+                if (!seen) try taken.append(p.arena, name_);
+            }
+            n.* = if (c.expr.named) c.expr.name else if (c.expr.expr.* == .column) c.expr.expr.column.name else if (cols.items.len > 0) cols.items[0] else c.expr.name;
         }
         var result: ?*Select = null;
         for (columns, names) |c, column| {
             const own = try p.all(.{ .query = .{ .select = source_, .alias = "", .columns = &.{} } });
             own.items = try p.arena.dupe(SelectItem, &.{
-                .{ .each = .{ .expr = try p.columnsOf(.{ .exclude = names, .optional = true }), .star = .{ .exclude = names, .optional = true } } },
-                .{ .expr = .{ .expr = try p.new(.{ .string = if (c.expr.named) c.expr.name else column }), .name = name, .named = true } },
+                .{ .each = .{ .expr = try p.columnsOf(.{ .exclude = taken.items, .optional = true }), .star = .{ .exclude = taken.items, .optional = true } } },
+                .{ .expr = .{ .expr = try p.new(.{ .string = column }), .name = name, .named = true } },
                 .{ .expr = .{ .expr = c.expr.expr, .name = value, .named = true } },
             });
             if (!nulls) own.where = try p.new(.{ .not = try p.new(.{ .is_null = c.expr.expr }) });
             result = if (result) |before| try p.combine(.@"union", before, true, own) else own;
         }
         return result.?;
+    }
+
+    fn columnsOfExpr(e: *const Expr, names: *std.ArrayList([]const u8), arena: Allocator) Allocator.Error!void {
+        if (e.* == .column) {
+            for (names.items) |n| if (std.ascii.eqlIgnoreCase(n, e.column.name)) return;
+            try names.append(arena, e.column.name);
+            return;
+        }
+        switch (e.*) {
+            .binary => |x| {
+                try columnsOfExpr(x.left, names, arena);
+                try columnsOfExpr(x.right, names, arena);
+            },
+            .not, .is_null => |x| try columnsOfExpr(x, names, arena),
+            .cast => |x| try columnsOfExpr(x.value, names, arena),
+            .call => |x| for (x.args) |a| try columnsOfExpr(a, names, arena),
+            else => {},
+        }
     }
 
     const max_sets = 4096;
@@ -2620,7 +2671,7 @@ pub const Parser = struct {
             const joined = try p.arena.create(From);
             if (asof) {
                 if (kind != .inner and kind != .left) return p.diag.fail("only ASOF JOIN and ASOF LEFT JOIN are supported yet", .{});
-                if (on == null) return p.diag.fail("ASOF JOIN needs ON", .{});
+                if (on == null and using.len == 0) return p.diag.fail("ASOF JOIN needs ON", .{});
                 kind = if (kind == .left) .asof_left else .asof;
             }
             joined.* = .{ .join = .{ .kind = kind, .left = left, .right = right, .on = on, .using = using, .natural = natural } };
@@ -2714,7 +2765,11 @@ pub const Parser = struct {
             if (!p.startsSelect() and !try p.startsQuery(0)) {
                 const inner = try p.fromItem();
                 try p.expect(")");
-                return inner;
+                const as = try p.alias() orelse aliasOf(inner) orelse "";
+                const columns = try p.columnNames();
+                if (inner.* != .join and as.len == 0 and columns.len == 0) return inner;
+                item.* = .{ .query = .{ .select = try p.all(inner.*), .alias = as, .columns = columns } };
+                return item;
             }
             const query = try p.select();
             try p.expect(")");

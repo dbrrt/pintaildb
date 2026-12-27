@@ -428,7 +428,7 @@ SELECT * FROM (SELECT 1 AS a, 2 AS b) ORDER BY COLUMNS(*)
 SELECT DISTINCT ON (a) a, row_number() OVER (ORDER BY b) AS n FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 1, 3) t QUALIFY n = 1
 -- 213 REPEATABLE samples. met
 SELECT count(*) FROM (SELECT * FROM range(40) t(x) TABLESAMPLE bernoulli(50%) REPEATABLE (2) EXCEPT SELECT * FROM range(40) t(x) TABLESAMPLE bernoulli(50%) REPEATABLE (2))
--- 214 A join on the right of an outer join
+-- 214 A join on the right of an outer join. met
 SELECT * FROM range(2) a(x) LEFT JOIN (range(2) b(y) JOIN range(2) c(z) ON y = z) ON x = y ORDER BY ALL
 -- 215 ASOF JOIN of several tables
 SELECT * FROM (SELECT 1 AS a) t ASOF JOIN (SELECT 1 AS a) u ON t.a >= u.a ASOF JOIN (SELECT 1 AS a) v ON t.a >= v.a
@@ -436,9 +436,9 @@ SELECT * FROM (SELECT 1 AS a) t ASOF JOIN (SELECT 1 AS a) u ON t.a >= u.a ASOF J
 SELECT * FROM range(2) a(x) POSITIONAL JOIN range(2) b(y) POSITIONAL JOIN range(2) c(z)
 -- 217 LATERAL that gives more than one row
 SELECT * FROM range(2) a(x), LATERAL (SELECT x + a.x AS y FROM range(2) r(x)) z ORDER BY ALL
--- 218 PIVOT ON several columns
+-- 218 PIVOT ON several columns. met
 PIVOT (SELECT 1 AS a, 'x' AS b, 3 AS v UNION ALL SELECT 1, 'y', 4) ON a, b USING sum(v)
--- 219 UNPIVOT of expressions
+-- 219 UNPIVOT of expressions. met
 SELECT * FROM (SELECT 1 AS id, 2 AS a) UNPIVOT (z FOR k IN (a + 1))
 -- 220 RIGHT or FULL JOIN after SEMI or ANTI JOIN
 SELECT * FROM (SELECT 1 AS a) t SEMI JOIN (SELECT 1 AS a) u ON t.a = u.a FULL JOIN (SELECT 2 AS a) v ON true
@@ -446,9 +446,9 @@ SELECT * FROM (SELECT 1 AS a) t SEMI JOIN (SELECT 1 AS a) u ON t.a = u.a FULL JO
 SELECT substring('abcd', 1, -1), substring('abcd', 2, -2)
 -- 222 USING after a FULL JOIN on the same column
 SELECT * FROM range(2) a(x) FULL JOIN range(2) b(x) USING (x) JOIN range(2) c(x) USING (x) ORDER BY ALL
--- 223 ASOF JOIN with USING
+-- 223 ASOF JOIN with USING. met
 SELECT * FROM (SELECT 1 AS a, DATE '2024-01-01' AS d) t ASOF JOIN (SELECT 1 AS a, DATE '2024-01-01' AS d) u USING (a)
--- 224 * in LATERAL
+-- 224 * in LATERAL. met
 SELECT * FROM range(2) a(x), LATERAL (SELECT * FROM (SELECT a.x AS y) q) z ORDER BY ALL
 -- # Subqueries and windows
 -- 225 A correlated subquery with GROUP BY

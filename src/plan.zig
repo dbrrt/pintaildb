@@ -1670,8 +1670,27 @@ pub const Block = struct {
         if (b.relations.items.len != first + 1) return b.fail("only one table can be on the left side of this join yet", .{});
         try b.addFrom(j.right);
         if (b.relations.items.len != first + 2) return b.fail("only one table can be on the right side of this join yet", .{});
-        if (j.using.len > 0) return b.fail("ASOF JOIN with USING is not supported yet", .{});
         const relations = b.relations.items[first..][0..2];
+        var on_ = j.on;
+        if (j.using.len > 0) {
+            for (j.using) |name| {
+                const left = try e.node_(.{ .column = .{ .table = relations[0].name, .name = name } });
+                const right = try e.node_(.{ .column = .{ .table = relations[1].name, .name = name } });
+                const same = try operation(e.arena, .eq, left, right);
+                on_ = if (on_) |before| try operation(e.arena, .@"and", before, same) else same;
+            }
+            for (relations[0].table.columns) |c| {
+                if (relations[1].table.find(c.name) == null) continue;
+                const used = for (j.using) |name| {
+                    if (std.ascii.eqlIgnoreCase(name, c.name)) break true;
+                } else false;
+                if (used) continue;
+                const left = try e.node_(.{ .column = .{ .table = relations[0].name, .name = c.name } });
+                const right = try e.node_(.{ .column = .{ .table = relations[1].name, .name = c.name } });
+                const near = try operation(e.arena, .ge, left, right);
+                on_ = if (on_) |before| try operation(e.arena, .@"and", before, near) else near;
+            }
+        }
         const left = relations[0].table;
         const right = relations[1].table;
         const none = vector.absent;
@@ -1681,9 +1700,10 @@ pub const Block = struct {
         const others = try e.arena.alloc(u32, rows);
         if (j.kind == .positional) {
             for (others, 0..) |*id, i| id.* = if (i < right.rows) @intCast(i) else none;
-        } else try b.nearest(j.on.?, first, others);
+        } else try b.nearest(on_.?, first, others);
         relations[0].table = try e.gather(left, ids, j.kind == .positional);
         relations[1].table = try e.gather(right, others, j.kind == .positional);
+        if (j.using.len > 0) _ = try b.joinCondition(j, first);
         const on = try operation(e.arena, .eq, try b.placeOf(.{ .relation = first, .column = left.columns.len }), try b.placeOf(.{ .relation = first + 1, .column = right.columns.len }));
         if (j.kind != .asof_left) return b.on.append(e.arena, on);
         relations[1].kind = .left;

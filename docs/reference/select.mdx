@@ -49,7 +49,7 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 | `a NATURAL JOIN b` | The same, for all columns that both have |
 | `a, b` or `a CROSS JOIN b` | All pairs. Conditions in `WHERE` can join them |
 | `a SEMI JOIN b ON ...`, `a ANTI JOIN b ON ...` | The rows of `a` that have a match in `b`, or that have none. Each comes once |
-| `a ASOF JOIN b ON a.city = b.city AND a.time >= b.time` | For each row of `a` the nearest row of `b`. Needs one of `>=`, `>`, `<=` and `<`. `ASOF LEFT JOIN` keeps rows without a match |
+| `a ASOF JOIN b ON a.city = b.city AND a.time >= b.time` | For each row of `a` the nearest row of `b`. Needs one of `>=`, `>`, `<=` and `<`. `USING (city)` is the same as equal cities and `>=` on the other columns that both have. `ASOF LEFT JOIN` keeps rows without a match |
 | `a POSITIONAL JOIN b` | The first row of `a` next to the first of `b`, and so on |
 | `a, LATERAL (SELECT max(n) AS m FROM b WHERE b.x = a.x) l` | The result of a subquery for each row of `a`. The subquery must give one row: aggregates without groups, or no `FROM` |
 | `(SELECT ...) AS x` | The result of a subquery |
@@ -171,9 +171,9 @@ Several functions can share a window with a name: `sum(sold) OVER w ... WINDOW w
 PIVOT sales ON city USING sum(sold) GROUP BY day;
 ```
 
-Without `IN`, it finds the values itself, up to 1000. `ON city IN ('Bern', 'Basel')` lists them. Without `GROUP BY`, all columns that are not used otherwise form the groups, and without `USING` it counts rows. The form of the SQL standard works too: `FROM sales PIVOT (sum(sold) FOR city IN ('Bern', 'Basel') GROUP BY day)`.
+Without `IN`, it finds the values itself, up to 1000. `ON city IN ('Bern', 'Basel')` lists them. `ON city, day` makes one result column for each pair. Without `GROUP BY`, all columns that are not used otherwise form the groups, and without `USING` it counts rows. The form of the SQL standard works too: `FROM sales PIVOT (sum(sold) FOR city IN ('Bern', 'Basel') GROUP BY day)`.
 
-`UNPIVOT` turns columns into rows, and leaves out `NULL` unless you write `INCLUDE NULLS`:
+`UNPIVOT` turns columns or expressions into rows, and leaves out `NULL` unless you write `INCLUDE NULLS`:
 
 ```sql
 UNPIVOT months ON jan, feb, mar INTO NAME month VALUE sold;
