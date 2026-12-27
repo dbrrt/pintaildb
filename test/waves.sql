@@ -414,9 +414,9 @@ scaupdb
 $ {bin} -c "CREATE TABLE k (i INTEGER); EXPLAIN SELECT sum(i) FROM k WHERE i > 1" | grep -c .
 4
 -- # Speed
--- 205 Parquet: read only the rows that a filter leaves. Exit: Q6 on Parquet below DuckDB
--- 206 Parquet: decode in vectors. Exit: Q1 on Parquet below DuckDB
--- 207 Database file: compressed texts. Exit: the file of TPC-H is smaller than DuckDB's
--- 208 Database file: skip segments by their ranges. Exit: Q6 on sorted data below DuckDB
--- 209 WITH RECURSIVE and FULL JOIN. Exit: TPC-DS Q95 and Q97 below DuckDB
--- 210 A gate. Exit: all suites on a quiet machine, and the results in the README
+-- 205 Parquet: read only the rows that a filter leaves. Exit: Q6 on Parquet below DuckDB. 0.70 to 0.76, met
+-- 206 Parquet: decode in vectors. Exit: Q1 on Parquet below DuckDB. 0.91 to 0.97, met
+-- 207 Database file: compressed texts. Exit: the file of TPC-H is smaller than DuckDB's. 245 of 282 MB, met
+-- 208 Database file: skip segments by their ranges. Exit: Q6 on sorted data below DuckDB. 0.84 to 0.89, met
+-- 209 WITH RECURSIVE and FULL JOIN. Exit: TPC-DS Q95 and Q97 below DuckDB. 0.56 and 0.79, met
+-- 210 A gate. Exit: all suites on a quiet machine, and the results in the README. Open: all suites were run, but not on a quiet machine

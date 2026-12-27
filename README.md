@@ -52,7 +52,7 @@ zig fetch --save git+https://github.com/dbrrt/scaupdb
 
 On TPC-H in memory (scale factor 1), each query takes 0.16 to 0.80 of the time of DuckDB 2.0.1, on 1 and on 8 threads. The average at the top is the geometric mean of the 22 ratios. These numbers are provisional, from a laptop in use.
 
-On TPC-DS it is not ahead everywhere yet: 84 of the 99 queries were faster, 12 were too close to call and 3 were slower.
+On TPC-DS it is not ahead everywhere yet: 96 of the 99 queries were faster, 2 were too close to call and 1 was slower.
 
 <details>
 <summary>TPC-H in numbers</summary>
@@ -97,7 +97,6 @@ Milliseconds, and megabytes for peak memory. The DuckDB column after each thread
 scaupdb is young, at version 0.0.1. Good to know before you start:
 
 - The columns that a query reads have to fit in memory
-- Reading Parquet files is still slower than in DuckDB
 
 [Limits](docs/reference/limits.mdx) has the full list.
 
