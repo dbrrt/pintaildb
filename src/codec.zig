@@ -736,7 +736,7 @@ const Zstd = struct {
 };
 
 /// A table of finite state entropy, with up to 2^max states.
-fn Fse(comptime max: u4) type {
+pub fn Fse(comptime max: u4) type {
     return struct {
         states: [1 << max]State = undefined,
         accuracy: u4 = 0,
@@ -823,7 +823,7 @@ fn Fse(comptime max: u4) type {
             try f.build(counts[0..symbol]);
         }
 
-        fn build(f: *Self, counts: []const i16) Error!void {
+        pub fn build(f: *Self, counts: []const i16) Error!void {
             const size = @as(usize, 1) << f.accuracy;
             const states = f.states[0..size];
             var next: [64]u16 = @splat(0);

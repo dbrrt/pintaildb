@@ -25,7 +25,10 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run the command line program").dependOn(&run.step);
 
     const tests = b.addTest(.{ .root_module = scaupdb, .filters = filters });
-    b.step("test", "Run the test suite").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run the test suite");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    // The command line has tests of its own.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .filters = filters })).step);
 
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     const probe = b.addExecutable(.{

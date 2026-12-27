@@ -20,7 +20,13 @@ pub const Error = error{Sql} || Allocator.Error;
 const Failure = error{ Damaged, Unsupported, ReadFailed, WrongRange } || Allocator.Error;
 
 /// Where a column that was not read yet comes from.
-pub const Lazy = struct { file: *File, leaf: u32 };
+pub const Lazy = struct {
+    file: *File,
+    leaf: u32,
+    /// If a table is made of several files, all of them, and which leaf of each it is.
+    files: []const *File = &.{},
+    leaves: []const ?u32 = &.{},
+};
 
 /// How values are stored, by the numbers of the format.
 const Physical = enum(u8) { boolean, int32, int64, int96, float, double, bytes, fixed };
@@ -49,6 +55,8 @@ const Chunk = struct {
     min: []const u8 = "",
     max: []const u8 = "",
     elsewhere: bool = false,
+    plain_size: u64 = 0,
+    nulls: ?u64 = null,
 };
 const Group = struct { rows: usize = 0, chunks: []Chunk = &.{} };
 
@@ -63,10 +71,16 @@ pub const File = struct {
     columns: []const u32 = &.{},
     groups: []Group = &.{},
     rows: usize = 0,
+    /// The tree of columns as the file has it.
+    elements: []const Element = &.{},
 
+    /// Closes the file of the source, also if this fails.
     pub fn open(gpa: Allocator, source: Source, path: []const u8, diag: *Diagnostic) Error!*File {
-        const f = try gpa.create(File);
-        f.* = .{ .gpa = gpa, .arena = .init(gpa), .source = source, .path = undefined };
+        const f = gpa.create(File) catch |e| {
+            if (source == .file) source.file.file.close(source.file.io);
+            return e;
+        };
+        f.* = .{ .gpa = gpa, .arena = .init(gpa), .source = source, .path = path };
         errdefer f.close();
         f.path = try f.arena.allocator().dupe(u8, path);
         var problem: []const u8 = "";
@@ -90,6 +104,12 @@ pub const File = struct {
             error.Damaged, error.WrongRange => diag.fail("{s} is not a Parquet file, or is damaged: {s} cannot be read", .{ f.path, what }),
             error.Unsupported => diag.fail("{s} of {s} cannot be read: {s} not supported yet", .{ what, f.path, problem }),
         };
+    }
+
+    /// The leaf of a column.
+    pub fn find(f: *const File, name: []const u8) ?u32 {
+        for (f.columns) |leaf| if (std.ascii.eqlIgnoreCase(f.leaves[leaf].name, name)) return leaf;
+        return null;
     }
 
     /// A table whose columns are read once they are needed.
@@ -137,6 +157,7 @@ pub const File = struct {
             else => try t.skip(x.type, 0),
         };
         f.groups = groups.items;
+        f.elements = elements.items;
         try f.makeLeaves(elements.items);
         var count: usize = 0;
         for (f.groups) |g| {
@@ -198,6 +219,115 @@ pub const File = struct {
         return result;
     }
 
+    /// Leaves out groups whose rows are all outside of what a query wants from a column. Has to
+    /// come before anything is read. `min` and `max` have the type of the column.
+    pub fn keep(f: *File, index: u32, min: ?i64, max: ?i64) void {
+        const leaf = &f.leaves[index];
+        if (leaf.problem != null) return;
+        var kept: usize = 0;
+        var rows: usize = 0;
+        for (f.groups) |g| {
+            if (rangeOfChunk(leaf, &g.chunks[index])) |r| {
+                if (r[0] <= r[1] and ((min != null and r[1] < min.?) or (max != null and r[0] > max.?))) continue;
+            }
+            f.groups[kept] = g;
+            kept += 1;
+            rows += g.rows;
+        }
+        f.groups = f.groups[0..kept];
+        f.rows = rows;
+    }
+
+    /// What parquet_schema shows: for each part of the tree its name, type, width, repetition,
+    /// number of children, converted type, scale and precision. Null for what is not there.
+    pub fn schemaRows(f: *const File, arena: Allocator) Allocator.Error![]const []const ?[]const u8 {
+        const rows = try arena.alloc([]const ?[]const u8, f.elements.len);
+        const number = struct {
+            fn print(a: Allocator, v: i64, there: bool) Allocator.Error!?[]const u8 {
+                return if (there) try std.fmt.allocPrint(a, "{d}", .{v}) else null;
+            }
+        }.print;
+        const converted = [_][]const u8{ "UTF8", "MAP", "MAP_KEY_VALUE", "LIST", "ENUM", "DECIMAL", "DATE", "TIME_MILLIS", "TIME_MICROS", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS", "UINT_8", "UINT_16", "UINT_32", "UINT_64", "INT_8", "INT_16", "INT_32", "INT_64", "JSON", "BSON", "INTERVAL" };
+        for (rows, f.elements) |*row, e| {
+            const decimal = e.converted == 5 or e.logical == 5;
+            row.* = try arena.dupe(?[]const u8, &.{
+                f.path,
+                e.name,
+                if (std.enums.fromInt(Physical, e.physical)) |p| nameOf(p) else null,
+                try number(arena, e.width, e.width > 0),
+                if (e.repetition == 1) "OPTIONAL" else if (e.repetition == 2) "REPEATED" else "REQUIRED",
+                try number(arena, @intCast(e.children), e.children > 0),
+                if (e.converted >= 0 and e.converted < converted.len) converted[@intCast(e.converted)] else null,
+                try number(arena, e.scale, decimal),
+                try number(arena, e.precision, decimal),
+            });
+        }
+        return rows;
+    }
+
+    /// What parquet_metadata shows: a row for each column of each group.
+    pub fn chunkRows(f: *const File, arena: Allocator) Allocator.Error![]const []const ?[]const u8 {
+        var rows: std.ArrayList([]const ?[]const u8) = .empty;
+        const print = std.fmt.allocPrint;
+        for (f.groups, 0..) |g, i| for (g.chunks, f.leaves, 0..) |c, leaf, k| {
+            const range = rangeOfChunk(&leaf, &c);
+            var ends: [2]?[]const u8 = .{ null, null };
+            for (&ends, 0..) |*to, side| {
+                if (range) |r| {
+                    var text: std.Io.Writer.Allocating = .init(arena);
+                    @import("write.zig").writeInteger(&text.writer, leaf.type, r[side]) catch return error.OutOfMemory;
+                    to.* = text.written();
+                } else if (leaf.physical == .bytes and leaf.type.kind == .varchar and (c.min.len > 0 or c.max.len > 0)) {
+                    const bytes = if (side == 0) c.min else c.max;
+                    to.* = if (std.unicode.utf8ValidateSlice(bytes)) bytes else null;
+                }
+            }
+            const codecs = [_][]const u8{ "UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW" };
+            try rows.append(arena, try arena.dupe(?[]const u8, &.{
+                f.path,
+                try print(arena, "{d}", .{i}),
+                try print(arena, "{d}", .{g.rows}),
+                try print(arena, "{d}", .{g.chunks.len}),
+                try print(arena, "{d}", .{k}),
+                try print(arena, "{d}", .{c.values}),
+                leaf.name,
+                nameOf(leaf.physical),
+                ends[0],
+                ends[1],
+                if (c.nulls) |n| try print(arena, "{d}", .{n}) else null,
+                if (c.codec >= 0 and c.codec < codecs.len) codecs[@intCast(c.codec)] else null,
+                try print(arena, "{d}", .{c.size}),
+                try print(arena, "{d}", .{c.plain_size}),
+            }));
+        };
+        return rows.items;
+    }
+
+    fn nameOf(p: Physical) []const u8 {
+        return switch (p) {
+            .boolean => "BOOLEAN",
+            .int32 => "INT32",
+            .int64 => "INT64",
+            .int96 => "INT96",
+            .float => "FLOAT",
+            .double => "DOUBLE",
+            .bytes => "BYTE_ARRAY",
+            .fixed => "FIXED_LEN_BYTE_ARRAY",
+        };
+    }
+
+    /// The smallest and the largest integer of a chunk, if the footer has them.
+    fn rangeOfChunk(leaf: *const Leaf, c: *const Chunk) ?[2]i64 {
+        if (leaf.unsigned or leaf.unit != 1 or leaf.type.kind == .double or leaf.type.kind == .varchar or leaf.problem != null) return null;
+        var ends: [2]i64 = undefined;
+        for (&ends, [_][]const u8{ c.min, c.max }) |*to, bytes| to.* = switch (leaf.physical) {
+            .int32 => if (bytes.len == 4) std.mem.readInt(i32, bytes[0..4], .little) else return null,
+            .int64 => if (bytes.len == 8) std.mem.readInt(i64, bytes[0..8], .little) else return null,
+            else => return null,
+        };
+        return ends;
+    }
+
     /// Reads all values of a column.
     pub fn load(f: *File, c: *Column, index: u32, pool: *Pool, diag: *Diagnostic) Error!void {
         const leaf = &f.leaves[index];
@@ -215,17 +345,9 @@ pub const File = struct {
 
     /// Between which values the footer says that all integers of a column are.
     fn rangeOfLeaf(f: *const File, index: u32) ?[2]i64 {
-        const leaf = &f.leaves[index];
-        if (leaf.unsigned or leaf.unit != 1 or leaf.type.kind == .double or leaf.type.kind == .varchar) return null;
         var range: ?[2]i64 = null;
         for (f.groups) |g| {
-            const c = &g.chunks[index];
-            var ends: [2]i64 = undefined;
-            for (&ends, [_][]const u8{ c.min, c.max }) |*to, bytes| to.* = switch (leaf.physical) {
-                .int32 => if (bytes.len == 4) std.mem.readInt(i32, bytes[0..4], .little) else return null,
-                .int64 => if (bytes.len == 8) std.mem.readInt(i64, bytes[0..8], .little) else return null,
-                else => return null,
-            };
+            const ends = rangeOfChunk(&f.leaves[index], &g.chunks[index]) orelse return null;
             range = if (range) |r| .{ @min(r[0], ends[0]), @max(r[1], ends[1]) } else ends;
         }
         return if (range != null and range.?[0] <= range.?[1]) range else null;
@@ -397,6 +519,7 @@ fn readGroup(t: *Thrift, arena: Allocator) Failure!Group {
                     while (try t.field(&in_meta)) |z| switch (z.id) {
                         4 => c.codec = try t.integer(z),
                         5 => c.values = try t.size(z),
+                        6 => c.plain_size = try t.size(z),
                         7 => c.size = try t.size(z),
                         9 => c.data = try t.size(z),
                         11 => c.dictionary = try t.size(z),
@@ -404,6 +527,7 @@ fn readGroup(t: *Thrift, arena: Allocator) Failure!Group {
                             try t.expect(z, .structure);
                             var in_range: i16 = 0;
                             while (try t.field(&in_range)) |v| switch (v.id) {
+                                3 => c.nulls = try t.size(v),
                                 5 => c.max = try t.text(v),
                                 6 => c.min = try t.text(v),
                                 else => try t.skip(v.type, 0),

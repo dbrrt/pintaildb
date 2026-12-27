@@ -3,6 +3,8 @@ const std = @import("std");
 const Pool = @import("pool.zig").Pool;
 const run = @import("run.zig");
 const table = @import("table.zig");
+const Write = @import("sql.zig").Write;
+const parquet = @import("parquet_write.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
@@ -14,9 +16,16 @@ pub const Style = struct {
     point: bool = false,
     /// Text with this character gets quotes too.
     comment: u8 = '"',
+    kind: Kind = .csv,
+    /// Whether the text that stands for NULL gets quotes where it is just text.
+    quote_null: bool = false,
+    /// Whether empty text gets quotes, because NULL looks the same.
+    quote_empty: bool = false,
+
+    pub const Kind = enum { csv, json, json_array };
 
     /// What DuckDB writes into files.
-    pub const file: Style = .{ .null_text = "", .point = true, .comment = '#' };
+    pub const file: Style = .{ .null_text = "", .point = true, .comment = '#', .quote_empty = true };
 };
 
 pub fn writeCell(w: *Writer, c: *const table.Column, row: usize, style: Style) Writer.Error!void {
@@ -219,7 +228,7 @@ pub fn writeDouble(w: *Writer, v: f64) Writer.Error!void {
 fn writeText(w: *Writer, text: []const u8, style: Style) Writer.Error!void {
     var found: u8 = 0; // no way out of the loop, so that it can run on many characters at once
     for (text) |c| found |= @intFromBool(c == style.delimiter) | @intFromBool(c == '"') | @intFromBool(c == '\r') | @intFromBool(c == '\n') | @intFromBool(c == style.comment);
-    const special = found != 0 or (style.null_text.len == 0 and text.len == 0);
+    const special = found != 0 or (if (text.len == 0) style.quote_empty else style.null_text.len > 0 and std.mem.eql(u8, text, style.null_text) and style.quote_null);
     if (!special) return w.writeAll(text);
     try w.writeByte('"');
     for (text) |c| {
@@ -238,6 +247,14 @@ fn writeHeader(w: *Writer, t: *const table.Table, style: Style) Writer.Error!voi
 }
 
 fn writeRows(w: *Writer, t: *const table.Table, from: usize, to: usize, style: Style) Writer.Error!void {
+    if (style.kind != .csv) {
+        for (from..to) |row| {
+            if (style.kind == .json_array) try w.writeAll(if (row > 0) ",\n\t" else "\t");
+            try writeObject(w, t, row);
+            if (style.kind == .json) try w.writeByte('\n');
+        }
+        return;
+    }
     for (from..to) |row| {
         for (t.columns, 0..) |*c, i| {
             if (i > 0) try w.writeByte(style.delimiter);
@@ -247,13 +264,222 @@ fn writeRows(w: *Writer, t: *const table.Table, from: usize, to: usize, style: S
     }
 }
 
+fn writeObject(w: *Writer, t: *const table.Table, row: usize) Writer.Error!void {
+    try w.writeByte('{');
+    for (t.columns, 0..) |*c, i| {
+        if (i > 0) try w.writeByte(',');
+        try writeJsonText(w, c.name);
+        try w.writeByte(':');
+        try writeJson(w, c, row);
+    }
+    try w.writeByte('}');
+}
+
+/// A value as JSON has it.
+fn writeJson(w: *Writer, c: *const table.Column, row: usize) Writer.Error!void {
+    switch (run.cellOf(c, row)) {
+        .null => try w.writeAll("null"),
+        // Not in the standard, but many programs read these.
+        .double => |v| if (std.math.isNan(v)) try w.writeAll("NaN") else if (std.math.isInf(v)) try w.writeAll(if (v < 0) "-Infinity" else "Infinity") else try writeDouble(w, v),
+        .integer => |v| switch (c.type.kind) {
+            .varchar => try writeJsonText(w, c.strings.?.items[@intCast(v)]),
+            .date, .timestamp => {
+                try w.writeByte('"');
+                try writeInteger(w, c.type, @intCast(v));
+                try w.writeByte('"');
+            },
+            .decimal => {
+                var buffer: [32]u8 = undefined;
+                var fixed: Writer = .fixed(&buffer);
+                writeInteger(&fixed, c.type, @intCast(v)) catch unreachable;
+                var text = fixed.buffered();
+                if (c.type.scale > 0) while (text[text.len - 1] == '0' and text[text.len - 2] != '.') {
+                    text.len -= 1;
+                };
+                try w.writeAll(text);
+            },
+            else => try writeInteger(w, c.type, @intCast(v)),
+        },
+    }
+}
+
+pub fn writeJsonText(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        8 => try w.writeAll("\\b"),
+        12 => try w.writeAll("\\f"),
+        else => if (c < 32) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+/// The text of a value, without quotes. NULL is nothing.
+pub fn writePlain(w: *Writer, c: *const table.Column, row: usize) Writer.Error!void {
+    switch (run.cellOf(c, row)) {
+        .integer => |v| if (c.type.kind == .varchar) return w.writeAll(c.strings.?.items[@intCast(v)]),
+        else => {},
+    }
+    return writeCell(w, c, row, .{ .null_text = "", .point = true });
+}
+
+/// All rows as one JSON array, a row on each line.
+pub fn json(w: *Writer, t: *const table.Table) Writer.Error!void {
+    try w.writeByte('[');
+    for (0..t.rows) |row| {
+        if (row > 0) try w.writeAll(",\n");
+        try writeObject(w, t, row);
+    }
+    try w.writeAll("]\n");
+}
+
+pub fn markdown(w: *Writer, t: *const table.Table) Writer.Error!void {
+    for (t.columns) |c| {
+        try w.writeAll("| ");
+        try writeInTable(w, c.name);
+        try w.writeByte(' ');
+    }
+    try w.writeAll("|\n");
+    for (t.columns) |_| try w.writeAll("|---");
+    try w.writeAll("|\n");
+    for (0..t.rows) |row| {
+        for (t.columns) |*c| {
+            try w.writeAll("| ");
+            if (c.type.kind == .varchar and (c.valid == null or table.getBit(c.valid.?, row))) {
+                try writeInTable(w, c.strings.?.items[@intCast(run.cellOf(c, row).integer)]);
+            } else try writeCell(w, c, row, .{});
+            try w.writeByte(' ');
+        }
+        try w.writeAll("|\n");
+    }
+}
+
+fn writeInTable(w: *Writer, text: []const u8) Writer.Error!void {
+    for (text) |c| switch (c) {
+        '|' => try w.writeAll("\\|"),
+        '\n' => try w.writeAll("<br>"),
+        '\r' => {},
+        else => try w.writeByte(c),
+    };
+}
+
+/// Columns below each other, for people. Only the first rows.
+pub fn aligned(gpa: Allocator, w: *Writer, t: *const table.Table, most: usize) (Allocator.Error || Writer.Error)!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rows = @min(t.rows, most);
+    const widest = 60;
+    const widths = try arena.alloc(usize, t.columns.len);
+    const cells = try arena.alloc([]const u8, t.columns.len * (rows + 1));
+    for (t.columns, widths, 0..) |*c, *width, i| {
+        width.* = 0;
+        for (0..rows + 1) |row| {
+            var text: Writer.Allocating = .init(arena);
+            if (row == 0) try text.writer.writeAll(c.name) else if (c.valid != null and !table.getBit(c.valid.?, row - 1)) try text.writer.writeAll("NULL") else try writePlain(&text.writer, c, row - 1);
+            for (text.written()) |*x| if (x.* < 32) {
+                x.* = ' ';
+            };
+            var cell: []const u8 = text.written();
+            if (letters(cell) > widest) cell = try std.fmt.allocPrint(arena, "{s}...", .{firstLetters(cell, widest - 3)});
+            cells[row * t.columns.len + i] = cell;
+            width.* = @max(width.*, letters(cell));
+        }
+    }
+    for (0..rows + 1) |row| {
+        for (t.columns, widths, 0..) |c, width, i| {
+            const cell = cells[row * t.columns.len + i];
+            const right = c.type.kind == .bigint or c.type.kind == .decimal or c.type.kind == .double;
+            if (i > 0) try w.writeAll("  ");
+            if (right) try w.splatByteAll(' ', width - letters(cell));
+            try w.writeAll(cell);
+            if (!right and i + 1 < t.columns.len) try w.splatByteAll(' ', width - letters(cell));
+        }
+        try w.writeByte('\n');
+        if (row > 0) continue;
+        for (widths, 0..) |width, i| {
+            if (i > 0) try w.writeAll("  ");
+            try w.splatByteAll('-', width);
+        }
+        try w.writeByte('\n');
+    }
+    if (t.rows > rows) try w.print("({d} rows, the first {d} are shown)\n", .{ t.rows, rows }) else try w.print("({d} row{s})\n", .{ t.rows, if (t.rows == 1) "" else "s" });
+}
+
+fn letters(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |c| n += @intFromBool(c & 0xc0 != 0x80);
+    return n;
+}
+
+fn firstLetters(text: []const u8, n: usize) []const u8 {
+    var count: usize = 0;
+    for (text, 0..) |c, i| if (c & 0xc0 != 0x80) {
+        if (count == n) return text[0..i];
+        count += 1;
+    };
+    return text;
+}
+
 pub fn csv(w: *Writer, t: *const table.Table, style: Style) Writer.Error!void {
     if (style.header) try writeHeader(w, t, style);
     try writeRows(w, t, 0, t.rows, style);
 }
 
-/// Writes a CSV file on all threads. The file appears once it is complete.
-pub fn csvFile(gpa: Allocator, io: std.Io, pool: *Pool, t: *const table.Table, path: []const u8, style: Style) !void {
+/// Writes a file on all threads. It appears once it is complete.
+pub fn file(gpa: Allocator, io: std.Io, pool: *Pool, t: *const table.Table, how: *const Write, path: []const u8) !void {
+    var out = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer out.deinit(io);
+    var to: Target = .{ .io = io, .file = out.file, .packed_ = .init(gpa) };
+    defer to.packed_.deinit();
+    const gzip = how.compression == .gzip and how.format != .parquet;
+    const window = try gpa.alloc(u8, if (gzip) std.compress.flate.max_window_len * 2 else 0);
+    defer gpa.free(window);
+    var compress: std.compress.flate.Compress = undefined;
+    if (gzip) {
+        try to.packed_.ensureUnusedCapacity(64);
+        compress = std.compress.flate.Compress.init(&to.packed_.writer, window, .gzip, .default) catch return error.OutOfMemory;
+        to.compress = &compress;
+    }
+    if (how.format == .parquet) try parquet.write(gpa, pool, t, how, &to) else try writeAll(gpa, pool, t, how, &to);
+    if (gzip) {
+        compress.finish() catch return error.OutOfMemory;
+        try to.flush();
+    }
+    try out.replace(io);
+}
+
+/// Where the text of a file goes, perhaps through gzip.
+const Target = struct {
+    io: std.Io,
+    file: std.Io.File,
+    offset: u64 = 0,
+    compress: ?*std.compress.flate.Compress = null,
+    packed_: std.Io.Writer.Allocating,
+
+    pub fn put(to: *Target, text: []const u8) !void {
+        const c = to.compress orelse {
+            try to.file.writePositionalAll(to.io, text, to.offset);
+            to.offset += text.len;
+            return;
+        };
+        c.writer.writeAll(text) catch return error.OutOfMemory;
+        if (to.packed_.written().len > 1 << 20) try to.flush();
+    }
+
+    fn flush(to: *Target) !void {
+        const text = to.packed_.written();
+        try to.file.writePositionalAll(to.io, text, to.offset);
+        to.offset += text.len;
+        to.packed_.clearRetainingCapacity();
+    }
+};
+
+fn writeAll(gpa: Allocator, pool: *Pool, t: *const table.Table, how: *const Write, to: *Target) !void {
     const Part = struct {
         t: *const table.Table,
         style: Style,
@@ -269,16 +495,19 @@ pub fn csvFile(gpa: Allocator, io: std.Io, pool: *Pool, t: *const table.Table, p
             };
         }
     };
-    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
-    defer file.deinit(io);
-    var offset: u64 = 0;
-    if (style.header) {
+    var style: Style = .file;
+    style.delimiter = how.delimiter;
+    style.null_text = how.null_text;
+    style.quote_empty = how.null_text.len == 0;
+    style.quote_null = true;
+    style.kind = if (how.format == .csv) .csv else if (how.array) .json_array else .json;
+    if (how.format == .csv and how.header) {
         var header: std.Io.Writer.Allocating = .init(gpa);
         defer header.deinit();
         writeHeader(&header.writer, t, style) catch return error.OutOfMemory;
-        try file.file.writePositionalAll(io, header.written(), 0);
-        offset = header.written().len;
+        try to.put(header.written());
     }
+    if (how.array) try to.put("[\n");
     const part_rows = 8192;
     const parts = try gpa.alloc(Part, @min(pool.size() * 4, t.rows / part_rows + 1));
     for (parts) |*p| p.* = .{ .t = t, .style = style, .out = .init(gpa) };
@@ -297,11 +526,10 @@ pub fn csvFile(gpa: Allocator, io: std.Io, pool: *Pool, t: *const table.Table, p
         pool.parallel(Part, parts[0..used], Part.work);
         for (parts[0..used]) |*p| {
             if (p.failed) return error.OutOfMemory;
-            try file.file.writePositionalAll(io, p.out.written(), offset);
-            offset += p.out.written().len;
+            try to.put(p.out.written());
         }
     }
-    try file.replace(io);
+    if (how.array) try to.put(if (t.rows > 0) "\n]\n" else "]\n");
 }
 
 test writeDouble {

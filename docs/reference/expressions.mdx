@@ -126,6 +126,19 @@ Regular expressions have the syntax of RE2, without classes such as `\p{Greek}`.
 
 A cast to fewer decimals rounds half away from zero, and a `DOUBLE` halfway between two integers becomes the even one. A value that does not fit in the new type, or text that is not a value of it, stops the query with an error. Dates in text are written `YYYY-MM-DD`, and timestamps `YYYY-MM-DD HH:MM:SS`, where the seconds or the whole time can be left out.
 
+### JSON
+
+JSON is kept as text. A path is `$.name.list[0]`, `/name/list/0`, or just a name. `[-1]` is the last element.
+
+| Function | Result |
+| --- | --- |
+| `j -> path`, `json_extract(j, path)` | A part of `j`, as JSON. `NULL` if it is not there |
+| `j ->> path`, `json_extract_string(j, path)` | The same as text, without quotes |
+| `json_value(j, path)` | The same, but `NULL` for objects and lists |
+| `json_exists(j, path)`, `json_valid(j)` | Whether the part is there, and whether `j` is JSON |
+| `json_type(j)`, `json_array_length(j)` | The type such as `OBJECT`, and the number of elements. Both also take a path |
+| `json(j)` | `j` without spaces |
+
 ## Aggregates
 
 | Function | Takes | Returns |

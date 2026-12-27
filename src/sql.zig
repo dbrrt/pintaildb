@@ -89,13 +89,66 @@ pub const Expr = union(enum) {
 pub const Format = enum {
     csv,
     parquet,
+    json,
 
     /// Null if the name does not tell.
     fn of(path: []const u8) ?Format {
-        for ([_]struct { []const u8, Format }{ .{ ".csv", .csv }, .{ ".tsv", .csv }, .{ ".parquet", .parquet } }) |x|
-            if (std.ascii.endsWithIgnoreCase(path, x[0])) return x[1];
+        const name = if (isGzip(path)) path[0 .. path.len - 3] else path;
+        for ([_]struct { []const u8, Format }{ .{ ".csv", .csv }, .{ ".tsv", .csv }, .{ ".parquet", .parquet }, .{ ".json", .json }, .{ ".jsonl", .json }, .{ ".ndjson", .json } }) |x|
+            if (std.ascii.endsWithIgnoreCase(name, x[0])) return x[1];
         return null;
     }
+
+    fn named(p: *Parser, name: []const u8) Error!Format {
+        return std.meta.stringToEnum(Format, try std.ascii.allocLowerString(p.arena, name)) orelse p.diag.fail("the format {s} is not supported yet", .{name});
+    }
+};
+
+pub fn isGzip(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".gz");
+}
+
+/// How to read files. Null is what the file itself tells.
+pub const Read = struct {
+    header: ?bool = null,
+    delimiter: ?u8 = null,
+    all_varchar: bool = false,
+    /// Lines before the first one that counts.
+    skip: usize = 0,
+    /// Texts that stand for NULL.
+    nulls: []const []const u8 = &.{""},
+    /// Whether they do so in quotes too.
+    quoted_nulls: bool = true,
+    /// Names for the first columns.
+    names: []const []const u8 = &.{},
+    /// All columns.
+    columns: []const ColumnDef = &.{},
+    /// Types of some columns, which have no names if they are the first ones.
+    types: []const ColumnDef = &.{},
+    /// Whether files can have different columns.
+    by_name: bool = false,
+    /// A column for the path of the file.
+    filename: ?[]const u8 = null,
+    /// Whether folders such as year=2024 are columns.
+    hive: ?bool = null,
+};
+
+/// How to write a file.
+pub const Write = struct {
+    path: []const u8,
+    format: Format,
+    header: bool = true,
+    delimiter: u8 = ',',
+    null_text: []const u8 = "",
+    /// JSON as one array, and not as lines.
+    array: bool = false,
+    compression: ?Compression = null,
+    /// A folder for each value of these columns.
+    partition_by: []const []const u8 = &.{},
+    overwrite: bool = false,
+    group_rows: usize = 122_880,
+
+    pub const Compression = enum { uncompressed, none, snappy, gzip, zstd, lz4, lz4_raw };
 };
 
 /// The rows that a window function sees.
@@ -226,8 +279,8 @@ pub const JoinKind = enum { inner, left, right, full, positional, asof, asof_lef
 pub const From = union(enum) {
     table: struct { name: []const u8, alias: []const u8, columns: []const []const u8 },
     query: struct { select: *const Select, alias: []const u8, columns: []const []const u8 },
-    /// Null is what the file itself tells.
-    file: struct { path: []const u8, format: Format = .csv, header: ?bool = null, delimiter: ?u8 = null, all_varchar: bool = false, alias: []const u8, columns: []const []const u8 },
+    /// Paths can have wildcards.
+    file: struct { paths: []const []const u8, format: Format = .csv, read: Read = .{}, alias: []const u8, columns: []const []const u8 },
     values: struct { rows: []const []const *const Expr, alias: []const u8, columns: []const []const u8 },
     /// `last` tells whether `end` belongs to it.
     series: struct { start: *const Expr, end: *const Expr, step: *const Expr, last: bool, name: []const u8, alias: []const u8, columns: []const []const u8 },
@@ -286,7 +339,7 @@ pub const Select = struct {
 pub const IfExists = enum { fail, keep, replace };
 pub const ColumnDef = struct { name: []const u8, type: table.Type, not_null: bool = false };
 pub const System = struct {
-    what: enum { tables, columns, duckdb_tables, table_info, views },
+    what: enum { tables, columns, duckdb_tables, table_info, views, parquet_schema, parquet_metadata },
     name: []const u8 = "",
 };
 
@@ -352,11 +405,15 @@ pub const Statement = union(enum) {
     rollback,
     alter: struct { name: []const u8, if_exists: bool, what: Alteration },
     merge: Merge,
-    copy_to: struct { select: *const Select, path: []const u8, header: bool, delimiter: u8 },
+    copy_to: struct { select: *const Select, how: Write },
+    /// Writes all tables, and what makes them again, into a folder.
+    export_database: struct { path: []const u8, format: Format },
+    import_database: []const u8,
     drop_table: struct { name: []const u8, if_exists: bool },
     /// DELETE, or UPDATE if there are columns to set.
     change: struct { name: []const u8, where: ?*const Expr, columns: []const []const u8 = &.{}, values: []const *const Expr = &.{}, alias: ?[]const u8 = null, from: []const *const From = &.{}, returning: []const SelectItem = &.{} },
-    explain: *const Select,
+    /// `run` tells whether to run it and measure.
+    explain: struct { select: *const Select, run: bool },
     show_tables,
     show_databases,
     /// Opens a database file, or makes one. Without a name, it gets the one of the file.
@@ -366,7 +423,7 @@ pub const Statement = union(enum) {
     use: []const u8,
     checkpoint,
     describe: []const u8,
-    copy: struct { name: []const u8, path: []const u8, header: bool, delimiter: u8 },
+    copy: struct { name: []const u8, columns: []const []const u8, path: []const u8, read: Read },
     create_table_as: struct { name: []const u8, select: *const Select, exists: IfExists, columns: []const []const u8 = &.{}, temporary: bool = false },
     /// Without names, the columns are those of the table, in order.
     insert: Insert,
@@ -411,6 +468,18 @@ pub fn parseExpr(arena: Allocator, diag: *Diagnostic, definitions: ?*const Defin
 }
 
 pub const Error = error{Sql} || Allocator.Error;
+
+/// Whether a word cannot be a name without quotes.
+pub fn isReserved(text: []const u8) bool {
+    const reserved = [_][]const u8{
+        "select",   "from",       "where", "group", "order", "by",    "limit", "offset", "having",  "and",     "or",   "as",    "between", "not",     "in",          "is",     "like",      "on",
+        "join",     "inner",      "left",  "right", "full",  "cross", "using", "case",   "when",    "values",  "then", "else",  "end",     "null",    "union",       "except", "intersect", "with",
+        "distinct", "asc",        "desc",  "nulls", "true",  "false", "for",   "window", "qualify", "natural", "asof", "outer", "pivot",   "unpivot", "tablesample", "into",   "returning", "semi",
+        "anti",     "positional",
+    };
+    for (reserved) |word| if (std.ascii.eqlIgnoreCase(word, text)) return true;
+    return false;
+}
 
 /// What can be called, for suggestions.
 pub const functions = [_][]const u8{
@@ -660,8 +729,21 @@ pub const Parser = struct {
         } else if (try p.accept("update"))
             try p.update()
         else if (try p.accept("explain")) explain: {
-            if (!try p.accept("analyze")) return p.diag.fail("EXPLAIN needs ANALYZE: the plan is made while the query runs", .{});
-            break :explain .{ .explain = try p.select() };
+            const measured = try p.accept("analyze");
+            break :explain .{ .explain = .{ .select = try p.select(), .run = measured } };
+        } else if (try p.accept("export")) export_: {
+            try p.expect("database");
+            const path = try p.string();
+            var format: Format = .csv;
+            if (try p.accept("(")) {
+                try p.expect("format");
+                format = try .named(p, if (p.token.tag == .string) try p.string() else try p.identifier());
+                try p.expect(")");
+            }
+            break :export_ .{ .export_database = .{ .path = path, .format = format } };
+        } else if (try p.accept("import")) import_: {
+            try p.expect("database");
+            break :import_ .{ .import_database = try p.string() };
         } else if (try p.accept("show")) show: {
             if (try p.accept("databases")) break :show .show_databases;
             try p.expect("tables");
@@ -1324,6 +1406,8 @@ pub const Parser = struct {
             .duckdb_tables => &.{ .{ "database_name", null }, .{ "schema_name", null }, .{ "table_name", null }, .{ "temporary", truth_ }, .{ "has_primary_key", truth_ }, .{ "estimated_size", whole }, .{ "column_count", whole } },
             .table_info => &.{ .{ "cid", int }, .{ "name", null }, .{ "type", null }, .{ "notnull", truth_ }, .{ "dflt_value", null }, .{ "pk", truth_ } },
             .views => &.{ .{ "view_name", null }, .{ "sql", null } },
+            // These have their types already.
+            .parquet_schema, .parquet_metadata => &.{},
         };
         const items = try p.arena.alloc(SelectItem, columns.len);
         for (items, columns) |*item, c| {
@@ -1331,7 +1415,7 @@ pub const Parser = struct {
             item.* = .{ .expr = .{ .expr = if (c[1]) |t| try p.new(.{ .cast = .{ .value = e, .type = t } }) else e, .name = c[0], .named = true } };
         }
         const query = try p.all(.{ .system = what });
-        query.items = items;
+        if (items.len > 0) query.items = items;
         const item = try p.arena.create(From);
         item.* = .{ .query = .{ .select = query, .alias = as, .columns = &.{} } };
         return item;
@@ -1394,56 +1478,174 @@ pub const Parser = struct {
     fn copy(p: *Parser) Error!Statement {
         var query: ?*const Select = null;
         var name: []const u8 = "";
+        var columns: []const []const u8 = &.{};
         if (try p.accept("(")) {
             query = try p.select();
             try p.expect(")");
-        } else name = try p.tableName();
+        } else {
+            name = try p.tableName();
+            columns = try p.columnNames();
+        }
         const to = try p.accept("to");
         if (!to) {
             if (query != null) return p.unexpected("TO");
             try p.expect("from");
         }
         const path = try p.string();
-        // Files are written with a header, unless somebody says no.
-        var header = to;
-        var delimiter: ?u8 = null;
-        var format = Format.of(path) orelse .csv;
-        var given = false;
-        if (try p.accept("(")) {
-            while (true) {
-                if (try p.accept("header")) {
-                    given = true;
-                    header = true;
-                    if (try p.accept("false") or p.at("0")) {
-                        if (p.token.tag == .number) try p.advance();
-                        header = false;
-                    } else if (!try p.accept("true") and p.at("1")) try p.advance();
-                } else if (try p.accept("delimiter") or try p.accept("delim") or try p.accept("sep")) {
-                    const text = try p.string();
-                    if (text.len != 1) return p.diag.fail("the delimiter must be one byte", .{});
-                    delimiter = text[0];
-                } else if (try p.accept("format")) {
-                    const name_ = if (p.token.tag == .string) try p.string() else try p.identifier();
-                    format = for (std.enums.values(Format)) |f| {
-                        if (std.ascii.eqlIgnoreCase(name_, @tagName(f))) break f;
-                    } else return p.diag.fail("the format {s} is not supported yet", .{name_});
-                } else return p.unexpected("HEADER, DELIMITER or FORMAT");
+        var how: Write = .{ .path = path, .format = Format.of(path) orelse .csv };
+        var read: Read = .{};
+        var only_csv: ?[]const u8 = null;
+        if (try p.accept("(")) while (true) {
+            const at_ = p.token.text;
+            // NULL is one too, and a word that names cannot be.
+            const option = if (p.at("null")) at_ else try p.identifier();
+            if (option.ptr == at_.ptr and p.at("null")) try p.advance();
+            const is = std.ascii.eqlIgnoreCase;
+            const value: Option = if (p.at(",") or p.at(")")) .{ .truth = true } else try p.optionValue();
+            if (is(option, "format")) {
+                how.format = try .named(p, try p.textOption(value, at_));
+            } else if (is(option, "header")) {
+                how.header = try p.truthOption(value, at_);
+                read.header = how.header;
+                only_csv = at_;
+            } else if (is(option, "delimiter") or is(option, "delim") or is(option, "sep")) {
+                how.delimiter = try p.byteOption(value, at_);
+                read.delimiter = how.delimiter;
+                only_csv = at_;
+            } else if (is(option, "null") or is(option, "nullstr")) {
+                read.nulls = try p.listOption(value, at_);
+                how.null_text = if (read.nulls.len == 1) read.nulls[0] else if (to) return p.diag.failAt(at_, "one text for NULL is needed", .{}) else "";
+                only_csv = at_;
+            } else if (is(option, "quote") or is(option, "escape")) {
+                if (try p.byteOption(value, at_) != '"') return p.diag.failAt(at_, "{s} is not supported yet, except for \"", .{option});
+                only_csv = at_;
+            } else if (!to and is(option, "allow_quoted_nulls")) {
+                read.quoted_nulls = try p.truthOption(value, at_);
+                only_csv = at_;
+            } else if (!to and is(option, "skip")) {
+                read.skip = try p.sizeOption(value, at_);
+                only_csv = at_;
+            } else if (!to and is(option, "force_not_null")) {
+                // Text of NOT NULL columns has quotes where it is empty, so nothing else is needed.
+                _ = try p.listOption(value, at_);
+            } else if (is(option, "compression")) {
+                const text = try std.ascii.allocLowerString(p.arena, try p.textOption(value, at_));
+                how.compression = std.meta.stringToEnum(Write.Compression, text) orelse return p.diag.failAt(at_, "the compression {s} is not supported yet", .{text});
+            } else if (to and is(option, "array")) {
+                how.array = try p.truthOption(value, at_);
+            } else if (to and is(option, "partition_by")) {
+                how.partition_by = try p.listOption(value, at_);
+            } else if (to and is(option, "overwrite")) {
+                // It would delete everything that is in the folder.
+                if (try p.truthOption(value, at_)) return p.diag.failAt(at_, "OVERWRITE is not supported. OVERWRITE_OR_IGNORE replaces files of the same name, and keeps all others", .{});
+            } else if (to and is(option, "overwrite_or_ignore")) {
+                how.overwrite = try p.truthOption(value, at_);
+            } else if (to and is(option, "row_group_size")) {
+                how.group_rows = try p.sizeOption(value, at_);
+                if (how.group_rows == 0) return p.diag.failAt(at_, "ROW_GROUP_SIZE must be above 0", .{});
+            } else return p.diag.failAt(at_, "COPY {s} does not support {s} yet", .{ if (to) "TO" else "FROM", option });
+            if (!try p.accept(",")) {
+                try p.expect(")");
+                break;
+            }
+        };
+        if (how.format != .csv) if (only_csv) |at_| return p.diag.failAt(at_, "{s} is for CSV files", .{at_});
+        if (how.array and how.format != .json) return p.diag.fail("ARRAY is for JSON files", .{});
+        if (to) {
+            if (how.compression) |c| switch (c) {
+                .uncompressed, .none, .gzip => {},
+                else => if (how.format != .parquet) return p.diag.fail("the compression {s} is only for Parquet files", .{@tagName(c)}),
+            } else if (how.format != .parquet and isGzip(path)) how.compression = .gzip;
+            const all_ = try p.all(try p.named_(name));
+            if (columns.len > 0) {
+                const items = try p.arena.alloc(SelectItem, columns.len);
+                for (items, columns) |*item, c| item.* = .{ .expr = .{ .expr = try p.new(.{ .column = .{ .name = c } }), .name = c, .named = true } };
+                all_.items = items;
+            }
+            return .{ .copy_to = .{ .select = query orelse all_, .how = how } };
+        }
+        if (how.format != .csv) return .{ .insert = .{ .name = name, .columns = columns, .select = try p.all(.{ .file = .{ .paths = try p.arena.dupe([]const u8, &.{path}), .format = how.format, .alias = "", .columns = &.{} } }) } };
+        return .{ .copy = .{ .name = name, .columns = columns, .path = path, .read = read } };
+    }
+
+    /// The value of an option for a file.
+    const Option = union(enum) { text: []const u8, truth: bool, number: usize, list: []const []const u8, pairs: []const [2][]const u8 };
+
+    fn optionValue(p: *Parser) Error!Option {
+        if (p.token.tag == .string) return .{ .text = try p.string() };
+        if (p.token.tag == .number) return .{ .number = try p.unsigned() };
+        if (try p.accept("true")) return .{ .truth = true };
+        if (try p.accept("false")) return .{ .truth = false };
+        const round = try p.accept("(");
+        if (round or try p.accept("[")) {
+            var list: std.ArrayList([]const u8) = .empty;
+            while (!p.at("]") and !p.at(")")) {
+                try list.append(p.arena, if (p.token.tag == .string) try p.string() else try p.identifier());
                 if (!try p.accept(",")) break;
             }
-            try p.expect(")");
+            if (round) try p.expect(")") else try p.expect("]");
+            return .{ .list = list.items };
         }
-        if (format == .parquet) {
-            if (to) return p.diag.fail("writing Parquet files is not supported yet", .{});
-            if (given or delimiter != null) return p.diag.fail("HEADER and DELIMITER are for CSV files", .{});
-            return .{ .insert = .{ .name = name, .select = try p.all(.{ .file = .{ .path = path, .format = .parquet, .alias = "", .columns = &.{} } }) } };
+        if (try p.accept("{")) {
+            var pairs: std.ArrayList([2][]const u8) = .empty;
+            while (!p.at("}")) {
+                const key = if (p.token.tag == .string) try p.string() else try p.identifier();
+                try p.expect(":");
+                try pairs.append(p.arena, .{ key, try p.string() });
+                if (!try p.accept(",")) break;
+            }
+            try p.expect("}");
+            return .{ .pairs = pairs.items };
         }
-        if (!to) return .{ .copy = .{ .name = name, .path = path, .header = header, .delimiter = delimiter orelse ',' } };
-        return .{ .copy_to = .{
-            .select = query orelse try p.all(try p.named_(name)),
-            .path = path,
-            .header = header,
-            .delimiter = delimiter orelse ',',
-        } };
+        return .{ .text = try p.identifier() };
+    }
+
+    fn textOption(p: *Parser, o: Option, at_: []const u8) Error![]const u8 {
+        return if (o == .text) o.text else p.diag.failAt(at_, "{s} needs a text", .{at_});
+    }
+
+    fn truthOption(p: *Parser, o: Option, at_: []const u8) Error!bool {
+        return switch (o) {
+            .truth => |v| v,
+            .number => |n| n != 0,
+            else => p.diag.failAt(at_, "{s} needs true or false", .{at_}),
+        };
+    }
+
+    fn sizeOption(p: *Parser, o: Option, at_: []const u8) Error!usize {
+        return if (o == .number) o.number else p.diag.failAt(at_, "{s} needs a number", .{at_});
+    }
+
+    fn byteOption(p: *Parser, o: Option, at_: []const u8) Error!u8 {
+        const text = try p.textOption(o, at_);
+        if (std.mem.eql(u8, text, "\\t")) return '\t';
+        return if (text.len == 1) text[0] else p.diag.failAt(at_, "{s} must be one byte", .{at_});
+    }
+
+    fn listOption(p: *Parser, o: Option, at_: []const u8) Error![]const []const u8 {
+        return switch (o) {
+            .list => |l| l,
+            .text => |t| p.arena.dupe([]const u8, &.{t}),
+            else => p.diag.failAt(at_, "{s} needs a list", .{at_}),
+        };
+    }
+
+    /// Columns with types, from {'a': 'INTEGER'} or ['INTEGER'].
+    fn typesOption(p: *Parser, o: Option, at_: []const u8, names: bool) Error![]const ColumnDef {
+        const n = switch (o) {
+            .pairs => |x| x.len,
+            .list => |x| if (names) return p.diag.failAt(at_, "{s} needs names and types, such as {{'a': 'INTEGER'}}", .{at_}) else x.len,
+            else => return p.diag.failAt(at_, "{s} needs names and types, such as {{'a': 'INTEGER'}}", .{at_}),
+        };
+        const defs = try p.arena.alloc(ColumnDef, n);
+        for (defs, 0..) |*d, i| {
+            const text = if (o == .pairs) o.pairs[i][1] else o.list[i];
+            var inner: Parser = .{ .arena = p.arena, .source = text, .diag = p.diag };
+            try inner.advance();
+            d.* = .{ .name = if (o == .pairs) o.pairs[i][0] else "", .type = try inner.typeName() };
+            if (inner.token.tag != .end) return p.diag.failAt(at_, "{s} is not a type", .{text});
+        }
+        return defs;
     }
 
     fn nest(p: *Parser) Error!void {
@@ -2362,26 +2564,27 @@ pub const Parser = struct {
             item.* = .{ .query = .{ .select = query, .alias = as, .columns = try p.columnNames() } };
         } else if (p.token.tag == .string) {
             const path = try p.string();
-            const format = Format.of(path) orelse return p.diag.fail("only files that end in .csv, .tsv or .parquet can be read by name. read_csv('{s}') and read_parquet('{s}') read others", .{ path, path });
-            const as = try p.alias() orelse std.fs.path.stem(path);
-            item.* = .{ .file = .{ .path = path, .format = format, .alias = as, .columns = try p.columnNames() } };
+            const format = Format.of(path) orelse return p.diag.fail("only files that end in .csv, .tsv, .json or .parquet can be read by name. read_csv('{s}'), read_json('{s}') and read_parquet('{s}') read others", .{ path, path, path });
+            const as = try p.alias() orelse std.fs.path.stem(if (isGzip(path)) path[0 .. path.len - 3] else path);
+            item.* = .{ .file = .{ .paths = try p.arena.dupe([]const u8, &.{path}), .format = format, .alias = as, .columns = try p.columnNames() } };
         } else {
             const name = try p.identifier();
             const is = std.ascii.eqlIgnoreCase;
-            if (p.at("(") and (is(name, "read_csv") or is(name, "read_csv_auto"))) return p.readCsv(name, item);
-            if (p.at("(") and (is(name, "read_parquet") or is(name, "parquet_scan"))) {
-                try p.expect("(");
-                const path = try p.string();
-                if (p.at(",")) return p.diag.fail("{s} does not support options yet", .{name});
-                try p.expect(")");
-                item.* = .{ .file = .{ .path = path, .format = .parquet, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
-                return item;
-            }
+            if (p.at("(")) for ([_]struct { []const u8, Format }{
+                .{ "read_csv", .csv },   .{ "read_csv_auto", .csv },   .{ "read_parquet", .parquet }, .{ "parquet_scan", .parquet },
+                .{ "read_json", .json }, .{ "read_json_auto", .json }, .{ "read_ndjson", .json },     .{ "read_ndjson_auto", .json },
+            }) |x| if (is(name, x[0])) return p.readFiles(name, x[1], item);
             if (p.at("(") and (is(name, "range") or is(name, "generate_series"))) return p.series(name, item);
             if (p.at("(") and is(name, "duckdb_tables") or p.at("(") and is(name, "duckdb_views")) {
                 try p.expect("(");
                 try p.expect(")");
                 return p.systemTable(.{ .what = if (is(name, "duckdb_tables")) .duckdb_tables else .views }, try p.alias() orelse name);
+            }
+            if (p.at("(") and (is(name, "parquet_schema") or is(name, "parquet_metadata"))) {
+                try p.expect("(");
+                const of = try p.string();
+                try p.expect(")");
+                return p.systemTable(.{ .what = if (is(name, "parquet_schema")) .parquet_schema else .parquet_metadata, .name = of }, try p.alias() orelse name);
             }
             if (p.at("(") and is(name, "pragma_table_info")) {
                 try p.expect("(");
@@ -2428,35 +2631,67 @@ pub const Parser = struct {
         return false;
     }
 
-    /// read_csv('path', header = true, delim = ';', all_varchar = true)
-    fn readCsv(p: *Parser, name: []const u8, item: *From) Error!*const From {
+    /// read_csv('path', header = true, delim = ';'), and the same for other formats
+    fn readFiles(p: *Parser, name: []const u8, format: Format, item: *From) Error!*const From {
         try p.expect("(");
-        var file: @FieldType(From, "file") = .{ .path = try p.string(), .alias = name, .columns = &.{} };
+        const paths = try p.listOption(try p.optionValue(), name);
+        if (paths.len == 0) return p.diag.failAt(name, "{s} needs at least one file", .{name});
+        var read: Read = .{};
         while (try p.accept(",")) {
-            const option = try p.identifier();
+            const at_ = p.token.text;
+            // NULL is one too, and a word that names cannot be.
+            const option = if (p.at("null")) at_ else try p.identifier();
+            if (option.ptr == at_.ptr and p.at("null")) try p.advance();
             const is = std.ascii.eqlIgnoreCase;
-            try p.expect("=");
-            if (is(option, "header")) {
-                file.header = try p.truth();
+            if (!try p.accept("=")) if (!try p.accept("=>")) {
+                try p.expect(":");
+                try p.expect("=");
+            };
+            const value = try p.optionValue();
+            if (is(option, "union_by_name")) {
+                read.by_name = try p.truthOption(value, at_);
+            } else if (is(option, "filename")) {
+                read.filename = if (value == .text) value.text else if (try p.truthOption(value, at_)) "filename" else null;
+            } else if (is(option, "hive_partitioning")) {
+                read.hive = try p.truthOption(value, at_);
+            } else if (format == .json and is(option, "format")) {
+                // Whatever it is, the file shows it.
+                const kind = try p.textOption(value, at_);
+                if (!is(kind, "auto") and !is(kind, "array") and !is(kind, "newline_delimited") and !is(kind, "unstructured")) return p.diag.failAt(at_, "the format {s} is not supported yet", .{kind});
+            } else if (format != .parquet and is(option, "columns")) {
+                read.columns = try p.typesOption(value, at_, true);
+                if (read.columns.len == 0) return p.diag.failAt(at_, "there have to be some columns", .{});
+            } else if (format == .parquet and is(option, "binary_as_string")) {
+                _ = try p.truthOption(value, at_);
+            } else if (format != .csv) {
+                return p.diag.failAt(at_, "{s} does not support {s} yet", .{ name, option });
+            } else if (is(option, "header")) {
+                read.header = try p.truthOption(value, at_);
             } else if (is(option, "all_varchar")) {
-                file.all_varchar = try p.truth();
-            } else if (is(option, "delim") or is(option, "sep")) {
-                const text = try p.string();
-                if (text.len != 1) return p.diag.fail("the delimiter must be one byte", .{});
-                file.delimiter = text[0];
-            } else return p.diag.fail("read_csv does not support {s} yet", .{option});
+                read.all_varchar = try p.truthOption(value, at_);
+            } else if (is(option, "delim") or is(option, "sep") or is(option, "delimiter")) {
+                read.delimiter = try p.byteOption(value, at_);
+            } else if (is(option, "skip")) {
+                read.skip = try p.sizeOption(value, at_);
+            } else if (is(option, "nullstr") or is(option, "null")) {
+                read.nulls = try p.listOption(value, at_);
+            } else if (is(option, "allow_quoted_nulls")) {
+                read.quoted_nulls = try p.truthOption(value, at_);
+            } else if (is(option, "names")) {
+                read.names = try p.listOption(value, at_);
+            } else if (is(option, "types") or is(option, "dtypes") or is(option, "column_types")) {
+                read.types = try p.typesOption(value, at_, false);
+            } else if (is(option, "quote") or is(option, "escape")) {
+                if (try p.byteOption(value, at_) != '"') return p.diag.failAt(at_, "{s} is not supported yet, except for \"", .{option});
+            } else if (is(option, "compression")) {
+                // The file shows it.
+                const kind = try p.textOption(value, at_);
+                if (!is(kind, "auto") and !is(kind, "gzip") and !is(kind, "none")) return p.diag.failAt(at_, "the compression {s} is not supported yet", .{kind});
+            } else return p.diag.failAt(at_, "{s} does not support {s} yet", .{ name, option });
         }
         try p.expect(")");
-        file.alias = try p.alias() orelse name;
-        file.columns = try p.columnNames();
-        item.* = .{ .file = file };
+        item.* = .{ .file = .{ .paths = paths, .format = format, .read = read, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
         return item;
-    }
-
-    fn truth(p: *Parser) Error!bool {
-        if (try p.accept("true")) return true;
-        if (try p.accept("false")) return false;
-        return p.unexpected("true or false");
     }
 
     /// Numbers or times from a function: range(end), or range(start, end, step).
@@ -2747,6 +2982,10 @@ pub const Parser = struct {
                 left = try p.binary(.add, left, try p.product());
             } else if (try p.accept("||")) {
                 left = try p.binary(.concat, left, try p.product());
+            } else if (p.at("->") or p.at("->>")) {
+                const name = if (p.at("->")) "json_extract" else "json_extract_string";
+                try p.advance();
+                left = try p.new(.{ .call = .{ .name = name, .args = try p.arena.dupe(*const Expr, &.{ left, try p.product() }) } });
             } else if (try p.accept("-")) {
                 left = try p.binary(.sub, left, try p.product());
             } else return left;
@@ -3176,17 +3415,6 @@ pub const Parser = struct {
 
     fn binary(p: *Parser, op: BinaryOp, left: *const Expr, right: *const Expr) Error!*const Expr {
         return p.new(.{ .binary = .{ .op = op, .left = left, .right = right } });
-    }
-
-    fn isReserved(text: []const u8) bool {
-        const reserved = [_][]const u8{
-            "select",   "from",       "where", "group", "order", "by",    "limit", "offset", "having",  "and",     "or",   "as",    "between", "not",     "in",          "is",     "like",      "on",
-            "join",     "inner",      "left",  "right", "full",  "cross", "using", "case",   "when",    "values",  "then", "else",  "end",     "null",    "union",       "except", "intersect", "with",
-            "distinct", "asc",        "desc",  "nulls", "true",  "false", "for",   "window", "qualify", "natural", "asof", "outer", "pivot",   "unpivot", "tablesample", "into",   "returning", "semi",
-            "anti",     "positional",
-        };
-        for (reserved) |word| if (std.ascii.eqlIgnoreCase(word, text)) return true;
-        return false;
     }
 
     fn identifier(p: *Parser) Error![]const u8 {

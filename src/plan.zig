@@ -11,7 +11,6 @@ const vector = @import("vector.zig");
 const run = @import("run.zig");
 const window = @import("window.zig");
 const write = @import("write.zig");
-const csv = @import("csv.zig");
 const parquet = @import("parquet.zig");
 const rewrite = @import("rewrite.zig").rewrite;
 const Allocator = std.mem.Allocator;
@@ -19,6 +18,7 @@ const functions = @import("function.zig");
 const unicode = @import("unicode.zig");
 const aggregation = @import("aggregate.zig");
 const regex = @import("regex.zig");
+const files = @import("files.zig");
 const define = @import("define.zig");
 const Error = sql.Error;
 const Expr = sql.Expr;
@@ -37,42 +37,18 @@ fn single(relation: usize) Set {
 /// A file that a statement reads. The table is on `gpa`.
 pub const File = struct {
     item: *const sql.From,
+    /// The condition that some rows were left out for.
+    where: ?*const Expr = null,
     table: Table,
     /// Open as long as columns can be read from it.
-    parquet: ?*parquet.File = null,
+    parquet: []const *parquet.File = &.{},
 
     pub fn deinit(f: *File, gpa: Allocator) void {
         f.table.deinit(gpa);
-        if (f.parquet) |p| p.close();
+        for (f.parquet) |p| p.close();
+        gpa.free(f.parquet);
     }
 };
-
-pub const OpenFile = struct {
-    file: std.Io.File,
-    source: csv.Source,
-
-    pub fn open(io: std.Io, diag: *sql.Diagnostic, path: []const u8) error{Sql}!OpenFile {
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e|
-            return diag.fail("cannot open {s}: {s}", .{ path, @errorName(e) });
-        errdefer file.close(io);
-        const size = file.length(io) catch |e|
-            return diag.fail("cannot read {s}: {s}", .{ path, @errorName(e) });
-        return .{ .file = file, .source = .{ .file = .{ .io = io, .file = file, .size = @intCast(size) } } };
-    }
-};
-
-/// Adds a CSV file to a table.
-pub fn load(gpa: Allocator, diag: *sql.Diagnostic, t: *Table, source: csv.Source, options: csv.Options) Error!void {
-    if (std.ascii.isAlphanumeric(options.delimiter) or std.mem.indexOfScalar(u8, "-.\"\r\n", options.delimiter) != null)
-        return diag.fail("this delimiter is not supported", .{});
-    var bad: csv.BadRow = .{};
-    csv.append(gpa, t, source, options, &bad) catch |e| switch (e) {
-        error.BadValue => return diag.fail("line {d}: no valid value for {s}, or too many fields", .{ bad.line, bad.column }),
-        error.ReadFailed => return diag.fail("the file could not be read to its end", .{}),
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Quoted => unreachable, // the loader handles it
-    };
-}
 
 pub const Engine = struct {
     gpa: Allocator,
@@ -110,11 +86,11 @@ pub const Engine = struct {
         return t;
     }
 
-    fn start(e: *const Engine) ?std.Io.Timestamp {
+    pub fn start(e: *const Engine) ?std.Io.Timestamp {
         return if (e.profile) |io| .now(io, .awake) else null;
     }
 
-    fn note(e: *const Engine, since: ?std.Io.Timestamp, comptime fmt: []const u8, args: anytype) void {
+    pub fn note(e: *const Engine, since: ?std.Io.Timestamp, comptime fmt: []const u8, args: anytype) void {
         const s = since orelse return;
         const time: f64 = @floatFromInt(s.untilNow(e.profile.?, .awake).toNanoseconds());
         const all = .{time / 1e6} ++ args;
@@ -290,7 +266,9 @@ pub const Engine = struct {
             .duckdb_tables => &.{ "database_name", "schema_name", "table_name", "temporary", "has_primary_key", "estimated_size", "column_count" },
             .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
             .views => &.{ "view_name", "sql" },
+            .parquet_schema, .parquet_metadata => &.{},
         };
+        if (what.what == .parquet_schema or what.what == .parquet_metadata) return files.describe(e, what.what == .parquet_schema, what.name);
         const only = if (what.what == .table_info) e.catalog.find(what.name) orelse return e.diag.fail("there is no table {s}", .{what.name}) else null;
         for (e.catalog.tables, 0..) |*t, i| {
             if (only != null and only.? != i) continue;
@@ -315,7 +293,7 @@ pub const Engine = struct {
                     else
                         try arena.dupe([]const u8, &.{ try print(arena, "{d}", .{k}), c.name, kind, if (c.not_null) "true" else "false", default, if (key) "true" else "false" }));
                 },
-                .views => {},
+                .views, .parquet_schema, .parquet_metadata => {},
             }
         }
         if (e.definitions) |d| for (d.list.items) |x| if (x.kind == .view) switch (what.what) {
@@ -323,18 +301,32 @@ pub const Engine = struct {
             .views => try rows.append(arena, try arena.dupe([]const u8, &.{ x.name, x.text })),
             else => {},
         };
-        const result = try e.texts(names, rows.items);
-        for (result.columns, 0..) |*c, k| {
-            var valid: ?[]u64 = null;
-            for (rows.items, 0..) |row, i| if (row[k].ptr == missing.ptr) {
-                if (valid == null) {
-                    valid = try arena.alloc(u64, table.bitWords(rows.items.len));
-                    @memset(valid.?, std.math.maxInt(u64));
-                }
-                table.clearBit(valid.?, i);
-            };
-            c.valid = valid;
+        const optional = try arena.alloc([]const ?[]const u8, rows.items.len);
+        for (optional, rows.items) |*to, row| {
+            const own = try arena.alloc(?[]const u8, row.len);
+            for (own, row) |*x, text| x.* = if (text.ptr == missing.ptr) null else text;
+            to.* = own;
         }
+        return e.optionalTexts(names, optional);
+    }
+
+    /// Like `texts`, but some can be NULL.
+    pub fn optionalTexts(e: *Engine, names: []const []const u8, rows: []const []const ?[]const u8) Error!*const Table {
+        const arena = e.arena;
+        const all = try arena.alloc([]const []const u8, rows.len);
+        for (all, rows) |*to, row| {
+            const own = try arena.alloc([]const u8, row.len);
+            for (own, row) |*x, text| x.* = text orelse "";
+            to.* = own;
+        }
+        const result = try e.texts(names, all);
+        for (result.columns, 0..) |*c, k| for (rows, 0..) |row, i| if (row[k] == null) {
+            if (c.valid == null) {
+                c.valid = try arena.alloc(u64, table.bitWords(rows.len));
+                @memset(c.valid.?, std.math.maxInt(u64));
+            }
+            table.clearBit(c.valid.?, i);
+        };
         return result;
     }
 
@@ -348,56 +340,6 @@ pub const Engine = struct {
             const next = std.math.add(i64, v.*, s.step) catch null;
             s.next = if (next) |n| (if (if (s.step > 0) n <= s.end else n >= s.end) n else null) else null;
         }
-    }
-
-    fn readFile(e: *Engine, item: *const sql.From) Error!*const Table {
-        // A subquery can run more than once.
-        for (e.files.items) |*f| if (f.item == item) return e.viewOf(&f.table);
-        const x = item.file;
-        const since = e.start();
-        const open_file = try OpenFile.open(e.io, e.diag, x.path);
-        if (x.format == .parquet) return e.openParquet(item, open_file);
-        defer open_file.file.close(e.io);
-        const source = open_file.source;
-        const sample = try e.arena.alloc(u8, @min(source.size(), 1 << 20));
-        source.read(0, sample) catch return e.diag.fail("the file could not be read to its end", .{});
-        const format = try csv.detect(e.arena, sample, sample.len == source.size(), .{ .header = x.header, .delimiter = x.delimiter, .all_varchar = x.all_varchar }) orelse
-            return e.diag.fail("the lines of {s} have different numbers of fields. If the delimiter is not one of , | ; or a tab, give it with delim", .{x.path});
-        try e.files.ensureUnusedCapacity(e.gpa, 1);
-        var t = try e.emptyTable(format);
-        {
-            errdefer t.deinit(e.gpa);
-            try load(e.gpa, e.diag, &t, source, .{ .header = format.header, .delimiter = format.delimiter, .pool = e.pool });
-        }
-        e.files.appendAssumeCapacity(.{ .item = item, .table = t });
-        e.note(since, "read {d} rows of {s}", .{ t.rows, x.path });
-        return e.viewOf(&e.files.items[e.files.items.len - 1].table);
-    }
-
-    /// Only the footer is read now, and each column once something needs it.
-    fn openParquet(e: *Engine, item: *const sql.From, open_file: OpenFile) Error!*const Table {
-        const since = e.start();
-        e.files.ensureUnusedCapacity(e.gpa, 1) catch |err| {
-            open_file.file.close(e.io);
-            return err;
-        };
-        const f = try parquet.File.open(e.gpa, open_file.source, item.file.path, e.diag);
-        errdefer f.close();
-        e.files.appendAssumeCapacity(.{ .item = item, .table = try f.makeTable(e.gpa), .parquet = f });
-        e.note(since, "opened {s} with {d} rows", .{ f.path, f.rows });
-        return e.viewOf(&e.files.items[e.files.items.len - 1].table);
-    }
-
-    fn emptyTable(e: *Engine, format: csv.Format) Error!Table {
-        const columns = try e.gpa.alloc(table.Column, format.names.len);
-        errdefer e.gpa.free(columns);
-        var done: usize = 0;
-        errdefer for (columns[0..done]) |c| e.gpa.free(c.name);
-        for (columns, format.names, format.types) |*c, name, t| {
-            c.* = .{ .name = try e.gpa.dupe(u8, name), .type = t };
-            done += 1;
-        }
-        return .{ .name = "", .columns = columns };
     }
 
     fn series(e: *Engine, given: @FieldType(sql.From, "series")) Error!*const Table {
@@ -472,7 +414,7 @@ pub const Engine = struct {
     }
 
     /// Gives the columns other types and names.
-    fn convert(e: *Engine, t: *const Table, types: []const Type, names: []const []const u8) Error!*const Table {
+    pub fn convert(e: *Engine, t: *const Table, types: []const Type, names: []const []const u8) Error!*const Table {
         const same = for (t.columns, types) |c, to| {
             if (!std.meta.eql(c.type, to)) break false;
         } else true;
@@ -695,7 +637,7 @@ pub const Engine = struct {
         return e.query(q, null, try e.blockOf(t));
     }
 
-    fn blockOf(e: *Engine, t: *const Table) Error!*Block {
+    pub fn blockOf(e: *Engine, t: *const Table) Error!*Block {
         const b = try e.arena.create(Block);
         b.* = .{ .e = e, .names = null };
         _ = try b.addRelation(.{ .name = "", .table = t, .kind = .inner });
@@ -912,6 +854,7 @@ pub const Engine = struct {
     fn open(e: *Engine, q: *const sql.Select, names: ?*const Names) Error!*Block {
         const b = try e.arena.create(Block);
         b.* = .{ .e = e, .names = names };
+        b.where = q.where;
         for (q.from) |item| try b.addFrom(item);
         if (q.from.len == 0) {
             // SELECT 1 has one row.
@@ -935,7 +878,7 @@ pub const Engine = struct {
     }
 
     /// A stored table as queries see it.
-    fn viewOf(e: *Engine, t: *Table) Error!*const Table {
+    pub fn viewOf(e: *Engine, t: *Table) Error!*const Table {
         const view = try e.arena.create(Table);
         view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
         for (view.columns, t.columns) |*c, *base| {
@@ -962,7 +905,7 @@ pub const Engine = struct {
         }
         if (base.parquet) |p| {
             const since = e.start();
-            try p.file.load(base, p.leaf, e.pool, e.diag);
+            if (p.files.len > 0) try files.loadColumn(e, base) else try p.file.load(base, p.leaf, e.pool, e.diag);
             e.note(since, "read {d} rows of the column {s} from {s}", .{ rows, base.name, p.file.path });
         }
         c.values = base.values;
@@ -1365,7 +1308,9 @@ pub fn hasAggregate(e: *const Expr) bool {
 }
 
 /// The relations of one FROM clause, and the expressions over them.
-const Block = struct {
+pub const Block = struct {
+    /// WHERE, for files that can leave out rows it would drop.
+    where: ?*const Expr = null,
     e: *Engine,
     names: ?*const Names,
     nodes: std.ArrayList(Node) = .empty,
@@ -1538,7 +1483,7 @@ const Block = struct {
         const e = b.e;
         switch (item.*) {
             .table => |t| _ = try b.addRelation(.{ .name = t.alias, .table = try e.rename(try e.lookup(t.name, b.names), t.columns), .kind = .inner }),
-            .file => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.readFile(item), x.columns), .kind = .inner }),
+            .file => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try files.read(e, item, b.where), x.columns), .kind = .inner }),
             .query => |q| _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.subquery(q.select, b.names), q.columns), .kind = .inner }),
             .values => |v| _ = try b.addRelation(.{ .name = v.alias, .table = try e.rename(try e.constants(v.rows), v.columns), .kind = .inner }),
             .series => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.series(x), x.columns), .kind = .inner }),
@@ -1557,10 +1502,15 @@ const Block = struct {
             .pivot => |x| _ = try b.addRelation(.{ .name = "", .table = try e.pivot(x, b.names), .kind = .inner }),
             .join => |j| {
                 const first = b.relations.items.len;
+                const near = j.kind == .positional or j.kind == .asof or j.kind == .asof_left;
+                // Which rows meet there depends on those that WHERE drops.
+                const where = b.where;
+                if (near) b.where = null;
+                defer b.where = where;
                 try b.addFrom(j.left);
                 const special = j.kind != .inner or j.using.len > 0 or j.natural;
                 if (special and j.right.* == .join) return b.fail("a join on the right side of an outer join, or one with USING, is not supported yet", .{});
-                if (j.kind == .positional or j.kind == .asof or j.kind == .asof_left) return b.nearJoin(j, first);
+                if (near) return b.nearJoin(j, first);
                 const outer = j.kind == .right or j.kind == .full;
                 if (outer and first > 0) return b.fail("a RIGHT or FULL JOIN must come first in FROM", .{});
                 try b.addFrom(j.right);
@@ -1762,7 +1712,7 @@ const Block = struct {
         return @intCast(b.nodes.items.len - 1);
     }
 
-    fn at(b: *const Block, index: NodeIndex) Node {
+    pub fn at(b: *const Block, index: NodeIndex) Node {
         return b.nodes.items[index];
     }
 
@@ -1774,7 +1724,7 @@ const Block = struct {
         return b.constantNode(.{ .kind = .boolean }, @intFromBool(v));
     }
 
-    fn columnNode(b: *Block, relation: usize, column: usize) Error!NodeIndex {
+    pub fn columnNode(b: *Block, relation: usize, column: usize) Error!NodeIndex {
         const r = &b.relations.items[relation];
         const c = &r.table.columns[column];
         try b.e.fetch(c, r.table.rows);
@@ -1788,7 +1738,7 @@ const Block = struct {
         });
     }
 
-    fn constantOf(b: *const Block, index: NodeIndex) ?i64 {
+    pub fn constantOf(b: *const Block, index: NodeIndex) ?i64 {
         return switch (b.at(index).op) {
             .constant => |v| v,
             else => null,
@@ -1830,7 +1780,7 @@ const Block = struct {
     // --- Expressions
 
     /// An expression whose result is a value.
-    fn value(b: *Block, e: *const Expr) Error!NodeIndex {
+    pub fn value(b: *Block, e: *const Expr) Error!NodeIndex {
         const node = try b.bind(e);
         const n = b.at(node);
         if (!n.isCondition() or n.op == .constant or n.op == .null) return node;
@@ -1847,7 +1797,7 @@ const Block = struct {
         return b.add(.{ .type = n.type, .op = .{ .truth = node }, .min = 0, .max = 1, .nullable = n.nullable, .can_fail = n.can_fail });
     }
 
-    fn nullNode(b: *Block, t: Type) Error!NodeIndex {
+    pub fn nullNode(b: *Block, t: Type) Error!NodeIndex {
         return b.add(.{ .type = t, .op = .null, .min = 0, .max = 0, .nullable = true, .strings = if (t.kind == .varchar) &no_strings else null });
     }
 
@@ -1980,7 +1930,7 @@ const Block = struct {
         return b.add(.{ .type = .{ .kind = .bigint }, .op = .{ .map = .{ .arg = set, .codes = codes } }, .min = 0, .max = std.mem.max(i32, codes) });
     }
 
-    fn textNode(b: *Block, text: []const u8) Error!NodeIndex {
+    pub fn textNode(b: *Block, text: []const u8) Error!NodeIndex {
         const strings = try b.e.arena.create(Strings);
         const items = try b.e.arena.alloc([]const u8, 1);
         items[0] = text;
@@ -2591,7 +2541,7 @@ const Block = struct {
         return b.fail("the unit of time '{s}' is not supported", .{text});
     }
 
-    fn cast(b: *Block, arg: NodeIndex, to: Type) Error!NodeIndex {
+    pub fn cast(b: *Block, arg: NodeIndex, to: Type) Error!NodeIndex {
         return b.castTo(arg, to, true);
     }
 
@@ -5149,7 +5099,7 @@ const Block = struct {
     }
 
     /// Runs the block and gives the values of some nodes as a table.
-    fn collect(b: *Block, nodes: []const NodeIndex, names: []const []const u8) Error!*const Table {
+    pub fn collect(b: *Block, nodes: []const NodeIndex, names: []const []const u8) Error!*const Table {
         const arena = b.e.arena;
         const infos = try arena.alloc(run.ColumnInfo, nodes.len);
         for (infos, nodes, names) |*info, node, name| info.* = .{ .name = name, .type = b.at(node).type, .strings = b.at(node).strings };

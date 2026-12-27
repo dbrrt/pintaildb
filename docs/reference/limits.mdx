@@ -20,9 +20,8 @@ Each of these gives an error.
 | Changing data | `RETURNING` with `ON CONFLICT DO UPDATE` or `MERGE`, foreign keys, savepoints, `ATTACH` inside of a transaction; renaming, dropping or changing columns of a table with `CHECK`; `MERGE` with several clauses, of which one changes a key |
 | Database files | `DEFAULT`, `CHECK`, `UNIQUE` and `PRIMARY KEY`, and views, macros, sequences and schemas. They work in memory |
 | Types | `TIMESTAMPTZ`, `TIME`, `INTERVAL` as a column, `FLOAT`, `HUGEINT`, `BLOB`, `DECIMAL` above 18 digits, lists and structs |
-| Files | Writing Parquet, JSON, options of `read_csv` other than `header`, `delim`, `sep` and `all_varchar`, several files at once |
+| Files | Arrow files, options of `read_json` other than `columns`, `filename`, `format`, `hive_partitioning` and `union_by_name`, quotes in CSV other than `"`, `OVERWRITE` for folders |
 | Columns of Parquet files | Lists, structs and maps, `TIME`, `BLOB`, `UUID`, `DECIMAL` above 18 digits, integers above 63 bits, times with nanoseconds that are not 0, and compression with Brotli. The other columns of such a file can be read |
-| Plans | `EXPLAIN` without `ANALYZE`, because the plan is made while the query runs |
 
 The columns that a query reads have to fit in memory, and so do its groups and join tables. Long texts in a database file are not compressed yet, and only one process can open it for writing. The parts of a name are not split at points inside of quotes, so the name of a new table cannot contain a point.
 
@@ -37,6 +36,11 @@ These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1
 | `1e3` in CSV for an integer column | An error | Reads 1000 |
 | `read_csv` of times, of dates such as `25/01/2024`, of timestamps with a time zone, of integers above 64 bits, and of numbers after a space | The column is text | Finds a type for them |
 | `read_csv` of lines with different numbers of fields, or with comments | An error | One text column, or skips the comments |
+| Objects and lists inside of a JSON file | Text in JSON | `STRUCT` and lists |
+| Times, `UUID`, timestamps with a time zone, and integers above 64 bits in JSON | Text | Finds a type for them |
+| `read_json` with a `format` that the file does not have | Reads the file as it is | An error |
+| `EXPLAIN` without `ANALYZE` | The parts of the query in the order in which they run, with no estimates, because the plan is made while the query runs | A plan with estimates |
+| `parquet_metadata` and `parquet_schema` | The most used columns | More columns |
 | `FLOAT` in a Parquet file | `DOUBLE`, with the same value | `FLOAT` |
 | A Parquet timestamp in UTC | `TIMESTAMP`, in UTC | `TIMESTAMPTZ`, shown in the time zone of the session |
 | `WITH RECURSIVE` that never ends, with a `LIMIT` that is not directly on its rows | Runs until memory is full | Can stop at the limit |

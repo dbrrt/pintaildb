@@ -1,10 +1,11 @@
 ---
 title: Command line
-description: Run SQL from a file or from an argument.
+description: Run SQL from a file, from an argument, or as you type.
 icon: terminal
 ---
 
 ```text
+scaupdb [options]
 scaupdb [options] <file.sql>
 scaupdb [options] -c "<sql>"
 ```
@@ -13,14 +14,29 @@ scaupdb [options] -c "<sql>"
 | --- | --- |
 | `-c "<sql>"` | Runs this text in place of a file |
 | `--database F` | Opens the [database file](/reference/tables#database-files) F, or makes it, and uses it for all names |
+| `--format X` | How results look: `csv`, `json`, `markdown` or `table`. `-csv`, `-json`, `-markdown` and `-table` are short for it |
+| `--shell` | Reads line by line with the commands below, also when the input is not a terminal |
 | `--threads N` | Threads for loading and for queries. The default is all |
 | `--repeat N` | Runs every `SELECT` N times and prints the last result |
 | `--profile` | Prints the steps of every `SELECT` to stderr, with their rows and milliseconds |
 | `--timer` | Prints the kind of each statement and its time in nanoseconds to stderr |
+| `--version`, `--help` | Prints the version, or all options |
 
-Statements are separated by `;` and run in order. Each `SELECT` prints CSV to stdout, starting with the column names. There is no interactive prompt.
+Statements are separated by `;` and run in order. Each `SELECT` prints CSV to stdout, starting with the column names. Without a file and `-c`, the program reads the statements from standard input: `echo "SELECT 42" | scaupdb`.
 
 At the first error, the program prints it to stderr and exits with 1. Results of earlier statements are still printed.
+
+## Type queries
+
+Started in a terminal without a file, `scaupdb` reads what you type, and runs it at the semicolon. Results are tables. An error does not end the session.
+
+| Command | What it does |
+| --- | --- |
+| `.tables` | Lists the tables and views |
+| `.schema [NAME]` | Prints the statements that make them |
+| `.format X` | Changes how results look |
+| `.read FILE` | Runs the statements of a file |
+| `.help`, `.quit` | Lists the commands, or leaves |
 
 ## Time a query
 

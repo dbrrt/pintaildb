@@ -1,0 +1,252 @@
+//! Results into files, and a whole database into a folder that can make it again.
+const std = @import("std");
+const sql = @import("sql.zig");
+const table = @import("table.zig");
+const plan = @import("plan.zig");
+const root = @import("root.zig");
+const write = @import("write.zig");
+const define = @import("define.zig");
+const Allocator = std.mem.Allocator;
+const Database = root.Database;
+const Table = table.Table;
+const Io = std.Io;
+
+/// COPY ... TO.
+pub fn copyTo(db: *Database, arena: Allocator, select: *const sql.Select, how: *const sql.Write) !void {
+    var e = try db.engine(arena);
+    const t = try e.select(select);
+    if (how.partition_by.len > 0) return partitions(db, &e, t, how);
+    try toFile(db, t, how, how.path);
+}
+
+fn toFile(db: *Database, t: *const Table, how: *const sql.Write, path: []const u8) !void {
+    write.file(db.allocator(), db.io, try db.workers(), t, how, path) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return db.diag.fail("cannot write {s}: {s}", .{ path, @errorName(e) }),
+    };
+}
+
+/// A folder for each value of some columns, such as year=2024/month=1.
+fn partitions(db: *Database, e: *plan.Engine, t: *const Table, how: *const sql.Write) !void {
+    const arena = e.arena;
+    const by = try arena.alloc(usize, how.partition_by.len);
+    for (by, how.partition_by) |*to, name| to.* = t.find(name) orelse return db.noColumn(arena, t, name);
+    var rest: std.ArrayList(table.Column) = .empty;
+    for (t.columns, 0..) |c, i| if (std.mem.indexOfScalar(usize, by, i) == null) try rest.append(arena, c);
+    if (rest.items.len == 0) return db.diag.fail("PARTITION_BY takes all columns, so there is nothing left for the files", .{});
+    const cwd = Io.Dir.cwd();
+    if (!how.overwrite) if (cwd.openDir(db.io, how.path, .{ .iterate = true })) |dir| {
+        defer dir.close(db.io);
+        var entries = dir.iterate();
+        const first = entries.next(db.io) catch |err| return db.diag.fail("cannot read {s}: {s}", .{ how.path, @errorName(err) });
+        if (first != null) return db.diag.fail("{s} is not empty. OVERWRITE_OR_IGNORE writes into it anyway", .{how.path});
+    } else |_| {};
+
+    var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+    var folder: Io.Writer.Allocating = .init(arena);
+    for (0..t.rows) |row| {
+        folder.clearRetainingCapacity();
+        for (by) |i| {
+            const c = &t.columns[i];
+            encoded(&folder.writer, c.name) catch return error.OutOfMemory;
+            folder.writer.writeByte('=') catch return error.OutOfMemory;
+            if (c.valid != null and !table.getBit(c.valid.?, row)) {
+                folder.writer.writeAll("__HIVE_DEFAULT_PARTITION__") catch return error.OutOfMemory;
+            } else {
+                var text: Io.Writer.Allocating = .init(arena);
+                defer text.deinit();
+                write.writePlain(&text.writer, c, row) catch return error.OutOfMemory;
+                encoded(&folder.writer, text.written()) catch return error.OutOfMemory;
+            }
+            folder.writer.writeByte('/') catch return error.OutOfMemory;
+        }
+        const found = try groups.getOrPut(arena, folder.written());
+        if (!found.found_existing) {
+            found.key_ptr.* = try arena.dupe(u8, folder.written());
+            found.value_ptr.* = .empty;
+        }
+        try found.value_ptr.append(arena, @intCast(row));
+    }
+    const left: Table = .{ .name = "", .columns = rest.items, .rows = t.rows };
+    for (groups.keys(), groups.values()) |name, rows| {
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, how.path, "/"), name });
+        cwd.createDirPath(db.io, path) catch |err| return db.diag.fail("cannot make the folder {s}: {s}", .{ path, @errorName(err) });
+        const file = try std.fmt.allocPrint(arena, "{s}data_0.{s}{s}", .{ path, @tagName(how.format), if (how.format != .parquet and how.compression == .gzip) ".gz" else "" });
+        try toFile(db, try e.rowsAt(&left, rows.items), how, file);
+    }
+}
+
+fn encoded(w: *Io.Writer, text: []const u8) Io.Writer.Error!void {
+    try std.Uri.Component.percentEncode(w, text, struct {
+        fn plain(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~';
+        }
+    }.plain);
+}
+
+/// A name as SQL reads it.
+fn writeName(w: *Io.Writer, name: []const u8) Io.Writer.Error!void {
+    const plain = for (name, 0..) |c, i| {
+        if (!(std.ascii.isLower(c) or c == '_' or (i > 0 and std.ascii.isDigit(c)))) break false;
+    } else name.len > 0 and !sql.isReserved(name);
+    if (plain) return w.writeAll(name);
+    try quoted(w, name, '"');
+}
+
+/// The name of a table, which can have a schema in front.
+fn writeTableName(w: *Io.Writer, name: []const u8) Io.Writer.Error!void {
+    var parts = std.mem.splitScalar(u8, name, '.');
+    try writeName(w, parts.first());
+    while (parts.next()) |part| {
+        try w.writeByte('.');
+        try writeName(w, part);
+    }
+}
+
+fn quoted(w: *Io.Writer, text: []const u8, quote: u8) Io.Writer.Error!void {
+    try w.writeByte(quote);
+    for (text) |c| {
+        if (c == quote) try w.writeByte(quote);
+        try w.writeByte(c);
+    }
+    try w.writeByte(quote);
+}
+
+fn writeNames(w: *Io.Writer, names: []const []const u8) Io.Writer.Error!void {
+    try w.writeByte('(');
+    for (names, 0..) |name, i| {
+        if (i > 0) try w.writeAll(", ");
+        try writeName(w, name);
+    }
+    try w.writeByte(')');
+}
+
+/// CREATE TABLE for a table that is there.
+pub fn writeTable(w: *Io.Writer, arena: Allocator, t: *const Table) !void {
+    try w.writeAll("CREATE TABLE ");
+    try writeTableName(w, t.name);
+    try w.writeAll(" (");
+    for (t.columns, 0..) |c, i| {
+        if (i > 0) try w.writeAll(", ");
+        try writeName(w, c.name);
+        try w.print(" {s}", .{try c.type.name(arena)});
+        if (t.rules.defaultOf(c.name)) |text| try w.print(" DEFAULT ({s})", .{text});
+        if (c.not_null) try w.writeAll(" NOT NULL");
+    }
+    for (t.rules.checks) |text| try w.print(", CHECK ({s})", .{text});
+    for (t.rules.keys) |k| {
+        try w.writeAll(if (k.primary) ", PRIMARY KEY " else ", UNIQUE ");
+        try writeNames(w, k.columns);
+    }
+    try w.writeAll(");\n");
+}
+
+fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!void {
+    switch (d.kind) {
+        .schema => {
+            try w.writeAll("CREATE SCHEMA ");
+            try writeName(w, d.name);
+        },
+        .sequence => {
+            const next = d.next orelse d.end;
+            const other = if (d.step > 0) @min(1, next) else @max(-1, next);
+            try w.writeAll("CREATE SEQUENCE ");
+            try writeName(w, d.name);
+            try w.print(" INCREMENT BY {d} MINVALUE {d} MAXVALUE {d} START {d}", .{ d.step, if (d.step > 0) other else d.end, if (d.step > 0) d.end else other, next });
+        },
+        .view => {
+            try w.writeAll("CREATE VIEW ");
+            try writeTableName(w, d.name);
+            if (d.names.len > 0) try writeNames(w, d.names);
+            try w.print(" AS {s}", .{d.text});
+        },
+        .macro, .table_macro => {
+            try w.writeAll("CREATE MACRO ");
+            try writeName(w, d.name);
+            try w.writeByte('(');
+            for (d.names, 0..) |name, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writeName(w, name);
+                if (d.defaults[i].len > 0) try w.print(" := {s}", .{d.defaults[i]});
+            }
+            try w.print(") AS {s}{s}", .{ if (d.kind == .table_macro) "TABLE " else "", d.text });
+        },
+        .prepared, .variable => return,
+    }
+    try w.writeAll(";\n");
+}
+
+/// What makes the current database again, without its rows.
+pub fn writeSchema(db: *Database, arena: Allocator, w: *Io.Writer) !void {
+    const kinds = [_]define.Kind{ .schema, .sequence, .macro, .table_macro, .view };
+    for (kinds) |kind| {
+        // Defaults of tables can use what comes before them, and views read tables.
+        if (kind == .view) for (db.tables.items) |*t| if (t.store == db.current and !t.temporary) try writeTable(w, arena, t);
+        if (db.current == null) for (db.definitions.list.items) |*d| if (d.kind == kind) try writeDefinition(w, d);
+    }
+}
+
+pub fn exportAll(db: *Database, arena: Allocator, path: []const u8, format: sql.Format) !void {
+    if (db.current == null) for (db.definitions.list.items) |d| if (d.kind == .sequence and d.next == null) return db.diag.fail("the sequence {s} has no more values, which cannot be written", .{d.name});
+    const cwd = Io.Dir.cwd();
+    cwd.createDirPath(db.io, path) catch |e| return db.diag.fail("cannot make the folder {s}: {s}", .{ path, @errorName(e) });
+    const folder = std.mem.trimEnd(u8, path, "/");
+    var schema: Io.Writer.Allocating = .init(arena);
+    try writeSchema(db, arena, &schema.writer);
+    var load: Io.Writer.Allocating = .init(arena);
+    const w = &load.writer;
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    for (db.tables.items) |*t| {
+        if (t.store != db.current or t.temporary) continue;
+        // Names of tables can have characters that names of files cannot.
+        const name = try std.ascii.allocLowerString(arena, t.name);
+        for (name) |*c| if (!std.ascii.isAlphanumeric(c.*) and c.* != '-') {
+            c.* = '_';
+        };
+        var free: []const u8 = name;
+        var again: usize = 1;
+        while (names.contains(free)) : (again += 1) free = try std.fmt.allocPrint(arena, "{s}_{d}", .{ name, again });
+        try names.put(arena, free, {});
+        const file = try std.fmt.allocPrint(arena, "{s}/{s}.{s}", .{ folder, free, @tagName(format) });
+        var e = try db.engine(arena);
+        const from = try arena.create(sql.From);
+        from.* = .{ .table = .{ .name = t.name, .alias = t.name, .columns = &.{} } };
+        if (t.store) |s| from.table.name = try std.fmt.allocPrint(arena, "{s}.{s}", .{ s.name, t.name });
+        const q = try arena.create(sql.Select);
+        q.* = .{ .items = &.{.{ .star = null }}, .from = try arena.dupe(*const sql.From, &.{from}) };
+        try toFile(db, try e.select(q), &.{ .path = file, .format = format }, file);
+        try w.writeAll("COPY ");
+        try writeTableName(w, t.name);
+        try w.writeAll(" FROM ");
+        try quoted(w, file, '\'');
+        try w.writeAll(if (format == .csv) " (FORMAT csv, HEADER, ALLOW_QUOTED_NULLS false);\n" else try std.fmt.allocPrint(arena, " (FORMAT {s});\n", .{@tagName(format)}));
+    }
+    for ([_][]const u8{ "schema.sql", "load.sql" }, [_][]const u8{ schema.written(), load.written() }) |name, text| {
+        const file = try std.fmt.allocPrint(arena, "{s}/{s}", .{ folder, name });
+        cwd.writeFile(db.io, .{ .sub_path = file, .data = text }) catch |e| return db.diag.fail("cannot write {s}: {s}", .{ file, @errorName(e) });
+    }
+}
+
+/// Runs the files of an export. They do all or nothing.
+pub fn importAll(db: *Database, arena: Allocator, path: []const u8) sql.Error!void {
+    const own = db.transaction == null;
+    if (own) try db.begin();
+    run(db, arena, path) catch |e| {
+        if (own) try db.rollback();
+        return e;
+    };
+    if (own) try db.commit();
+}
+
+fn run(db: *Database, arena: Allocator, path: []const u8) !void {
+    for ([_][]const u8{ "schema.sql", "load.sql" }) |name| {
+        const file = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, path, "/"), name });
+        const text = Io.Dir.cwd().readFileAlloc(db.io, file, arena, .limited(1 << 28)) catch |e|
+            return if (e == error.OutOfMemory) error.OutOfMemory else db.diag.fail("cannot read {s}: {s}", .{ file, @errorName(e) });
+        var p = try db.parser(arena, text);
+        while (try p.next()) |statement| switch (statement) {
+            .create_table, .define, .copy, .insert => _ = try db.run(arena, statement),
+            else => return db.diag.fail("{s} has a statement that does not belong there: {s}", .{ file, @tagName(statement) }),
+        };
+    }
+}

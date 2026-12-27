@@ -1,6 +1,7 @@
 //! Functions that are computed one row at a time, or once for each different string. The planner
 //! casts the arguments to the kinds that a function takes. If one of them is NULL, so is the result.
 const std = @import("std");
+const json = @import("json.zig");
 const regex = @import("regex.zig");
 const table = @import("table.zig");
 const unicode = @import("unicode.zig");
@@ -107,6 +108,21 @@ const I = Kind.int;
 const D = Kind.double;
 
 pub const list = [_]Function{
+    // JSON
+    .{ .name = "json_extract", .takes = &.{ T, I }, .gives = T, .run = jsonAt(jsonValue) },
+    .{ .name = "json_extract", .takes = &.{ T, T }, .gives = T, .run = jsonAt(jsonValue) },
+    .{ .name = "json_extract_path", .takes = &.{ T, T }, .gives = T, .run = jsonAt(jsonValue) },
+    .{ .name = "json_extract_string", .takes = &.{ T, I }, .gives = T, .run = jsonAt(jsonText) },
+    .{ .name = "json_extract_string", .takes = &.{ T, T }, .gives = T, .run = jsonAt(jsonText) },
+    .{ .name = "json_extract_path_text", .takes = &.{ T, T }, .gives = T, .run = jsonAt(jsonText) },
+    .{ .name = "json_value", .takes = &.{ T, T }, .gives = T, .run = jsonAt(jsonScalar) },
+    .{ .name = "json_exists", .takes = &.{ T, T }, .gives = .boolean, .run = jsonExists },
+    .{ .name = "json_type", .takes = &.{T}, .gives = T, .run = jsonAt(jsonType) },
+    .{ .name = "json_type", .takes = &.{ T, T }, .gives = T, .run = jsonAt(jsonType) },
+    .{ .name = "json_array_length", .takes = &.{T}, .gives = I, .run = jsonAt(jsonLength) },
+    .{ .name = "json_array_length", .takes = &.{ T, T }, .gives = I, .run = jsonAt(jsonLength) },
+    .{ .name = "json_valid", .takes = &.{T}, .gives = .boolean, .run = jsonValid },
+    .{ .name = "json", .takes = &.{T}, .gives = T, .run = jsonAt(jsonValue) },
     // Text
     .{ .name = "like_escape", .takes = &.{ T, T, T }, .gives = .boolean, .run = likeEscape },
     .{ .name = "like", .takes = &.{ T, T }, .gives = .boolean, .run = likePlain },
@@ -1262,4 +1278,64 @@ test glob {
 test like {
     try std.testing.expect(like("a_b", "a$_b", '$') and !like("axb", "a$_b", '$') and like("50%", "%$%", '$') and like("ü", "_", null));
     try std.testing.expect(!like("a", "a$", '$') and like("", "%", null) and !like("", "_", null));
+}
+
+/// What `then` makes of the value, or of the part that the second argument means.
+fn jsonAt(comptime then: fn (*Context, []const u8) Error!Value) fn (*Context, []const Value) Error!Value {
+    return struct {
+        fn run(c: *Context, a: []const Value) Error!Value {
+            const found = try jsonPart(c, a) orelse return .null;
+            return then(c, found);
+        }
+    }.run;
+}
+
+fn jsonPart(c: *Context, a: []const Value) Error!?[]const u8 {
+    const value = json.only(a[0].text) catch return c.refuse("the text is not valid JSON");
+    if (a.len == 1) return value;
+    if (a[1] == .int) return json.element(value, a[1].int);
+    return json.find(c.arena, value, a[1].text) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadPath => c.refuse("the path has a mistake. Examples are '$.name', '$.list[0]' and '/name/0'"),
+        error.Several => c.refuse("paths with * give a list, which is not supported yet"),
+    };
+}
+
+fn jsonValue(c: *Context, v: []const u8) Error!Value {
+    return .{ .text = try json.compact(c.arena, v) };
+}
+
+fn jsonText(c: *Context, v: []const u8) Error!Value {
+    return .{ .text = try json.plain(c.arena, v) orelse return .null };
+}
+
+fn jsonScalar(c: *Context, v: []const u8) Error!Value {
+    return switch (json.kindOf(v)) {
+        .object, .array => .null,
+        else => jsonText(c, v),
+    };
+}
+
+fn jsonType(_: *Context, v: []const u8) Error!Value {
+    return .{ .text = switch (json.kindOf(v)) {
+        .object => "OBJECT",
+        .array => "ARRAY",
+        .text => "VARCHAR",
+        .boolean => "BOOLEAN",
+        .null => "NULL",
+        .double => "DOUBLE",
+        .int => if (v[0] == '-') (if (std.fmt.parseInt(i64, v, 10)) |_| "BIGINT" else |_| "DOUBLE") else if (std.fmt.parseInt(u64, v, 10)) |_| "UBIGINT" else |_| "DOUBLE",
+    } };
+}
+
+fn jsonLength(_: *Context, v: []const u8) Error!Value {
+    return .{ .int = @intCast(json.count(v)) };
+}
+
+fn jsonExists(c: *Context, a: []const Value) Error!Value {
+    return .{ .int = @intFromBool(try jsonPart(c, a) != null) };
+}
+
+fn jsonValid(_: *Context, a: []const Value) Error!Value {
+    return .{ .int = @intFromBool(if (json.only(a[0].text)) |_| true else |_| false) };
 }
