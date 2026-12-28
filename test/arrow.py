@@ -20,6 +20,8 @@ KINDS = {
     "text": pa.string(), "long": pa.large_string(), "view": pa.string_view(), "bytes": pa.binary(), "bytes_view": pa.binary_view(), "nothing": pa.null(),
     "words": pa.dictionary(pa.int8(), pa.string()), "numbers": pa.dictionary(pa.int32(), pa.int64()),
 }
+# What lists, structs and maps have inside. Not all of KINDS, since a value inside of a list has fewer ways to be printed.
+INSIDE = [k for k in KINDS if k not in ("bytes", "bytes_view", "view", "clock32", "day64")]
 START = datetime.datetime(1970, 1, 1)
 
 
@@ -53,6 +55,76 @@ def value(r, kind, few):
     return text.encode() if kind.startswith("bytes") else text
 
 
+def nested(r, depth=0):
+    """A type with others inside, as (what, inner). The leaves are names of KINDS."""
+    if depth == 3 or (depth > 0 and r.random() < 0.6):
+        return r.choice(INSIDE)
+    what = r.choice(["list", "large", "fixed", "struct", "map"])
+    if what == "struct":
+        return what, [nested(r, depth + 1) for _ in range(r.randrange(1, 4))]
+    if what == "map":
+        return what, [r.choice(["text", "i32", "day"]), nested(r, depth + 1)]
+    return what, [nested(r, depth + 1)]
+
+
+def arrow_type(t):
+    if isinstance(t, str):
+        return KINDS[t]
+    what, inner = t[0], [arrow_type(x) for x in t[1]]
+    if what == "struct":
+        return pa.struct([(f"f{i}", x) for i, x in enumerate(inner)])
+    return pa.map_(*inner) if what == "map" else {"list": pa.list_, "large": pa.large_list, "fixed": lambda x: pa.list_(x, 2)}[what](inner[0])
+
+
+def inner_value(r, t, nulls):
+    if t == "nothing" or r.random() < nulls:
+        return None
+    if isinstance(t, str):
+        return value(r, t, r.random() < 0.5)
+    what, inner = t
+    if what == "struct":
+        return {f"f{i}": inner_value(r, x, nulls) for i, x in enumerate(inner)}
+    n = 2 if what == "fixed" else r.choice([0, 1, 2, 5])
+    if what == "map":
+        keys = {value(r, inner[0], False): None for _ in range(n)}
+        return [(k, inner_value(r, inner[1], nulls)) for k in keys]
+    return [inner_value(r, inner[0], nulls) for _ in range(n)]
+
+
+def stored(t):
+    """The type that a copy has."""
+    if pa.types.is_struct(t):
+        return pa.struct([(f.name, stored(f.type)) for f in t])
+    if pa.types.is_map(t):
+        return pa.map_(stored(t.key_type), stored(t.item_type))
+    if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
+        return pa.list_(stored(t.value_type))
+    if pa.types.is_dictionary(t):
+        t = t.value_type
+    if pa.types.is_timestamp(t):
+        return pa.timestamp("us", t.tz)
+    same = {pa.date64(): pa.date32(), pa.time32("ms"): pa.time64("us"), pa.large_string(): pa.string(), pa.string_view(): pa.string(), pa.binary_view(): pa.binary()}
+    return same.get(t, t)
+
+
+def printed_as(v, t, inside=False):
+    """How SQL writes a value, or None if that is not worth to repeat here."""
+    if v is None:
+        return "NULL"
+    if pa.types.is_struct(t):
+        parts = [printed_as(v[f.name], f.type, True) for f in t]
+        return None if None in parts else "{" + ", ".join(f"'{f.name}': {p}" for f, p in zip(t, parts)) + "}"
+    if pa.types.is_map(t):
+        parts = [(printed_as(k, t.key_type, True), printed_as(x, t.item_type, True)) for k, x in v]
+        return None if any(None in p for p in parts) else "{" + ", ".join(f"{k}={x}" for k, x in parts) + "}"
+    if pa.types.is_nested(t):
+        parts = [printed_as(x, t.value_type, True) for x in v]
+        return None if None in parts else "[" + ", ".join(parts) + "]"
+    if isinstance(v, bool):
+        return str(v).lower()
+    return str(v) if isinstance(v, int) else None
+
+
 def make(r, path):
     """A file, and how it was written."""
     rows = r.choice([0, 1, 7, 64, 1000, 5000, 20000])
@@ -64,6 +136,10 @@ def make(r, path):
         while len(values) < rows:
             values += [None if kind == "nothing" or r.random() < nulls else value(r, kind, few)] * run
         columns[kind] = pa.array(values[:rows], KINDS[kind])
+    for i in range(r.choice([0, 1, 1, 2])):
+        t, nulls, count = nested(r), r.choice([0, 0.1, 0.5]), min(rows, 3000)
+        some = [inner_value(r, t, nulls) for _ in range(count)]
+        columns[f"n{i}"] = pa.array([some[k % count] for k in range(rows)], arrow_type(t))
     table = pa.table(columns)
     how = dict(stream=r.random() < 0.4, compression=r.choice([None, "lz4", "zstd"]), size=r.choice([500, 3000, 100000]))
     options = ipc.IpcWriteOptions(compression=how["compression"])
@@ -73,8 +149,18 @@ def make(r, path):
         return back.read_all(), how
 
 
+def bare(v):
+    if isinstance(v, dict):
+        return {k: bare(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [bare(x) for x in v]
+    return v.replace(tzinfo=None) if isinstance(v, datetime.datetime) else v
+
+
 def plain(column):
     values = column.to_pylist()
+    if pa.types.is_nested(column.type):
+        return [bare(v) for v in values]
     return [None if v is None else v.replace(tzinfo=None) if isinstance(v, datetime.datetime) else v for v in values]
 
 
@@ -117,6 +203,15 @@ def check(seed, binary, folder):
             row = next(k for k, (a, b) in enumerate(zip(got, wanted)) if a != b)
             return f"{about}\n    {name}, row {row} of the copy: {got[row]!r}, not {wanted[row]!r}"
         kind = table.schema.field(i).type
+        if pa.types.is_nested(kind):
+            # A field that has only NULL is an integer in the copy.
+            if "null" not in str(kind) and copied.schema.field(i).type != stored(kind):
+                return f"{about}\n    {name} became {copied.schema.field(i).type}, not {stored(kind)}"
+            for row, like in enumerate(table[i].to_pylist()):
+                text = "" if like is None else printed_as(like, kind)
+                if len(table.column_names) > 1 and text is not None and printed[row][i] != text:
+                    return f"{about}\n    {name}, row {row} of the CSV: {printed[row][i]!r}, not {text!r}"
+            continue
         same = {pa.date64(): pa.date32(), pa.time32("ms"): pa.time64("us"), pa.null(): pa.int32(), pa.large_string(): pa.string(), pa.string_view(): pa.string(), pa.binary_view(): pa.binary()}
         kind = kind.value_type if pa.types.is_dictionary(kind) else same.get(kind, kind)
         if pa.types.is_timestamp(kind):

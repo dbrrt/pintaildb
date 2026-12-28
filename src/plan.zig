@@ -271,8 +271,9 @@ pub const Engine = struct {
             .duckdb_tables => &.{ "database_name", "schema_name", "table_name", "temporary", "has_primary_key", "estimated_size", "column_count" },
             .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
             .views => &.{ "view_name", "sql" },
-            .parquet_schema, .parquet_metadata => &.{},
+            .parquet_schema, .parquet_metadata, .read_text, .read_blob, .sniff_csv => &.{},
         };
+        if (what.file) |f| return if (what.what == .sniff_csv) files.sniff(e, f) else files.contents(e, f, what.what == .read_text);
         if (what.what == .parquet_schema or what.what == .parquet_metadata) return files.describe(e, what.what == .parquet_schema, what.name);
         const only = if (what.what == .table_info) e.catalog.find(what.name) orelse return e.diag.fail("there is no table {s}", .{what.name}) else null;
         for (e.catalog.tables, 0..) |*t, i| {
@@ -298,7 +299,7 @@ pub const Engine = struct {
                     else
                         try arena.dupe([]const u8, &.{ try print(arena, "{d}", .{k}), c.name, kind, if (c.not_null) "true" else "false", default, if (key) "true" else "false" }));
                 },
-                .views, .parquet_schema, .parquet_metadata => {},
+                .views, .parquet_schema, .parquet_metadata, .read_text, .read_blob, .sniff_csv => {},
             }
         }
         if (e.definitions) |d| for (d.list.items) |x| if (x.kind == .view) switch (what.what) {
@@ -3807,6 +3808,10 @@ pub const Block = struct {
             const f = &functions.list[i];
             const fits = for (nodes, args, f.takes) |*node, arg, kind| {
                 node.* = try b.value(arg);
+                if (kind == .text and std.ascii.startsWithIgnoreCase(name, "json")) node.* = switch (b.at(node.*).type.form) {
+                    .list, .record, .map => try b.runFunction(&functions.as_json, &.{node.*}),
+                    else => node.*,
+                };
                 const n = b.at(node.*);
                 if (n.op == .null) continue;
                 const k = n.type.kind;

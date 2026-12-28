@@ -114,6 +114,9 @@ pub fn isGzip(path: []const u8) bool {
 pub const Read = struct {
     header: ?bool = null,
     delimiter: ?u8 = null,
+    /// `csv.no_quote` for none.
+    quote: ?u8 = null,
+    escape: ?u8 = null,
     all_varchar: bool = false,
     /// Lines before the first one that counts.
     skip: usize = 0,
@@ -133,6 +136,7 @@ pub const Read = struct {
     filename: ?[]const u8 = null,
     /// Whether folders such as year=2024 are columns.
     hive: ?bool = null,
+    json: @import("shape.zig").Options = .{},
 };
 
 /// How to write a file.
@@ -141,6 +145,10 @@ pub const Write = struct {
     format: Format,
     header: bool = true,
     delimiter: u8 = ',',
+    quote: u8 = '"',
+    escape: u8 = '"',
+    /// Columns whose texts always have quotes. "*" stands for all of them.
+    force_quote: []const []const u8 = &.{},
     null_text: []const u8 = "",
     /// JSON as one array, and not as lines.
     array: bool = false,
@@ -148,6 +156,8 @@ pub const Write = struct {
     /// A folder for each value of these columns.
     partition_by: []const []const u8 = &.{},
     overwrite: bool = false,
+    /// Whether to first delete all files in the folder.
+    clear: bool = false,
     group_rows: usize = 122_880,
 
     pub const Compression = enum { uncompressed, none, snappy, gzip, zstd, lz4, lz4_raw };
@@ -362,8 +372,12 @@ pub const Select = struct {
 pub const IfExists = enum { fail, keep, replace };
 pub const ColumnDef = struct { name: []const u8, type: table.Type, not_null: bool = false };
 pub const System = struct {
-    what: enum { tables, columns, duckdb_tables, table_info, views, parquet_schema, parquet_metadata },
+    what: What,
     name: []const u8 = "",
+    /// What the last three read.
+    file: ?*const From = null,
+
+    pub const What = enum { tables, columns, duckdb_tables, table_info, views, parquet_schema, parquet_metadata, read_text, read_blob, sniff_csv };
 };
 
 pub const Insert = struct {
@@ -1436,7 +1450,7 @@ pub const Parser = struct {
             .table_info => &.{ .{ "cid", int }, .{ "name", null }, .{ "type", null }, .{ "notnull", truth_ }, .{ "dflt_value", null }, .{ "pk", truth_ } },
             .views => &.{ .{ "view_name", null }, .{ "sql", null } },
             // These have their types already.
-            .parquet_schema, .parquet_metadata => &.{},
+            .parquet_schema, .parquet_metadata, .read_text, .read_blob, .sniff_csv => &.{},
         };
         const items = try p.arena.alloc(SelectItem, columns.len);
         for (items, columns) |*item, c| {
@@ -1653,7 +1667,8 @@ pub const Parser = struct {
                 how.null_text = if (read.nulls.len == 1) read.nulls[0] else if (to) return p.diag.failAt(at_, "one text for NULL is needed", .{}) else "";
                 only_csv = at_;
             } else if (is(option, "quote") or is(option, "escape")) {
-                if (try p.byteOption(value, at_) != '"') return p.diag.failAt(at_, "{s} is not supported yet, except for \"", .{option});
+                const c = try p.quoteOption(value, at_);
+                if (is(option, "quote")) read.quote = c else read.escape = c;
                 only_csv = at_;
             } else if (!to and is(option, "allow_quoted_nulls")) {
                 read.quoted_nulls = try p.truthOption(value, at_);
@@ -1672,8 +1687,11 @@ pub const Parser = struct {
             } else if (to and is(option, "partition_by")) {
                 how.partition_by = try p.listOption(value, at_);
             } else if (to and is(option, "overwrite")) {
-                // It would delete everything that is in the folder.
-                if (try p.truthOption(value, at_)) return p.diag.failAt(at_, "OVERWRITE is not supported. OVERWRITE_OR_IGNORE replaces files of the same name, and keeps all others", .{});
+                how.clear = try p.truthOption(value, at_);
+            } else if (to and is(option, "force_quote")) {
+                how.force_quote = try p.listOption(value, at_);
+                if (how.force_quote.len == 0) return p.diag.failAt(at_, "{s} needs columns", .{option});
+                only_csv = at_;
             } else if (to and is(option, "overwrite_or_ignore")) {
                 how.overwrite = try p.truthOption(value, at_);
             } else if (to and is(option, "row_group_size")) {
@@ -1686,6 +1704,9 @@ pub const Parser = struct {
             }
         };
         if (how.format != .csv) if (only_csv) |at_| return p.diag.failAt(at_, "{s} is for CSV files", .{at_});
+        if (read.quote) |c| how.quote = c;
+        if (read.escape) |c| how.escape = c;
+        if (how.clear and how.overwrite) return p.diag.fail("only one of OVERWRITE and OVERWRITE_OR_IGNORE can be there", .{});
         if (how.array and how.format != .json) return p.diag.fail("ARRAY is for JSON files", .{});
         if (to) {
             if (how.compression) |c| switch (c) {
@@ -1707,18 +1728,25 @@ pub const Parser = struct {
     }
 
     /// The value of an option for a file.
-    const Option = union(enum) { text: []const u8, truth: bool, number: usize, list: []const []const u8, pairs: []const [2][]const u8 };
+    const Option = union(enum) { text: []const u8, truth: bool, number: usize, negative: usize, fraction: f64, list: []const []const u8, pairs: []const [2][]const u8 };
 
     fn optionValue(p: *Parser) Error!Option {
         if (p.token.tag == .string) return .{ .text = try p.string() };
-        if (p.token.tag == .number) return .{ .number = try p.unsigned() };
+        if (p.token.tag == .number) {
+            const text = p.token.text;
+            if (std.mem.indexOfScalar(u8, text, '.') == null) return .{ .number = try p.unsigned() };
+            try p.advance();
+            return .{ .fraction = std.fmt.parseFloat(f64, text) catch return p.diag.failAt(text, "{s} is no number", .{text}) };
+        }
+        if (try p.accept("-")) return .{ .negative = try p.unsigned() };
         if (try p.accept("true")) return .{ .truth = true };
         if (try p.accept("false")) return .{ .truth = false };
+        if (try p.accept("*")) return .{ .text = "*" };
         const round = try p.accept("(");
         if (round or try p.accept("[")) {
             var list: std.ArrayList([]const u8) = .empty;
             while (!p.at("]") and !p.at(")")) {
-                try list.append(p.arena, if (p.token.tag == .string) try p.string() else try p.identifier());
+                try list.append(p.arena, if (p.token.tag == .string) try p.string() else if (try p.accept("*")) "*" else try p.identifier());
                 if (!try p.accept(",")) break;
             }
             if (round) try p.expect(")") else try p.expect("]");
@@ -1758,6 +1786,11 @@ pub const Parser = struct {
         const text = try p.textOption(o, at_);
         if (std.mem.eql(u8, text, "\\t")) return '\t';
         return if (text.len == 1) text[0] else p.diag.failAt(at_, "{s} must be one byte", .{at_});
+    }
+
+    /// One byte, or nothing if there are no quotes.
+    fn quoteOption(p: *Parser, o: Option, at_: []const u8) Error!u8 {
+        return if (o == .text and o.text.len == 0) @import("csv.zig").no_quote else p.byteOption(o, at_);
     }
 
     fn listOption(p: *Parser, o: Option, at_: []const u8) Error![]const []const u8 {
@@ -2799,10 +2832,11 @@ pub const Parser = struct {
             const name = try p.identifier();
             const is = std.ascii.eqlIgnoreCase;
             if (p.at("(")) for ([_]struct { []const u8, Format }{
-                .{ "read_csv", .csv },     .{ "read_csv_auto", .csv },   .{ "read_parquet", .parquet }, .{ "parquet_scan", .parquet },
-                .{ "read_json", .json },   .{ "read_json_auto", .json }, .{ "read_ndjson", .json },     .{ "read_ndjson_auto", .json },
-                .{ "read_arrow", .arrow },
+                .{ "read_csv", .csv },     .{ "read_csv_auto", .csv },      .{ "read_parquet", .parquet },     .{ "parquet_scan", .parquet },
+                .{ "read_json", .json },   .{ "read_json_auto", .json },    .{ "read_ndjson", .json },         .{ "read_ndjson_auto", .json },
+                .{ "read_arrow", .arrow }, .{ "read_json_objects", .json }, .{ "read_ndjson_objects", .json },
             }) |x| if (is(name, x[0])) return p.readFiles(name, x[1], item);
+            if (p.at("(")) for ([_]System.What{ .read_text, .read_blob, .sniff_csv }) |what| if (is(name, @tagName(what))) return p.aboutFiles(name, what, item);
             if (p.at("(") and is(name, "unnest")) {
                 try p.expect("(");
                 const q = try p.arena.create(Select);
@@ -2869,12 +2903,28 @@ pub const Parser = struct {
         return false;
     }
 
+    /// read_text('path'), read_blob('path'), and sniff_csv('path') with the options of read_csv
+    fn aboutFiles(p: *Parser, name: []const u8, what: System.What, item: *From) Error!*const From {
+        const files = try p.arena.create(From);
+        if (what == .sniff_csv) _ = try p.readFiles(name, .csv, files) else {
+            try p.expect("(");
+            const paths = try p.listOption(try p.optionValue(), name);
+            try p.expect(")");
+            files.* = .{ .file = .{ .paths = paths, .format = .csv, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
+        }
+        item.* = (try p.systemTable(.{ .what = what, .file = files }, files.file.alias)).*;
+        item.query.columns = files.file.columns;
+        return item;
+    }
+
     /// read_csv('path', header = true, delim = ';'), and the same for other formats
     fn readFiles(p: *Parser, name: []const u8, format: Format, item: *From) Error!*const From {
         try p.expect("(");
         const paths = try p.listOption(try p.optionValue(), name);
         if (paths.len == 0) return p.diag.failAt(name, "{s} needs at least one file", .{name});
         var read: Read = .{};
+        if (std.ascii.startsWithIgnoreCase(name, "read_ndjson")) read.json.layout = .lines;
+        if (std.ascii.endsWithIgnoreCase(name, "_objects")) read.json.max_depth = 0;
         while (try p.accept(",")) {
             const at_ = p.token.text;
             // NULL is one too, and a word that names cannot be.
@@ -2892,17 +2942,17 @@ pub const Parser = struct {
                 read.filename = if (value == .text) value.text else if (try p.truthOption(value, at_)) "filename" else null;
             } else if (is(option, "hive_partitioning")) {
                 read.hive = try p.truthOption(value, at_);
-            } else if (format == .json and is(option, "format")) {
-                // Whatever it is, the file shows it.
-                const kind = try p.textOption(value, at_);
-                if (!is(kind, "auto") and !is(kind, "array") and !is(kind, "newline_delimited") and !is(kind, "unstructured")) return p.diag.failAt(at_, "the format {s} is not supported yet", .{kind});
             } else if ((format == .csv or format == .json) and is(option, "columns")) {
                 read.columns = try p.typesOption(value, at_, true);
                 if (read.columns.len == 0) return p.diag.failAt(at_, "there have to be some columns", .{});
             } else if (format == .parquet and is(option, "binary_as_string")) {
                 _ = try p.truthOption(value, at_);
             } else if (format != .csv) {
-                return p.diag.failAt(at_, "{s} does not support {s} yet", .{ name, option });
+                const known = if (format == .json) read.json.set(p.arena, option, value) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Bad => return p.diag.failAt(at_, "{s} cannot have this value", .{option}),
+                } else null;
+                if (known == null) return p.diag.failAt(at_, "{s} does not support {s} yet", .{ name, option });
             } else if (is(option, "header")) {
                 read.header = try p.truthOption(value, at_);
             } else if (is(option, "all_varchar")) {
@@ -2920,7 +2970,8 @@ pub const Parser = struct {
             } else if (is(option, "types") or is(option, "dtypes") or is(option, "column_types")) {
                 read.types = try p.typesOption(value, at_, false);
             } else if (is(option, "quote") or is(option, "escape")) {
-                if (try p.byteOption(value, at_) != '"') return p.diag.failAt(at_, "{s} is not supported yet, except for \"", .{option});
+                const c = try p.quoteOption(value, at_);
+                if (is(option, "quote")) read.quote = c else read.escape = c;
             } else if (is(option, "compression")) {
                 // The file shows it.
                 const kind = try p.textOption(value, at_);

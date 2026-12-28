@@ -4,6 +4,9 @@ const std = @import("std");
 const sql = @import("sql.zig");
 const csv = @import("csv.zig");
 const json = @import("json.zig");
+const shape = @import("shape.zig");
+const boxed = @import("boxed.zig");
+const lists = @import("list.zig");
 const plan = @import("plan.zig");
 const table = @import("table.zig");
 const storage = @import("store.zig");
@@ -114,35 +117,33 @@ pub fn gunzip(gpa: Allocator, data: []const u8) error{ OutOfMemory, Damaged }![]
 pub fn expand(arena: Allocator, io: Io, diag: *sql.Diagnostic, patterns: []const []const u8) Error![]const []const u8 {
     var found: std.ArrayList([]const u8) = .empty;
     for (patterns) |pattern| {
-        if (std.mem.indexOfAny(u8, pattern, "*?[") == null) {
-            try found.append(arena, pattern);
-            continue;
-        }
         const first = found.items.len;
-        const cwd = Io.Dir.cwd();
-        if (cwd.access(io, pattern, .{})) {
-            try found.append(arena, pattern);
-            continue;
-        } else |_| {}
-        const absolute = std.mem.startsWith(u8, pattern, "/");
-        var search: Search = .{ .arena = arena, .io = io, .found = &found };
-        try search.below(if (absolute) "/" else "", std.mem.trimStart(u8, pattern, "/"), 0);
+        try expandOne(arena, io, pattern, &found);
         if (found.items.len == first) return diag.fail("no files match {s}", .{pattern});
-        std.mem.sort([]const u8, found.items[first..], {}, struct {
-            fn before(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.before);
-        // `**` can find a file in several ways.
-        var kept = first;
-        for (found.items[first..]) |path| {
-            if (kept > first and std.mem.eql(u8, found.items[kept - 1], path)) continue;
-            found.items[kept] = path;
-            kept += 1;
-        }
-        found.shrinkRetainingCapacity(kept);
     }
     return found.items;
+}
+
+fn expandOne(arena: Allocator, io: Io, pattern: []const u8, found: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (std.mem.indexOfAny(u8, pattern, "*?[") == null) return found.append(arena, pattern);
+    const first = found.items.len;
+    if (Io.Dir.cwd().access(io, pattern, .{})) return found.append(arena, pattern) else |_| {}
+    const absolute = std.mem.startsWith(u8, pattern, "/");
+    var search: Search = .{ .arena = arena, .io = io, .found = found };
+    try search.below(if (absolute) "/" else "", std.mem.trimStart(u8, pattern, "/"), 0);
+    std.mem.sort([]const u8, found.items[first..], {}, struct {
+        fn before(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.before);
+    // `**` can find a file in several ways.
+    var kept = first;
+    for (found.items[first..]) |path| {
+        if (kept > first and std.mem.eql(u8, found.items[kept - 1], path)) continue;
+        found.items[kept] = path;
+        kept += 1;
+    }
+    found.shrinkRetainingCapacity(kept);
 }
 
 const Search = struct {
@@ -401,9 +402,10 @@ fn readCsv(e: *Engine, paths: []const []const u8, extras: []const Extra, wanted:
         const since = e.start();
         const text = only orelse try openText(e, path, wanted);
         defer if (only == null) text.close(e.gpa, e.io);
-        const options: csv.Options = .{ .header = format.header, .delimiter = format.delimiter, .nulls = wanted.nulls, .quoted_nulls = wanted.quoted_nulls, .pool = e.pool };
-        const direct = format.names.len == schema.names.items.len and extras.len == 0 and for (format.names, schema.names.items) |a, b| {
-            if (!same(a, b)) break false;
+        const options: csv.Options = .{ .header = format.header, .dialect = format.dialect, .nulls = wanted.nulls, .quoted_nulls = wanted.quoted_nulls, .pool = e.pool };
+        const direct = format.names.len == schema.names.items.len and extras.len == 0 and for (format.names, schema.names.items, schema.types.items) |a, b, t| {
+            // The loader does not know how to read some types, so their texts are cast.
+            if (!same(a, b) or t.isBoxed() or t.isZoned()) break false;
         } else true;
         const before = result.rows;
         if (direct) {
@@ -412,7 +414,8 @@ fn readCsv(e: *Engine, paths: []const []const u8, extras: []const Extra, wanted:
             const types = try arena.alloc(Type, format.names.len);
             for (types, format.names) |*t, name| t.* = of: {
                 for (extras) |x| if (same(x.name, name)) break :of .{ .kind = .varchar };
-                break :of if (schema.find(name)) |at| schema.types.items[at] else .{ .kind = .varchar };
+                const to = if (schema.find(name)) |at| schema.types.items[at] else break :of .{ .kind = .varchar };
+                break :of if (to.isBoxed() or to.isZoned()) .{ .kind = .varchar } else to;
             };
             var own = try emptyTable(e.gpa, format.names, types);
             defer own.deinit(e.gpa);
@@ -427,46 +430,114 @@ fn readCsv(e: *Engine, paths: []const []const u8, extras: []const Extra, wanted:
 fn readJson(e: *Engine, paths: []const []const u8, extras: []const Extra, wanted: *const sql.Read) Error!Table {
     const arena = e.arena;
     const since = e.start();
-    var all: json.Collector = .{ .arena = arena };
+    const o = &wanted.json;
+    if (!o.detects and wanted.columns.len == 0) return e.diag.fail("auto_detect = false needs columns", .{});
+    var all: json.Collector = .{ .arena = arena, .layout = o.layout, .lenient = o.lenient };
+    const texts = try arena.alloc([]const u8, paths.len);
     const ends = try arena.alloc(usize, paths.len);
-    for (paths, ends) |path, *end| {
+    for (paths, texts, ends) |path, *text, *end| {
         const from = try Text.open(e.gpa, e.io, e.diag, path);
         defer from.close(e.gpa, e.io);
-        const text = try arena.alloc(u8, from.source.size());
-        from.source.read(0, text) catch return e.diag.fail("{s} could not be read to its end", .{path});
-        all.add(text) catch |err| switch (err) {
+        const whole = try arena.alloc(u8, from.source.size());
+        from.source.read(0, whole) catch return e.diag.fail("{s} could not be read to its end", .{path});
+        all.add(whole) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged => return e.diag.fail("line {d} of {s}: {s}", .{ 1 + std.mem.count(u8, text[0..all.at], "\n"), path, all.problem }),
+            error.Damaged => return e.diag.fail("line {d} of {s}: {s}", .{ 1 + std.mem.count(u8, whole[0..all.at], "\n"), path, all.problem }),
         };
+        text.* = whole;
         end.* = all.records.items.len;
     }
-    const rows = all.records.items.len;
+    const records = all.records.items;
+    const rows = records.len;
     if (rows > std.math.maxInt(u32) - 1) return e.diag.fail("the files have more than 4 billion rows, which is not supported yet", .{});
-    if (wanted.columns.len > 0 and all.others) return e.diag.fail("columns are only for files whose rows are objects", .{});
-    // Where the wanted columns are. Names have to be the same here, with their case.
-    const places = try arena.alloc(usize, wanted.columns.len);
-    for (places, wanted.columns) |*place, c| place.* = all.by_name.get(c.name) orelse new: {
-        try all.names.append(arena, c.name);
-        try all.cells.append(arena, .empty);
-        break :new all.names.items.len - 1;
-    };
-    try all.finish();
 
+    // The names in the files, which can differ from those of the columns.
+    var keys: []const []const u8 = &.{};
+    var forms: []const shape.Form = &.{};
     var schema: Schema = .{};
-    var columns: std.ArrayList(table.Column) = .empty;
-    for (places, wanted.columns) |i, c| {
-        try schema.add(arena, c.name, c.type);
-        try columns.append(arena, try textColumn(arena, all.cells.items[i].items, false));
+    // Whether the members of a row are its columns, or the row is the only column.
+    var spread = true;
+    if (wanted.columns.len > 0) {
+        const own = try arena.alloc(shape.Form, wanted.columns.len);
+        const names = try arena.alloc([]const u8, own.len);
+        for (own, names, wanted.columns) |*form, *name, c| {
+            form.* = try .of(arena, c.type);
+            name.* = c.name;
+            try schema.add(arena, c.name, c.type);
+        }
+        forms = own;
+        keys = names;
+        spread = o.records orelse (own.len > 1 or for (records) |r| {
+            if (r[0] != '{' and r[0] != 'n') break false;
+        } else true);
+        if (!spread and own.len > 1) return e.diag.fail("records = false needs one column, and not {d}", .{own.len});
+    } else {
+        var found: shape.Shape = .{};
+        var from: usize = 0;
+        for (ends[0..@min(ends.len, o.sample_files)]) |end| {
+            for (records[from..@min(end, from +| o.sample)]) |r| {
+                var at: usize = 0;
+                try found.add(arena, o, r, &at, 0);
+            }
+            from = end;
+        }
+        var maker: shape.Maker = .{ .arena = arena, .options = o, .zone = e.zone().typeOf() };
+        const objects = found.objects > 0 and found.objects + found.nulls == found.count and o.max_depth > 0;
+        const members = if (objects and o.records != false) maker.membersOf(&found, 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Misfit => return e.diag.fail("{s}", .{maker.problem}),
+        } else null;
+        spread = members != null and members.? == .fields;
+        if (spread) {
+            keys = found.fields.keys();
+            forms = members.?.fields;
+            for (keys, forms) |key, form| {
+                // SQL does not tell a from A.
+                var name = key;
+                var n: usize = 1;
+                while (schema.find(name) != null) : (n += 1) name = try std.fmt.allocPrint(arena, "{s}_{d}", .{ key, n });
+                try schema.add(arena, name, form.type);
+            }
+        } else {
+            if (o.records == true) return e.diag.fail("the rows of {s} are not objects that have the same names. records = 'auto' reads them too", .{paths[0]});
+            const form = maker.formOf(&found, 0) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Misfit => return e.diag.fail("{s}", .{maker.problem}),
+            };
+            forms = try arena.dupe(shape.Form, &.{form});
+            try schema.add(arena, "json", form.type);
+        }
     }
-    if (places.len == 0) for (all.names.items, all.cells.items) |name, cells| {
-        const guess = try json.Collector.guess(cells.items, arena);
-        try schema.add(arena, name, guess.type);
-        try columns.append(arena, switch (guess.type.kind) {
-            .bigint, .double, .boolean => try numberColumn(arena, cells.items, guess.type),
-            else => try textColumn(arena, cells.items, guess.mixed),
-        });
+
+    const own = forms.len;
+    const builders = try arena.alloc(Builder, own);
+    for (builders, forms) |*b, form| b.* = try .init(arena, form.type, rows);
+    var scratch: std.heap.ArenaAllocator = .init(e.gpa);
+    defer scratch.deinit();
+    var reader: shape.Reader = .{ .arena = scratch.allocator(), .options = o, .strict = wanted.columns.len == 0 and paths.len <= o.sample_files };
+    const cells = try arena.alloc(boxed.Cell, own);
+    const seen = try arena.alloc(bool, own);
+    for (records, 0..) |record, i| {
+        _ = scratch.reset(.retain_capacity);
+        readRow(&reader, record, spread, keys, forms, cells, seen) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Misfit => {
+                const file = for (ends, 0..) |end, k| {
+                    if (i < end) break k;
+                } else unreachable;
+                const before = texts[file][0 .. @intFromPtr(record.ptr) - @intFromPtr(texts[file].ptr)];
+                return e.diag.fail("line {d} of {s}: {s}", .{ 1 + std.mem.count(u8, before, "\n"), paths[file], reader.problem });
+            },
+        };
+        for (builders, cells) |*b, cell| try b.put(arena, record, i, cell);
+    }
+
+    var columns: std.ArrayList(table.Column) = .empty;
+    for (builders) |*b| try columns.append(arena, try b.finish(arena));
+    // Nothing says what the type is, so it is that of a NULL in a table.
+    for (schema.types.items) |*t| if (t.isUnknown()) {
+        t.* = .{ .kind = .bigint, .bits = 32 };
     };
-    const own = schema.names.items.len;
     try schema.addExtras(arena, extras);
     for (extras) |x| {
         const values = try arena.alloc(?[]const u8, rows);
@@ -488,6 +559,95 @@ fn readJson(e: *Engine, paths: []const []const u8, extras: []const Extra, wanted
     return result;
 }
 
+/// The values of one row, which is a checked JSON value.
+fn readRow(r: *shape.Reader, record: []const u8, spread: bool, keys: []const []const u8, forms: []const shape.Form, cells: []boxed.Cell, seen: []bool) shape.Error!void {
+    @memset(cells, .null);
+    var at: usize = 0;
+    if (!spread) {
+        cells[0] = try r.value(&forms[0], record, &at);
+        return;
+    }
+    if (record[0] != '{') {
+        if (record[0] == 'n' or r.options.lenient) return;
+        return r.refuse(record, "is no object, as the other rows are");
+    }
+    @memset(seen, false);
+    var members: json.Walk = .{ .text = record, .at = &at };
+    var hint: usize = 0;
+    while (members.next()) {
+        const i = try r.place(keys, &hint, members.key);
+        if (i != null and !seen[i.?]) {
+            seen[i.?] = true;
+            cells[i.?] = try r.value(&forms[i.?], record, &at);
+            continue;
+        }
+        if (i != null and !r.options.lenient) return r.refuse(members.key, "is twice in an object");
+        at = json.skip(record, at) catch record.len;
+    }
+}
+
+/// Makes a column of single values.
+const Builder = struct {
+    type: Type,
+    values: []i64,
+    /// Of columns whose values are bytes.
+    items: [][]const u8,
+    valid: ?[]u64 = null,
+    min: i64 = std.math.maxInt(i64),
+    max: i64 = std.math.minInt(i64),
+
+    fn init(arena: Allocator, t: Type, rows: usize) Allocator.Error!Builder {
+        return .{ .type = t, .values = try arena.alloc(i64, rows), .items = try arena.alloc([]const u8, if (t.kind == .varchar) rows else 0) };
+    }
+
+    /// Bytes stay as they are if they are a part of `source`, which has to live as long as the column.
+    fn put(b: *Builder, arena: Allocator, source: []const u8, i: usize, cell: boxed.Cell) Allocator.Error!void {
+        const bytes = b.items.len > 0;
+        if (bytes) {
+            b.values[i] = @intCast(i);
+            b.items[i] = "";
+        }
+        switch (cell) {
+            .null => {
+                if (b.valid == null) {
+                    b.valid = try arena.alloc(u64, table.bitWords(b.values.len));
+                    @memset(b.valid.?, std.math.maxInt(u64));
+                }
+                table.clearBit(b.valid.?, i);
+            },
+            .int => |v| {
+                b.values[i] = v;
+                b.min = @min(b.min, v);
+                b.max = @max(b.max, v);
+            },
+            .bytes => |x| {
+                const from = @intFromPtr(source.ptr);
+                const ours = @intFromPtr(x.ptr) >= from and @intFromPtr(x.ptr) < from + source.len;
+                b.items[i] = if (ours) x else try arena.dupe(u8, x);
+            },
+        }
+    }
+
+    fn finish(b: *Builder, arena: Allocator) Allocator.Error!table.Column {
+        const n = b.values.len;
+        if (b.type.kind == .varchar) {
+            const strings = try arena.create(table.Strings);
+            const equal = try arena.create(table.Equal);
+            equal.* = .unknown;
+            strings.* = .{ .items = b.items, .repeats = equal, .temporary = true };
+            return .{ .name = "", .type = b.type, .values = .{ .w64 = b.values }, .max = @intCast(n -| 1), .strings = strings, .valid = b.valid };
+        }
+        if (b.min > b.max) {
+            b.min = 0;
+            b.max = 0;
+        }
+        if (b.valid) |valid| for (b.values, 0..) |*v, i| {
+            if (!table.getBit(valid, i)) v.* = b.min;
+        };
+        return .{ .name = "", .type = b.type, .values = .{ .w64 = b.values }, .min = b.min, .max = b.max, .valid = b.valid };
+    }
+};
+
 fn readArrow(e: *Engine, paths: []const []const u8, extras: []const Extra, wanted: *const sql.Read) Error!Table {
     const arena = e.arena;
     const since = e.start();
@@ -501,7 +661,7 @@ fn readArrow(e: *Engine, paths: []const []const u8, extras: []const Extra, wante
         l.* = try arrow.read(e.gpa, arena, e.pool, e.diag, file.source, path);
         done += 1;
         for (l.table.columns, 0..) |*c, k| {
-            if (c.type.isZoned()) c.type = e.zone().typeOf();
+            c.type = try inZone(arena, c.type, e.zone().typeOf());
             for (l.table.columns[0..k]) |other| if (same(c.name, other.name)) return e.diag.fail("the column {s} is twice in {s}", .{ c.name, path });
             if (schema.find(c.name)) |at| {
                 const known = &schema.types.items[at];
@@ -523,11 +683,18 @@ fn readArrow(e: *Engine, paths: []const []const u8, extras: []const Extra, wante
     return result;
 }
 
-/// The texts of JSON values, or the values themselves if `whole`.
-fn textColumn(arena: Allocator, cells: []const ?[]const u8, whole: bool) Allocator.Error!table.Column {
-    const texts = try arena.alloc(?[]const u8, cells.len);
-    for (texts, cells) |*to, cell| to.* = if (cell) |v| (if (whole) try json.compact(arena, v) else try json.plain(arena, v)) else null;
-    return rawColumn(arena, texts);
+/// A type whose times with a zone have the one of the query.
+fn inZone(arena: Allocator, t: Type, zone: Type) Allocator.Error!Type {
+    if (t.isZoned()) return zone;
+    if (t.kind != .varchar) return t;
+    const parts = t.parts orelse return t;
+    const types = try arena.alloc(Type, parts.types.len);
+    for (types, parts.types) |*to, x| to.* = try inZone(arena, x, zone);
+    const own = try arena.create(table.Parts);
+    own.* = .{ .names = parts.names, .types = types, .zone = parts.zone };
+    var result = t;
+    result.parts = own;
+    return result;
 }
 
 fn rawColumn(arena: Allocator, texts: []const ?[]const u8) Allocator.Error!table.Column {
@@ -544,34 +711,6 @@ fn rawColumn(arena: Allocator, texts: []const ?[]const u8) Allocator.Error!table
     return .{ .name = "", .type = .{ .kind = .varchar }, .values = .{ .w64 = codes }, .max = @intCast(texts.len -| 1), .strings = strings, .valid = try validOf(arena, texts) };
 }
 
-fn numberColumn(arena: Allocator, cells: []const ?[]const u8, t: Type) Allocator.Error!table.Column {
-    const values = try arena.alloc(i64, cells.len);
-    var min: i64 = std.math.maxInt(i64);
-    var max: i64 = std.math.minInt(i64);
-    for (values, cells) |*to, cell| {
-        const text = cell orelse {
-            to.* = 0;
-            continue;
-        };
-        to.* = switch (t.kind) {
-            .bigint => std.fmt.parseInt(i64, text, 10) catch unreachable, // it was looked at before
-            .double => @bitCast(std.fmt.parseFloat(f64, text) catch std.math.nan(f64)),
-            else => @intFromBool(text[0] == 't'),
-        };
-        min = @min(min, to.*);
-        max = @max(max, to.*);
-    }
-    const valid = try validOf(arena, cells);
-    if (min > max) {
-        min = 0;
-        max = 0;
-    }
-    if (valid != null) for (values, cells) |*v, cell| {
-        if (cell == null) v.* = min;
-    };
-    return .{ .name = "", .type = t, .values = .{ .w64 = values }, .min = min, .max = max, .valid = valid };
-}
-
 fn validOf(arena: Allocator, cells: []const ?[]const u8) Allocator.Error!?[]u64 {
     var valid: ?[]u64 = null;
     for (cells, 0..) |cell, i| if (cell == null) {
@@ -586,7 +725,6 @@ fn validOf(arena: Allocator, cells: []const ?[]const u8) Allocator.Error!?[]u64 
 
 /// Finds out the header and the delimiter of a file that COPY reads into a table.
 pub fn formatFor(db: anytype, arena: Allocator, t: *const Table, names: []const []const u8, path: []const u8, how: *sql.Read) Error!void {
-    if (how.header != null and how.delimiter != null) return;
     var types: std.ArrayList(Type) = .empty;
     if (names.len == 0) for (t.columns) |c| try types.append(arena, c.type);
     // INSERT will complain about names that do not exist.
@@ -599,13 +737,18 @@ pub fn formatFor(db: anytype, arena: Allocator, t: *const Table, names: []const 
     text.skip(how.skip) catch return db.diag.fail("{s} could not be read to its end", .{path});
     const sample = try arena.alloc(u8, @min(text.source.size(), 1 << 16));
     text.source.read(0, sample) catch return db.diag.fail("{s} could not be read to its end", .{path});
-    try csv.formatFor(arena, sample, types.items, how);
+    // The last line of a part may not be complete.
+    const end = if (sample.len == text.source.size()) sample.len else 1 + (std.mem.lastIndexOfScalar(u8, sample, '\n') orelse sample.len - 1);
+    try csv.formatFor(arena, sample[0..end], types.items, how);
 }
 
 /// Adds a CSV file to a table.
 pub fn load(gpa: Allocator, diag: *sql.Diagnostic, t: *Table, source: *const csv.Source, options: csv.Options, path: []const u8, skipped: usize) Error!void {
-    if (std.ascii.isAlphanumeric(options.delimiter) or std.mem.indexOfScalar(u8, "-.\"\r\n", options.delimiter) != null)
+    const d = options.dialect;
+    if (std.ascii.isAlphanumeric(d.delimiter) or std.mem.indexOfScalar(u8, "-.\r\n", d.delimiter) != null)
         return diag.fail("this delimiter is not supported", .{});
+    if (d.quote == d.delimiter or d.escape == d.delimiter) return diag.fail("the delimiter must differ from quote and escape", .{});
+    if (d.quote == '\r' or d.escape == '\r') return diag.fail("this quote is not supported", .{});
     var bad: csv.BadRow = .{};
     csv.append(gpa, t, source.*, options, &bad) catch |e| switch (e) {
         error.BadValue => return if (path.len > 0)
@@ -844,6 +987,145 @@ pub fn describe(e: *Engine, schema: bool, path: []const u8) Error!*const Table {
     return e.convert(texts, types, names);
 }
 
+/// Whole files, each as one row. Files that are not there give none, as in DuckDB.
+pub fn contents(e: *Engine, item: *const sql.From, text: bool) Error!*const Table {
+    const arena = e.arena;
+    var paths: std.ArrayList([]const u8) = .empty;
+    var stats: std.ArrayList(Io.File.Stat) = .empty;
+    var all: std.ArrayList([]const u8) = .empty;
+    for (item.file.paths) |pattern| try expandOne(arena, e.io, pattern, &all);
+    for (all.items) |path| {
+        const stat = Io.Dir.cwd().statFile(e.io, path, .{}) catch continue;
+        if (stat.kind == .directory) continue;
+        try paths.append(arena, path);
+        try stats.append(arena, stat);
+    }
+    const names = [_][]const u8{ "filename", "content", "size", "last_modified" };
+    const types = [_]Type{ .{ .kind = .varchar }, .{ .kind = .varchar, .form = if (text) .text else .blob }, .{ .kind = .bigint }, e.zone().typeOf() };
+    var columns: [names.len]Builder = undefined;
+    for (&columns, types) |*c, t| c.* = try .init(arena, t, paths.items.len);
+    for (paths.items, stats.items, 0..) |path, stat, i| {
+        const opened = try OpenFile.open(e.io, e.diag, path);
+        defer opened.file.close(e.io);
+        const content = try arena.alloc(u8, opened.source.size());
+        opened.source.read(0, content) catch return e.diag.fail("{s} could not be read to its end", .{path});
+        if (text and !std.unicode.utf8ValidateSlice(content)) return e.diag.fail("{s} is not UTF-8. read_blob reads any file", .{path});
+        const cells = [_]boxed.Cell{ .{ .bytes = path }, .{ .bytes = content }, .{ .int = @intCast(content.len) }, .{ .int = @intCast(@divFloor(stat.mtime.nanoseconds, 1000)) } };
+        for (&columns, cells) |*c, cell| try c.put(arena, if (cell == .bytes) cell.bytes else "", i, cell);
+    }
+    return tableOf(arena, &names, &columns);
+}
+
+fn tableOf(arena: Allocator, names: []const []const u8, builders: []Builder) Allocator.Error!*const Table {
+    const result = try arena.create(Table);
+    result.* = .{ .name = "", .columns = try arena.alloc(table.Column, names.len), .rows = builders[0].values.len };
+    for (result.columns, builders, names) |*to, *b, name| {
+        to.* = try b.finish(arena);
+        to.name = name;
+    }
+    return result;
+}
+
+/// What `detect` finds out about a CSV file, as one row, with a query that says all of it.
+pub fn sniff(e: *Engine, item: *const sql.From) Error!*const Table {
+    const arena = e.arena;
+    const wanted = &item.file.read;
+    const path = (try expand(arena, e.io, e.diag, item.file.paths))[0];
+    const text = try openText(e, path, wanted);
+    defer text.close(e.gpa, e.io);
+    const format = try detect(e, &text, path, wanted);
+    const sample = try sampleOf(e, &text, path);
+    const line = std.mem.indexOfScalar(u8, sample, '\n') orelse 0;
+    const new_line = if (line > 0 and sample[line - 1] == '\r') "\\r\\n" else "\\n";
+    const quote: []const u8 = if ((wanted.quote orelse csv.no_quote) != csv.no_quote or format.quoted) try arena.dupe(u8, &.{format.dialect.quote}) else "";
+    const escape: []const u8 = if ((wanted.escape orelse csv.no_quote) != csv.no_quote or format.escaped) try arena.dupe(u8, &.{format.dialect.escape}) else "";
+
+    var given: Io.Writer.Allocating = .init(arena);
+    var query: Io.Writer.Allocating = .init(arena);
+    var list: std.ArrayList(u8) = .empty;
+    const pair = try lists.recordOf(arena, &.{ "name", "type" }, &.{ .{ .kind = .varchar }, .{ .kind = .varchar } });
+    describeFormat(arena, wanted, &format, path, quote, escape, new_line, &given.writer, &query.writer) catch return error.OutOfMemory;
+    for (format.names, format.types) |name, t| {
+        var own: std.ArrayList(u8) = .empty;
+        try boxed.append(arena, &own, .{ .kind = .varchar }, .{ .bytes = name });
+        try boxed.append(arena, &own, .{ .kind = .varchar }, .{ .bytes = try t.name(arena) });
+        try boxed.append(arena, &list, pair, .{ .bytes = own.items });
+    }
+    try boxed.finish(arena, &list);
+    const dates = hasDate(format.types);
+
+    const none = "(empty)";
+    const names = [_][]const u8{ "Delimiter", "Quote", "Escape", "NewLineDelimiter", "Comment", "SkipRows", "HasHeader", "Columns", "DateFormat", "TimestampFormat", "UserArguments", "Prompt" };
+    const cells = [names.len]boxed.Cell{
+        .{ .bytes = try arena.dupe(u8, &.{format.dialect.delimiter}) },
+        .{ .bytes = if (quote.len > 0) quote else none },
+        .{ .bytes = if (escape.len > 0) escape else none },
+        .{ .bytes = new_line },
+        .{ .bytes = none },
+        .{ .int = @intCast(wanted.skip) },
+        .{ .int = @intFromBool(format.header) },
+        .{ .bytes = list.items },
+        if (dates) .{ .bytes = "%Y-%m-%d" } else .null,
+        .null,
+        if (given.written().len > 0) .{ .bytes = given.written() } else .null,
+        .{ .bytes = query.written() },
+    };
+    var columns: [names.len]Builder = undefined;
+    for (&columns, cells, 0..) |*c, cell, i| {
+        c.* = try .init(arena, switch (i) {
+            5 => .{ .kind = .bigint, .bits = 65 },
+            6 => .{ .kind = .boolean },
+            7 => try lists.listOf(arena, pair),
+            else => .{ .kind = .varchar },
+        }, 1);
+        try c.put(arena, "", 0, cell);
+    }
+    return tableOf(arena, &names, &columns);
+}
+
+fn hasDate(types: []const Type) bool {
+    for (types) |t| if (t.kind == .date) return true;
+    return false;
+}
+
+fn describeFormat(arena: Allocator, wanted: *const sql.Read, format: *const csv.Format, path: []const u8, quote: []const u8, escape: []const u8, new_line: []const u8, given: *Io.Writer, w: *Io.Writer) !void {
+    // In the order of the alphabet, as in DuckDB.
+    if (wanted.all_varchar) try given.writeAll("all_varchar=true, ");
+    if (wanted.delimiter != null) try given.print("delim={s}, ", .{try quoted(arena, &.{format.dialect.delimiter})});
+    if (wanted.escape != null) try given.print("escape={s}, ", .{try quoted(arena, escape)});
+    if (wanted.header) |h| try given.print("header={}, ", .{h});
+    if (wanted.nulls.len != 1 or wanted.nulls[0].len > 0) {
+        try given.writeAll("nullstr=");
+        if (wanted.nulls.len != 1) try given.writeByte('[');
+        for (wanted.nulls, 0..) |text, i| try given.print("{s}{s}", .{ if (i > 0) ", " else "", try quoted(arena, text) });
+        if (wanted.nulls.len != 1) try given.writeByte(']');
+        try given.writeAll(", ");
+    }
+    if (wanted.quote != null) try given.print("quote={s}, ", .{try quoted(arena, quote)});
+    if (wanted.skip > 0) try given.print("skip={d}, ", .{wanted.skip});
+    given.end -|= 2; // it is all in memory
+
+    try w.print("FROM read_csv({s}, auto_detect=false", .{try quoted(arena, path)});
+    if (wanted.delimiter == null) try w.print(", delim={s}", .{try quoted(arena, &.{format.dialect.delimiter})});
+    if (wanted.quote == null) try w.print(", quote={s}", .{try quoted(arena, quote)});
+    if (wanted.escape == null) try w.print(", escape={s}", .{try quoted(arena, escape)});
+    try w.print(", new_line='{s}'", .{new_line});
+    if (wanted.skip == 0) try w.writeAll(", skip=0");
+    try w.writeAll(", comment=''");
+    if (wanted.header == null) try w.print(", header={}", .{format.header});
+    try w.writeAll(", columns={");
+    for (format.names, format.types, 0..) |name, t, i| try w.print("{s}{s}: {s}", .{ if (i > 0) ", " else "", try quoted(arena, name), try quoted(arena, try t.name(arena)) });
+    try w.writeByte('}');
+    if (hasDate(format.types)) try w.writeAll(", dateformat='%Y-%m-%d'");
+    if (given.end > 0) try w.print(", {s}", .{given.buffered()});
+    try w.writeAll(");");
+}
+
+/// Text as SQL has it.
+fn quoted(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "'{s}'", .{try std.mem.replaceOwned(u8, arena, text, "'", "''")});
+}
+
 fn wider(a: Type, b: Type) Type {
     const text: Type = .{ .kind = .varchar };
     if (a.kind == b.kind and a.kind == .bigint) return .{ .kind = .bigint, .bits = if (a.isUnsigned() == b.isUnsigned()) @max(a.bits, b.bits) else 64 };
@@ -935,6 +1217,18 @@ fn copyBothWays(gpa: Allocator, folder: []const u8) !void {
         \\COPY t TO '@/t.json';
         \\SELECT k, s, '{"a": [1, 2]}' ->> '$.a[0]' FROM '@/t.json';
         \\SELECT s FROM read_json('@/t.json', columns = {'s': 'VARCHAR', 'x': 'DATE'}, filename = true);
+        \\COPY (SELECT k, {'a': [k, NULL], 'b': MAP {'x': s}} AS o FROM t) TO '@/n.arrow';
+        \\SELECT o.a[1], o.b FROM '@/n.arrow';
+        \\COPY (SELECT k, {'a': [k, NULL], 'b': s} AS o, DATE '2024-01-01' AS d FROM t) TO '@/n.json';
+        \\SELECT o.a[1], o.b, d FROM read_json('@/n.json', sample_size = 1, ignore_errors = true);
+        \\SELECT json FROM read_json('@/n.json', maximum_depth = 0);
+        \\SELECT o->>'b' AS b FROM '@/n.json';
+        \\COPY t TO '@/q.csv' (QUOTE '''', ESCAPE '\', FORCE_QUOTE *, NULLSTR 'nil');
+        \\SELECT k, s FROM read_csv('@/q.csv', quote = '''', nullstr = 'nil', types = {'k': 'HUGEINT'});
+        \\SELECT * FROM sniff_csv('@/q.csv', nullstr = 'nil');
+        \\SELECT content, size FROM read_text('@/q.*');
+        \\SELECT content, last_modified FROM read_blob(['@/t.csv.gz', '@/none']);
+        \\COPY t TO '@/parts' (FORMAT csv, PARTITION_BY (k), OVERWRITE);
         \\EXPLAIN SELECT k, count(*) FROM t GROUP BY k ORDER BY k;
         \\EXPORT DATABASE '@/all' (FORMAT parquet);
         \\DROP TABLE t;

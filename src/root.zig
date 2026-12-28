@@ -383,6 +383,13 @@ pub const Database = struct {
                     const from = try arena.create(sql.From);
                     from.* = .{ .file = .{ .paths = paths, .format = .csv, .read = how, .alias = "", .columns = &.{} } };
                     from.file.read.all_varchar = true;
+                    // The reader of files knows more ways to write a number than a cast does.
+                    const types = try arena.alloc(sql.ColumnDef, if (c.columns.len > 0) c.columns.len else t.columns.len);
+                    for (types, 0..) |*to, i| {
+                        const at = if (c.columns.len > 0) t.find(c.columns[i]) else i;
+                        to.* = .{ .name = "", .type = if (at) |k| t.columns[k].type else .{ .kind = .varchar } };
+                    }
+                    from.file.read.types = types;
                     from.file.read.hive = false;
                     const q = try arena.create(sql.Select);
                     q.* = .{ .items = &.{.{ .star = null }}, .from = try arena.dupe(*const sql.From, &.{from}) };
@@ -396,7 +403,7 @@ pub const Database = struct {
                 try db.changing(t.store);
                 try files.load(db.allocator(), &db.diag, t, &file.source, .{
                     .header = how.header.?,
-                    .delimiter = how.delimiter.?,
+                    .dialect = .{ .delimiter = how.delimiter.?, .quote = how.quote.?, .escape = how.escape.? },
                     .nulls = c.read.nulls,
                     .quoted_nulls = c.read.quoted_nulls,
                     .pool = try db.workers(),
@@ -665,7 +672,7 @@ fn check(gpa: Allocator, threads: usize, data: []const u8, query: []const u8, ou
     defer arena.deinit();
     var p = try db.parser(arena.allocator(), people);
     _ = try db.execute(arena.allocator(), (try p.next()).?);
-    try files.load(db.allocator(), &db.diag, &db.tables.items[0], &.{ .text = data }, .{ .header = true, .delimiter = ',', .pool = try db.workers(), .block_size = if (data.len < 1000) 7 else 1 << 16 }, "", 0);
+    try files.load(db.allocator(), &db.diag, &db.tables.items[0], &.{ .text = data }, .{ .header = true, .dialect = .{ .delimiter = ',' }, .pool = try db.workers(), .block_size = if (data.len < 1000) 7 else 1 << 16 }, "", 0);
     p = db.parser(arena.allocator(), query) catch |e| return explain(&db, e, out);
     const statement = p.next() catch |e| return explain(&db, e, out);
     const result = db.execute(arena.allocator(), statement.?) catch |e| return explain(&db, e, out);
@@ -767,7 +774,7 @@ fn expectJoin(query: []const u8, expected: []const u8) !void {
         var p = try db.parser(a, "CREATE TABLE t (id BIGINT, a BIGINT, s VARCHAR); CREATE TABLE u (a BIGINT, s VARCHAR, q DECIMAL(9,2))");
         while (try p.next()) |s| _ = try db.execute(a, s);
         for (db.tables.items, [_][]const u8{ "1,1,x\n2,2,\n3,,y\n4,2,\"x,\"\"\n\"\n5,7,z\n", "1,x,1.50\n2,y,\n2,x,2.25\n,z,9.00\n" }) |*t, text|
-            try files.load(db.allocator(), &db.diag, t, &.{ .text = text }, .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = 4, .plain_from = if (round < 2) 1000 else 0 }, "", 0);
+            try files.load(db.allocator(), &db.diag, t, &.{ .text = text }, .{ .header = false, .dialect = .{ .delimiter = ',' }, .pool = try db.workers(), .block_size = 4, .plain_from = if (round < 2) 1000 else 0 }, "", 0);
         run_: {
             p = db.parser(a, query) catch |e| break :run_ try explain(&db, e, &out.writer);
             const statement = p.next() catch |e| break :run_ try explain(&db, e, &out.writer);
@@ -798,7 +805,7 @@ test "strings that hardly repeat" {
     // 20 000 strings, then each of the first 100 again.
     for (0..20_100) |i| try data.writer.print("s{d},{d},1,2020-01-01\n", .{ i % 20_000, i });
     const t = &db.tables.items[0];
-    const options: csv.Options = .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = 5000 };
+    const options: csv.Options = .{ .header = false, .dialect = .{ .delimiter = ',' }, .pool = try db.workers(), .block_size = 5000 };
     try files.load(db.allocator(), &db.diag, t, &.{ .text = "s5,1,1,2020-01-01\nx,2,2,2020-01-01\n" }, options, "", 0);
     try testing.expect(t.columns[0].texts == null);
     try files.load(db.allocator(), &db.diag, t, &.{ .text = data.written() }, options, "", 0);
@@ -1203,10 +1210,10 @@ test "damaged rows change nothing" {
     var p = try db.parser(arena.allocator(), people);
     _ = try db.execute(arena.allocator(), (try p.next()).?);
     const t = &db.tables.items[0];
-    for ([_][]const u8{ "a,1,1.5", "a,1,1.5,2020-01-01,x", "a,x,1.5,2020-01-01", "a,1,1.555,2020-01-01", "\"a\"b,1,1.5,2020-01-01", "a,1,1,2020-02-30" }) |row| {
+    for ([_][]const u8{ "a,1,1.5", "a,1,1.5,2020-01-01,x", "a,x,1.5,2020-01-01", "a,1,1.5x5,2020-01-01", "\"a\"b,1,1.5,2020-01-01", "a,1,1,2020-02-30" }) |row| {
         const text = try std.fmt.allocPrint(arena.allocator(), "a,1,1.5,2020-01-01\n{s}\n", .{row});
         for ([_]usize{ 1, 5, 19, 20, 1000 }) |block_size| {
-            try testing.expectError(error.Sql, files.load(db.allocator(), &db.diag, t, &.{ .text = text }, .{ .header = false, .delimiter = ',', .pool = try db.workers(), .block_size = block_size }, "", 0));
+            try testing.expectError(error.Sql, files.load(db.allocator(), &db.diag, t, &.{ .text = text }, .{ .header = false, .dialect = .{ .delimiter = ',' }, .pool = try db.workers(), .block_size = block_size }, "", 0));
             try testing.expect(std.mem.startsWith(u8, db.diag.message, "line 2:"));
             try testing.expectEqual(0, t.rows);
         }
@@ -1255,8 +1262,8 @@ test "lines are found in blocks of any size" {
             var p = try db.parser(a, people ++ "SELECT k, sum(n) AS n, sum(price) AS p, min(day) AS d FROM t GROUP BY k ORDER BY k");
             _ = try db.execute(a, (try p.next()).?);
             // A second load widens what the first one stored.
-            try files.load(db.allocator(), &db.diag, &db.tables.items[0], &.{ .text = "a,1,0,2020-01-02\n" }, .{ .header = false, .delimiter = ',', .pool = try db.workers() }, "", 0);
-            try files.load(db.allocator(), &db.diag, &db.tables.items[0], &.{ .text = text }, .{ .header = true, .delimiter = ',', .pool = try db.workers(), .block_size = block_size }, "", 0);
+            try files.load(db.allocator(), &db.diag, &db.tables.items[0], &.{ .text = "a,1,0,2020-01-02\n" }, .{ .header = false, .dialect = .{ .delimiter = ',' }, .pool = try db.workers() }, "", 0);
+            try files.load(db.allocator(), &db.diag, &db.tables.items[0], &.{ .text = text }, .{ .header = true, .dialect = .{ .delimiter = ',' }, .pool = try db.workers(), .block_size = block_size }, "", 0);
             var out: std.Io.Writer.Allocating = .init(a);
             const result = try db.execute(a, (try p.next()).?);
             try result.?.writeCsv(&out.writer);
@@ -1435,6 +1442,7 @@ test {
     _ = @import("compress.zig");
     _ = @import("parquet_write.zig");
     _ = @import("json.zig");
+    _ = @import("shape.zig");
     _ = files;
     _ = output;
     _ = @import("unicode.zig");

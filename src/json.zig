@@ -3,8 +3,6 @@
 //! There is no tree. A value is the part of the text where it stands, and is looked at again when
 //! something needs it. Like DuckDB, this takes NaN, Infinity, and a comma after the last element.
 const std = @import("std");
-const csv = @import("csv.zig");
-const table = @import("table.zig");
 const write = @import("write.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -15,7 +13,7 @@ pub const Kind = enum { object, array, text, int, double, boolean, null };
 /// Values inside of others go no deeper than this.
 pub const max_depth = 1000;
 
-fn space(text: []const u8, from: usize) usize {
+pub fn space(text: []const u8, from: usize) usize {
     var at = from;
     while (at < text.len) : (at += 1) switch (text[at]) {
         ' ', '\t', '\n', '\r' => {},
@@ -190,6 +188,39 @@ pub const Members = struct {
     }
 };
 
+/// Goes through the elements of an object or an array in one pass. Whoever uses it has to move `at`
+/// behind each value.
+pub const Walk = struct {
+    text: []const u8,
+    at: *usize,
+    started: bool = false,
+    object: bool = false,
+    /// With its quotes. Arrays have none.
+    key: []const u8 = "",
+
+    /// Whether there is one more, whose value starts at `at`.
+    pub fn next(w: *Walk) bool {
+        if (!w.started) {
+            w.object = w.text[w.at.*] == '{';
+            w.at.* += 1;
+        }
+        w.at.* = space(w.text, w.at.*);
+        if (w.started and w.at.* < w.text.len and w.text[w.at.*] == ',') w.at.* = space(w.text, w.at.* + 1);
+        w.started = true;
+        if (w.at.* >= w.text.len or w.text[w.at.*] == '}' or w.text[w.at.*] == ']') {
+            w.at.* = @min(w.at.* + 1, w.text.len);
+            return false;
+        }
+        if (w.object) {
+            const from = w.at.*;
+            const end = skipText(w.text, from) catch return false;
+            w.key = w.text[from..end];
+            w.at.* = skipKey(w.text, from) catch return false;
+        }
+        return true;
+    }
+};
+
 /// What a text in quotes says. It is a part of `value` if nothing in it is escaped.
 pub fn unescape(arena: Allocator, value: []const u8) Allocator.Error![]const u8 {
     const inner = value[1 .. value.len - 1];
@@ -353,143 +384,82 @@ pub fn count(value: []const u8) usize {
     return n;
 }
 
-/// Collects the rows of files, column by column.
+/// Finds the rows of files.
 pub const Collector = struct {
     arena: Allocator,
-    names: std.ArrayList([]const u8) = .empty,
-    /// For each column its values, as they are in the file. Shorter ones end with NULLs.
-    cells: std.ArrayList(std.ArrayList(?[]const u8)) = .empty,
+    layout: Layout = .auto,
+    /// Whether lines with a mistake are NULL.
+    lenient: bool = false,
     /// Every row as a whole.
     records: std.ArrayList([]const u8) = .empty,
-    by_name: std.StringHashMapUnmanaged(usize) = .empty,
-    /// Whether some rows are no objects.
-    others: bool = false,
     problem: []const u8 = "",
     /// Where in the text the problem is.
     at: usize = 0,
 
+    const Layout = @import("shape.zig").Options.Layout;
+
     /// The text has to stay. Any mistake in it is described by `problem` and `at`.
     pub fn add(c: *Collector, text: []const u8) (Allocator.Error || Error)!void {
         c.problem = "";
-        if (!std.unicode.utf8ValidateSlice(text)) {
-            c.at = 0;
-            c.problem = "it is not UTF-8";
-            return error.Damaged;
-        }
-        var at = space(text, if (std.mem.startsWith(u8, text, "\xEF\xBB\xBF")) 3 else 0);
+        if (!std.unicode.utf8ValidateSlice(text)) return c.refuse(0, "it is not UTF-8");
+        const start = space(text, if (std.mem.startsWith(u8, text, "\xEF\xBB\xBF")) 3 else 0);
+        if (c.layout == .lines) return c.lines(text, start);
+        const before = c.records.items.len;
+        c.values(text, start) catch |e| {
+            if (e != error.Damaged or !c.lenient or c.layout != .auto) return e;
+            // Only lines tell where the next row starts. It is one if it ends where its line does.
+            const line = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+            _ = only(text[start..line]) catch return e;
+            if (text[start] == '[') return e;
+            c.records.shrinkRetainingCapacity(before);
+            try c.lines(text, start);
+        };
+    }
+
+    fn refuse(c: *Collector, at: usize, problem: []const u8) Error {
+        c.at = at;
+        c.problem = problem;
+        return error.Damaged;
+    }
+
+    const mistake = "a value has a mistake, has no end, or is nested too deeply";
+
+    fn values(c: *Collector, text: []const u8, start: usize) (Allocator.Error || Error)!void {
+        var at = start;
         // One array with all rows, or one value after the other.
-        if (at < text.len and text[at] == '[') {
-            const end = try c.endOf(text, at);
+        const array = at < text.len and text[at] == '[';
+        if (c.layout == .array and !array and at < text.len) return c.refuse(at, "the format is 'array', but the file does not start with one");
+        if (array and c.layout != .values) {
+            const end = skip(text, at) catch return c.refuse(at, mistake);
             if (space(text, end) == text.len) {
-                var members: Members = .init(text[at..end]);
-                while (members.next()) |m| {
-                    c.at = at + members.at - m.value.len;
-                    try c.addRow(m.value);
+                var members: Walk = .{ .text = text, .at = &at };
+                while (members.next()) {
+                    const from = at;
+                    at = skip(text, from) catch return c.refuse(from, mistake);
+                    try c.records.append(c.arena, text[from..at]);
                 }
                 return;
             }
+            if (c.layout == .array) return c.refuse(end, "there is more behind the array");
         }
         while (at < text.len) {
-            const to = try c.endOf(text, at);
-            c.at = at;
-            try c.addRow(text[at..to]);
+            const to = skip(text, at) catch return c.refuse(at, mistake);
+            try c.records.append(c.arena, text[at..to]);
             at = space(text, to);
         }
     }
 
-    fn endOf(c: *Collector, text: []const u8, at: usize) Error!usize {
-        return skip(text, at) catch |e| {
-            c.at = at;
-            c.problem = "a value has a mistake, has no end, or is nested too deeply";
-            return e;
-        };
-    }
-
-    fn addRow(c: *Collector, value: []const u8) (Allocator.Error || Error)!void {
-        const row = c.records.items.len;
-        try c.records.append(c.arena, value);
-        switch (kindOf(value)) {
-            .object => {},
-            .null => return,
-            else => c.others = true,
-        }
-        if (c.others) return;
-        var members: Members = .init(value);
-        var i: usize = 0;
-        while (members.next()) |m| : (i += 1) {
-            const name = try unescape(c.arena, m.key);
-            // Rows usually have the same members in the same order.
-            const column = if (i < c.names.items.len and std.mem.eql(u8, c.names.items[i], name)) i else known: {
-                const found = try c.by_name.getOrPut(c.arena, name);
-                if (!found.found_existing) {
-                    found.value_ptr.* = c.names.items.len;
-                    try c.names.append(c.arena, name);
-                    try c.cells.append(c.arena, .empty);
-                }
-                break :known found.value_ptr.*;
-            };
-            const cells = &c.cells.items[column];
-            if (cells.items.len > row) {
-                c.problem = "an object has the same name twice";
-                return error.Damaged;
+    fn lines(c: *Collector, text: []const u8, start: usize) (Allocator.Error || Error)!void {
+        var at = start;
+        while (at < text.len) {
+            const end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+            const line = text[at..end];
+            if (space(line, 0) < line.len) {
+                const row = only(line) catch if (c.lenient) "null" else return c.refuse(at, "the line is not one value");
+                try c.records.append(c.arena, row);
             }
-            try cells.appendNTimes(c.arena, null, row - cells.items.len);
-            try cells.append(c.arena, m.value);
+            at = end + 1;
         }
-    }
-
-    /// What there is in the end. Without objects, the rows themselves are the only column.
-    pub fn finish(c: *Collector) Allocator.Error!void {
-        const rows = c.records.items.len;
-        if (c.others or c.names.items.len == 0) {
-            c.names.clearRetainingCapacity();
-            c.cells.clearRetainingCapacity();
-            try c.names.append(c.arena, "json");
-            var cells: std.ArrayList(?[]const u8) = try .initCapacity(c.arena, rows);
-            for (c.records.items) |r| cells.appendAssumeCapacity(r);
-            try c.cells.append(c.arena, cells);
-        }
-        for (c.cells.items) |*cells| {
-            try cells.appendNTimes(c.arena, null, rows - cells.items.len);
-            for (cells.items) |*cell| if (cell.*) |v| if (kindOf(v) == .null) {
-                cell.* = null;
-            };
-        }
-        // Names that differ only in case would be the same column.
-        for (c.names.items, 0..) |*name, i| {
-            const base = name.*;
-            var again: usize = 0;
-            while (for (c.names.items, 0..) |other, k| {
-                if (k != i and (k < i or again > 0) and std.ascii.eqlIgnoreCase(other, name.*)) break true;
-            } else false) {
-                again += 1;
-                name.* = try std.fmt.allocPrint(c.arena, "{s}_{d}", .{ base, again });
-            }
-        }
-    }
-
-    pub const Guess = struct {
-        type: table.Type,
-        /// The values are not of one kind, so that the text has to say which one each has.
-        mixed: bool = false,
-    };
-
-    pub fn guess(cells: []const ?[]const u8, arena: Allocator) Allocator.Error!Guess {
-        var kinds: std.EnumSet(Kind) = .empty;
-        var texts: csv.Kinds = .{};
-        var large = false;
-        for (cells) |cell| if (cell) |v| {
-            const kind = kindOf(v);
-            kinds.insert(kind);
-            if (kind == .int and (std.fmt.parseInt(i64, v, 10) catch null) == null) large = true;
-            if (kind == .text and (texts.empty or texts.kind() != .varchar)) texts.add(try unescape(arena, v));
-        };
-        if (kinds.count() == 0) return .{ .type = .{ .kind = .varchar } };
-        if (kinds.subsetOf(.initMany(&.{ .int, .double }))) return .{ .type = .{ .kind = if (kinds.contains(.double)) .double else if (large) .varchar else .bigint } };
-        if (kinds.count() > 1) return .{ .type = .{ .kind = .varchar }, .mixed = true };
-        if (kinds.contains(.boolean)) return .{ .type = .{ .kind = .boolean } };
-        const kind = texts.kind();
-        return .{ .type = .{ .kind = if (kinds.contains(.text) and (kind == .date or kind == .timestamp)) kind else .varchar } };
     }
 };
 
@@ -516,6 +486,8 @@ test find {
     try testing.expectError(error.Several, find(arena, v, "$.a[*]"));
 }
 
+const shape = @import("shape.zig");
+
 test "damaged JSON does not crash" {
     const good = "{\"a\": [1, 2.5e3, \"x\\u00e9\\ud83d\\ude00\"], \"b\": null}\n{\"b\": {\"c\": true}, \"d\": \"2024-01-01\"}\n[1, {\"a\": -0}]";
     var random: std.Random.DefaultPrng = .init(6);
@@ -527,6 +499,8 @@ test "damaged JSON does not crash" {
         const bad = try a.dupe(u8, good);
         for (0..r.intRangeAtMost(usize, 1, 3)) |_| bad[r.uintLessThan(usize, bad.len)] = if (r.boolean()) "{}[]\",:\\u0"[r.uintLessThan(usize, 10)] else r.int(u8);
         var c: Collector = .{ .arena = a };
+        c.lenient = i % 3 == 0;
+        c.layout = r.enumValue(@TypeOf(c.layout));
         c.add(bad[0 .. bad.len - i % 7]) catch continue;
         for (c.records.items) |v| {
             const again = try compact(a, v);
@@ -534,7 +508,20 @@ test "damaged JSON does not crash" {
             _ = find(a, v, "$.a[1]") catch {};
             _ = find(a, v, bad[0..20]) catch {};
         }
-        try c.finish();
-        for (c.cells.items) |cells| _ = try Collector.guess(cells.items, a);
+        const o: shape.Options = .{ .lenient = i % 2 == 0, .rare = 0.5, .many = 2 };
+        var s: shape.Shape = .{};
+        for (c.records.items) |v| {
+            var at: usize = 0;
+            try s.add(a, &o, v, &at, 0);
+            try testing.expectEqual(v.len, at);
+        }
+        var m: shape.Maker = .{ .arena = a, .options = &o, .zone = @import("zone.zig").utc.typeOf() };
+        const form = m.formOf(&s, 0) catch continue;
+        var reader: shape.Reader = .{ .arena = a, .options = &o, .strict = true };
+        for (c.records.items) |v| {
+            var at: usize = 0;
+            _ = reader.value(&form, v, &at) catch break;
+            try testing.expectEqual(v.len, at);
+        }
     }
 }
