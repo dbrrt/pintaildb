@@ -484,6 +484,9 @@ CREATE TABLE k (i INTEGER, j INTEGER); MERGE INTO k USING (SELECT 1 AS i, 2 AS j
 CREATE TABLE k (i INTEGER, j INTEGER); INSERT INTO k VALUES (1, 1), (2, 2); MERGE INTO k USING (SELECT 1 AS i, 9 AS j) s ON k.i = s.i WHEN MATCHED THEN UPDATE SET j = s.j WHEN NOT MATCHED BY SOURCE THEN DELETE; SELECT * FROM k ORDER BY i
 -- 240 ATTACH inside of a transaction
 BEGIN; ATTACH '{dir}/z.db' AS z; ROLLBACK; SELECT 1
+BEGIN; ATTACH '{dir}/y.db' AS y; CREATE TABLE y.k AS SELECT 1 AS i; COMMIT; SELECT * FROM y.k
+$ {bin} -c "BEGIN; ATTACH '{dir}/r.db' AS r; CREATE TABLE r.k (i INTEGER); USE r; ROLLBACK; CREATE TABLE k AS SELECT 2 AS i; SELECT i FROM memory.k" && {bin} --database {dir}/r.db -c "SHOW TABLES"
+i|2|name
 -- 241 ALTER of a table with CHECK
 CREATE TABLE k (i INTEGER CHECK (i > 0), j INTEGER); ALTER TABLE k RENAME COLUMN j TO z; SELECT * FROM k
 -- 242 MERGE with several clauses, of which one changes a key
@@ -491,12 +494,22 @@ CREATE TABLE k (i INTEGER PRIMARY KEY, j INTEGER); INSERT INTO k VALUES (1, 1); 
 -- # Database files
 -- 243 DEFAULT, CHECK, UNIQUE and PRIMARY KEY in a database file
 ATTACH '{dir}/s.db' AS s; USE s; CREATE TABLE k (i INTEGER PRIMARY KEY, j INTEGER DEFAULT 4 CHECK (j > 0)); INSERT INTO k (i) VALUES (1); SELECT * FROM k
+$ {bin} --database {dir}/r.db -c "CREATE TABLE k (i INTEGER PRIMARY KEY, j INTEGER DEFAULT 4 CHECK (j > 0), n INTEGER NOT NULL DEFAULT 0, UNIQUE (j, n)); INSERT INTO k (i) VALUES (1)"; for q in "INSERT INTO k VALUES (1, 5, 5)" "INSERT INTO k VALUES (2, 0, 0)" "INSERT INTO k VALUES (3, 3, NULL)" "INSERT INTO k VALUES (4, 4, 0)" "INSERT INTO k (i, n) VALUES (5, 6)"; do {bin} --database {dir}/r.db -c "$q" 2> {dir}/e || echo refused; done; {bin} --database {dir}/r.db -c "SELECT * FROM k ORDER BY i"
+refused|refused|refused|refused|i,j,n|1,4,0|5,4,6
 -- 244 Views in a database file
 ATTACH '{dir}/s.db' AS s; USE s; CREATE TABLE k AS SELECT 1 AS i; CREATE VIEW v AS SELECT i + 1 AS n FROM k; SELECT * FROM v
+$ {bin} --database {dir}/r.db -c "CREATE TABLE k AS SELECT 1 AS i; CREATE VIEW v(n) AS SELECT i + 1 FROM k" && {bin} --database {dir}/r.db -c "INSERT INTO k VALUES (5)" && {bin} -c "CREATE TABLE k AS SELECT 100 AS i; ATTACH '{dir}/r.db' AS other; SELECT n FROM other.v ORDER BY n" && {bin} --database {dir}/r.db -c "DROP VIEW v" && {bin} --database {dir}/r.db -c "SHOW TABLES"
+n|2|6|name|k
 -- 245 Macros and sequences in a database file
 ATTACH '{dir}/s.db' AS s; USE s; CREATE MACRO plus(a, b) AS a + b; CREATE SEQUENCE q; SELECT plus(1, 2), nextval('q')
+$ {bin} --database {dir}/r.db -c "CREATE MACRO plus(a, b := 5) AS a + b; CREATE MACRO few(n) AS TABLE SELECT * FROM range(n) t(i)" && {bin} --database {dir}/r.db -c "SELECT plus(1) AS x, plus(1, 2) AS y; SELECT count(*) AS n FROM few(3)"
+x,y|6,3|n|3
+$ {bin} --database {dir}/r.db -c "CREATE SEQUENCE q START 5 INCREMENT 2; SELECT nextval('q') AS n" && {bin} --database {dir}/r.db -c "CREATE TABLE k (i INTEGER DEFAULT nextval('q'), j INTEGER); INSERT INTO k (j) VALUES (1), (2)" && {bin} --database {dir}/r.db -c "BEGIN; SELECT nextval('q') AS n; ROLLBACK" && {bin} --database {dir}/r.db -c "SELECT currval('q') AS c, nextval('q') AS n; SELECT i FROM k ORDER BY i"
+n|5|n|11|c,n|11,13|i|7|9
 -- 246 Named types and schemas in a database file
 ATTACH '{dir}/s.db' AS s; USE s; CREATE SCHEMA shop; CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE shop.k (m mood); INSERT INTO shop.k VALUES ('ok'); SELECT m FROM shop.k
+$ {bin} --database {dir}/r.db -c "CREATE SCHEMA shop; CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TYPE money AS DECIMAL(9,2); CREATE TABLE shop.k (m mood, p money); INSERT INTO shop.k VALUES ('ok', 1.5)" && {bin} --database {dir}/r.db -c "INSERT INTO shop.k VALUES ('sad', 2); CREATE TABLE shop.z (m mood); SELECT * FROM shop.k ORDER BY m; SELECT 'ok'::mood > 'sad' AS x" && {bin} -c "ATTACH '{dir}/r.db' AS o; SELECT max(m) AS m, 'sad'::o.mood AS y FROM o.shop.k"
+m,p|sad,2.00|ok,1.50|x|false|m,y|ok,sad
 -- # Types
 -- 247 UBIGINT of 64 bits
 SELECT 18446744073709551615::UBIGINT

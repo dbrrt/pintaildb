@@ -182,7 +182,7 @@ pub const Engine = struct {
     /// Whether a row makes a condition false. NULL does not.
     pub fn breaks(e: *Engine, name: []const u8, t: *const Table, text: []const u8) Error!bool {
         if (t.rows == 0) return false;
-        const wanted = try sql.parseExpr(e.arena, e.diag, null, text);
+        const wanted = try sql.parseExpr(e.arena, e.diag, e.definitions, text);
         const found = try e.changes(&.{.{ .table = .{ .name = name, .table = t } }}, try e.node_(.{ .not = wanted }), &.{}, &.{});
         return if (found.ids) |ids| ids[0].len > 0 else true;
     }
@@ -302,7 +302,7 @@ pub const Engine = struct {
             }
         }
         if (e.definitions) |d| for (d.list.items) |x| if (x.kind == .view) switch (what.what) {
-            .tables => try rows.append(arena, try arena.dupe([]const u8, &.{ "memory", "main", x.name, "VIEW" })),
+            .tables => try rows.append(arena, try arena.dupe([]const u8, &.{ if (x.temporary) "temp" else table.databaseName(x.store), if (x.schema().len > 0) x.schema() else "main", define.lastPart(x.name), "VIEW" })),
             .views => try rows.append(arena, try arena.dupe([]const u8, &.{ x.name, x.text })),
             else => {},
         };

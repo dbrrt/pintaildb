@@ -832,7 +832,10 @@ pub const Parser = struct {
             if (exists == .replace) return p.diag.fail("OR REPLACE and IF NOT EXISTS exclude each other", .{});
             exists = .keep;
         }
-        return if (kind) |k| .{ .define = .{ .what = try p.definition(k), .exists = exists } } else p.createTable(exists, temporary);
+        const k = kind orelse return p.createTable(exists, temporary);
+        var what = try p.definition(k);
+        what.temporary = temporary;
+        return .{ .define = .{ .what = what, .exists = exists } };
     }
 
     /// Where the current token starts.
@@ -917,7 +920,7 @@ pub const Parser = struct {
                 if (result.step < 0 and least == null and start_at > -1) return p.diag.fail("a sequence that counts down needs MAXVALUE for a start above -1", .{});
                 result.next = start_at;
             },
-            .schema => if (std.mem.indexOfScalar(u8, result.name, '.') != null) return p.diag.fail("schemas of other databases are not supported yet", .{}),
+            .schema => {},
             else => unreachable,
         }
         return result;
@@ -971,7 +974,7 @@ pub const Parser = struct {
                 } else return p.diag.failAt(p.token.text, "FOREIGN KEY is not supported yet", .{});
                 if (keys.items.len > 0 and keys.items[keys.items.len - 1].columns.len == 0) return p.unexpected("the columns of the key");
             } else {
-                var column: ColumnDef = .{ .name = try p.identifier(), .type = try p.typeName() };
+                var column: ColumnDef = .{ .name = try p.identifier(), .type = try p.typeFor(name) };
                 while (true) {
                     if (try p.accept("not")) {
                         try p.expect("null");
@@ -1072,7 +1075,7 @@ pub const Parser = struct {
                 try p.expect("not");
                 try p.expect("exists");
             }
-            var column: ColumnDef = .{ .name = try p.identifier(), .type = try p.typeName() };
+            var column: ColumnDef = .{ .name = try p.identifier(), .type = try p.typeFor(name) };
             const default = if (try p.accept("default")) try p.defaultText() else null;
             if (try p.accept("not")) {
                 try p.expect("null");
@@ -1109,7 +1112,7 @@ pub const Parser = struct {
                 try p.expect("data");
             }
             try p.expect("type");
-            const to = try p.typeName();
+            const to = try p.typeFor(name);
             break :changed .{ .type = .{ .column = column, .type = to, .value = if (try p.accept("using")) try p.expr() else null } };
         };
         return .{ .alter = .{ .name = name, .if_exists = if_exists, .what = what } };
@@ -1410,6 +1413,8 @@ pub const Parser = struct {
         for (p.known.items) |n| if (std.ascii.eqlIgnoreCase(n, name)) return null;
         const what = d.find(.view, name) orelse return null;
         var inner = try p.within(what.text, &.{});
+        // Its names mean what they mean where the view is.
+        inner.definitions = try p.seenFrom(what.store, what.name);
         const query = try inner.select();
         try p.after(&inner);
         const item = try p.arena.create(From);
@@ -1420,7 +1425,30 @@ pub const Parser = struct {
     /// A table or a view.
     fn named_(p: *Parser, name: []const u8) Error!From {
         if (try p.viewNamed(name, name, &.{})) |view| return view.*;
-        return .{ .table = .{ .name = name, .alias = name, .columns = &.{} } };
+        return .{ .table = .{ .name = try p.placed(name), .alias = name, .columns = &.{} } };
+    }
+
+    /// The table that a name means. In a view, the current database does not matter.
+    fn placed(p: *Parser, name: []const u8) Error![]const u8 {
+        const d = p.definitions orelse return name;
+        if (d.home == null) return name;
+        for (p.known.items) |n| if (std.ascii.eqlIgnoreCase(n, name)) return name;
+        return try d.tableNamed(p.arena, name) orelse name;
+    }
+
+    /// The name of a macro with its schema or database, up to the parenthesis. Null, and nothing is
+    /// read, if it is something else.
+    fn macroNamed(p: *Parser, first: []const u8) Error!?*const define.Definition {
+        const d = p.definitions orelse return null;
+        if (!p.at(".")) return null;
+        const before = p.*;
+        const full = p.restOfName(first) catch |e| return if (e == error.OutOfMemory) e else none: {
+            p.* = before;
+            break :none null;
+        };
+        if (p.at("(")) if (d.find(.macro, full)) |what| return what;
+        p.* = before;
+        return null;
     }
 
     /// What the database says about itself, with the types that the columns have.
@@ -1493,6 +1521,23 @@ pub const Parser = struct {
             t = try p.typeOf(.list, &.{}, &.{t});
         }
         return t;
+    }
+
+    /// The type of a column of this table. Named types are first looked for where the table is.
+    fn typeFor(p: *Parser, table_name: []const u8) Error!table.Type {
+        const before = p.definitions;
+        defer p.definitions = before;
+        if (before) |d| if (d.split(table_name)) |place| {
+            p.definitions = try p.seenFrom(place[0], place[1]);
+        };
+        return p.typeName();
+    }
+
+    /// The definitions as something in this database sees them.
+    fn seenFrom(p: *Parser, store: @FieldType(define.Home, "store"), name: []const u8) Error!*const Definitions {
+        const result = try p.arena.create(Definitions);
+        result.* = p.definitions.?.within(.{ .store = store, .schema = define.schemaOf(name) });
+        return result;
     }
 
     fn typeOf(p: *Parser, form: table.Form, names: []const []const u8, types: []const table.Type) Error!table.Type {
@@ -1592,9 +1637,12 @@ pub const Parser = struct {
         };
         inline for (boxed_) |t| if (try p.accept(t[0])) return .{ .kind = .varchar, .form = t[1], .precision = t[2] };
         if (p.token.tag == .word or p.token.tag == .quoted) if (p.definitions) |d| {
-            const name = if (p.token.tag == .word) p.token.text else p.token.text[1 .. p.token.text.len - 1];
-            if (d.find(.type, name)) |what| {
-                try p.advance();
+            const qualified_ = p.follows('.') and (p.token.tag == .quoted or !isReserved(p.token.text));
+            const name = if (qualified_) try p.tableName() else if (p.token.tag == .word) p.token.text else p.token.text[1 .. p.token.text.len - 1];
+            const found = d.find(.type, name);
+            if (qualified_ and found == null) return p.diag.fail("there is no type {s}", .{name});
+            if (found) |what| {
+                if (!qualified_) try p.advance();
                 var inner: Parser = .{ .arena = p.arena, .source = what.text, .diag = p.diag, .depth = p.depth };
                 try inner.advance();
                 return inner.typeName();
@@ -2830,23 +2878,23 @@ pub const Parser = struct {
                 try p.expect(")");
                 return p.systemTable(.{ .what = .table_info, .name = of }, try p.alias() orelse name);
             }
-            if (p.at("(")) if (p.definitions) |d| if (d.find(.table_macro, name)) |what| {
+            const full = try p.restOfName(name);
+            if (p.at("(")) if (p.definitions) |d| if (d.find(.table_macro, full)) |what| {
                 var inner = try p.within(what.text, try p.arguments(what));
                 const query = try inner.select();
                 try p.after(&inner);
-                item.* = .{ .query = .{ .select = query, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
+                item.* = .{ .query = .{ .select = query, .alias = try p.alias() orelse define.lastPart(define.lastPart(full)), .columns = try p.columnNames() } };
                 return item;
             };
-            const full = try p.restOfName(name);
             if (is(full, "information_schema.tables") or is(full, "information_schema.columns")) {
                 const tables = is(full, "information_schema.tables");
                 return p.systemTable(.{ .what = if (tables) .tables else .columns }, try p.alias() orelse if (tables) "tables" else "columns");
             }
             // Without an alias, columns are found by the last part.
-            const as = try p.alias() orelse if (full.ptr == name.ptr) name else if (std.mem.indexOfScalar(u8, full, '.')) |i| full[i + 1 ..] else full;
+            const as = try p.alias() orelse if (full.ptr == name.ptr) name else define.lastPart(define.lastPart(full));
             const columns = try p.columnNames();
             if (try p.viewNamed(full, as, columns)) |view| return view;
-            item.* = .{ .table = .{ .name = full, .alias = as, .columns = columns } };
+            item.* = .{ .table = .{ .name = try p.placed(full), .alias = as, .columns = columns } };
         }
         return item;
     }
@@ -3425,14 +3473,15 @@ pub const Parser = struct {
                     const text = if (v.missing) try p.new(.null) else try p.new(.{ .string = v.text });
                     return p.new(.{ .cast = .{ .value = text, .type = v.type } });
                 }
-                if (p.at("(")) if (p.definitions) |d| if (d.find(.macro, name)) |what| {
+                const called = try p.macroNamed(name) orelse if (!p.at("(")) null else if (p.definitions) |d| d.find(.macro, name) else null;
+                if (called) |what| {
                     try p.nest();
                     defer p.depth -= 1;
                     var inner = try p.within(what.text, try p.arguments(what));
                     const e = try inner.expr();
                     try p.after(&inner);
                     return e;
-                };
+                }
                 if (p.token.tag == .string and std.ascii.eqlIgnoreCase(name, "date")) return p.date(try p.string());
                 if (p.token.tag == .string and std.ascii.eqlIgnoreCase(name, "timestamp")) {
                     const text = try p.string();
@@ -3451,8 +3500,11 @@ pub const Parser = struct {
                     }
                 }
                 if (!try p.accept("(")) return p.columnOf(name);
-                const e = try p.call(name);
+                var e = try p.call(name);
                 try p.expect(")");
+                if (p.definitions) |d| if (d.home != null and e.* == .call and e.call.args.len == 1 and e.call.args[0].* == .string and (std.ascii.eqlIgnoreCase(name, "nextval") or std.ascii.eqlIgnoreCase(name, "currval"))) {
+                    if (d.find(.sequence, e.call.args[0].string)) |x| e = try p.callOf(name, &.{try p.new(.{ .string = try Definitions.full(p.arena, x.store, x.name) })});
+                };
                 return p.afterCall(name, e);
             },
             else => if (p.at("?") or p.at("$")) return p.mark() else return p.unexpected("an expression"),
@@ -3796,7 +3848,7 @@ pub const Parser = struct {
         return text;
     }
 
-    /// `t`, `database.t`, `main.t` or `database.main.t`: each database has one schema, called main.
+    /// `t`, `schema.t`, `database.t` or `database.schema.t`. The schema main is left out of the name.
     fn tableName(p: *Parser) Error![]const u8 {
         return p.restOfName(try p.identifier());
     }
@@ -3805,9 +3857,13 @@ pub const Parser = struct {
         if (!try p.accept(".")) return first;
         const second = try p.identifier();
         const is = std.ascii.eqlIgnoreCase;
-        if (!try p.accept(".")) return if (is(first, "main")) second else p.qualified(first, second);
-        if (!is(second, "main")) return p.diag.fail("there is no schema {s}: main is the only one", .{second});
-        return p.qualified(first, try p.identifier());
+        if (!try p.accept(".")) {
+            if (!is(first, "main")) return p.qualified(first, second);
+            const home = if (p.definitions) |d| d.home else null;
+            return if (home) |h| Definitions.full(p.arena, h.store, second) else second;
+        }
+        const third = try p.identifier();
+        return p.qualified(first, if (is(second, "main")) third else try p.qualified(second, third));
     }
 
     fn qualified(p: *Parser, database: []const u8, name: []const u8) Error![]const u8 {

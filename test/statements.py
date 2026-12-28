@@ -6,9 +6,10 @@
 
     uv run test/statements.py [--binary zig-out/bin/scaupdb] [-v]
 
-If DuckDB gives an error, scaupdb has to give one too, in its own words. -v shows them.
+Each script runs in memory, and then in an attached database file, which is closed and opened again
+in the middle. If DuckDB gives an error, scaupdb has to give one too, in its own words. -v shows them.
 """
-import argparse, concurrent.futures as cf, csv, io, pathlib, subprocess, sys
+import argparse, concurrent.futures as cf, csv, io, pathlib, re, subprocess, sys, tempfile
 import duckdb
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -61,22 +62,62 @@ K+"MERGE INTO k USING (VALUES (7),(7)) z(a) ON k.i = z.a WHEN NOT MATCHED THEN I
 "CREATE TABLE k(i TINYINT); INSERT INTO k VALUES (100); UPDATE k SET i = i + 100", "CREATE TABLE k AS SELECT 1 AS a, 2 AS b; DELETE FROM k RETURNING a + b AS c", "CREATE TABLE k(a, b, c) AS SELECT 1, 2", "CREATE TABLE k(a) AS SELECT 1, 2; FROM k", "INSERT INTO nope VALUES (1)", "CREATE TEMP TABLE x AS SELECT 1 AS a; SELECT table_type FROM information_schema.tables",
 K+"SELECT * FROM pragma_table_info('k')", K+"SELECT column_name, column_default, is_nullable FROM information_schema.columns ORDER BY ordinal_position", K+"PRAGMA table_info('k')",
 ]
-def duck(q):
-    c=duckdb.connect()
+FILES=[
+"CREATE SCHEMA s; CREATE TABLE s.k(i INTEGER); INSERT INTO s.k VALUES (3); SELECT k.i FROM memory.s.k",
+"CREATE SCHEMA s; CREATE TABLE s.k(i INTEGER); CREATE VIEW s.v AS SELECT i + 1 AS n FROM k; INSERT INTO s.k VALUES (1); SELECT n FROM s.v",
+"CREATE SCHEMA s; CREATE VIEW s.v AS SELECT 1 AS n; DROP SCHEMA s", "CREATE SCHEMA s; CREATE VIEW s.v AS SELECT 1 AS n; DROP SCHEMA s CASCADE; SELECT * FROM s.v",
+"CREATE SCHEMA s; CREATE TYPE s.mood AS ENUM ('a', 'b'); CREATE TABLE s.k(m mood DEFAULT 'b'); INSERT INTO s.k DEFAULT VALUES; SELECT m, 'a'::s.mood FROM s.k",
+"CREATE TYPE mood AS ENUM ('a', 'b'); CREATE TABLE k(m mood); INSERT INTO k VALUES ('b'), ('a'); INSERT INTO k VALUES ('c')", "CREATE TYPE mood AS ENUM ('a', 'b'); CREATE TYPE mood AS INTEGER",
+"CREATE SEQUENCE q START 5 INCREMENT 3; SELECT nextval('q'); SELECT nextval('q'); SELECT currval('q'), nextval('q')", "CREATE SEQUENCE q MAXVALUE 2; SELECT nextval('q'); SELECT nextval('q'); SELECT nextval('q')",
+"CREATE SEQUENCE q; BEGIN; SELECT nextval('q'); SELECT nextval('q'); ROLLBACK; SELECT nextval('q')", "CREATE SEQUENCE q; CREATE TABLE k(i INTEGER DEFAULT nextval('q')); DROP SEQUENCE q", "CREATE SEQUENCE q; DROP SEQUENCE q; SELECT nextval('q')",
+"CREATE SEQUENCE q; SELECT nextval('q'); BEGIN; DROP SEQUENCE q; ROLLBACK; SELECT nextval('q')", "CREATE SEQUENCE q; SELECT nextval('q'); CREATE OR REPLACE SEQUENCE q START 7; SELECT nextval('q')",
+"CREATE MACRO f(a, b := 2) AS a * b; CREATE TABLE k(i INTEGER CHECK (f(i) > 4), j INTEGER DEFAULT f(3)); INSERT INTO k (i) VALUES (3); SELECT * FROM k", "CREATE MACRO f(a, b := 2) AS a * b; CREATE TABLE k(i INTEGER CHECK (f(i) > 4)); INSERT INTO k VALUES (1)",
+"CREATE MACRO f(a) AS a * 2; CREATE TABLE k(i INTEGER DEFAULT f(1)); DROP MACRO f", "CREATE MACRO f(n) AS TABLE SELECT * FROM range(n) t(v); SELECT sum(v) FROM f(4)",
+"BEGIN; CREATE VIEW v AS SELECT 1 AS x; CREATE TYPE t AS INTEGER; CREATE SCHEMA s; CREATE MACRO f() AS 1; CREATE SEQUENCE q; ROLLBACK; CREATE VIEW v AS SELECT 2 AS x; CREATE TYPE t AS INTEGER; CREATE SCHEMA s; CREATE MACRO f() AS 3; CREATE SEQUENCE q; SELECT x, f(), nextval('q') FROM v",
+"CREATE TABLE k(i INTEGER); CREATE VIEW v AS SELECT * FROM k; BEGIN; DROP VIEW v; DROP TABLE k; ROLLBACK; INSERT INTO k VALUES (3); SELECT * FROM v",
+K+"ALTER TABLE k RENAME TO m; INSERT INTO m (i) VALUES (1)", K+"ALTER TABLE k RENAME TO m; INSERT INTO m (i, j) VALUES (8, 13)", K+"ALTER TABLE k ADD COLUMN q INTEGER DEFAULT 6; INSERT INTO k (i) VALUES (9)"+END, K+"ALTER TABLE k ADD COLUMN q INTEGER DEFAULT 6; INSERT INTO k (i, j) VALUES (9, 13)",
+"CREATE TABLE k(i INTEGER, j INTEGER, PRIMARY KEY (i, j)); INSERT INTO k VALUES (1, 1), (1, 2); INSERT INTO k VALUES (1, 2)", "CREATE TABLE k(i INTEGER CHECK (z > 1))", "CREATE TABLE k(i INTEGER DEFAULT nope(1))", "CREATE TABLE k(i INTEGER DEFAULT nextval('nope'))",
+]
+def split(q): return [x for x in re.findall(r"(?:'(?:[^']|'')*'|[^;'])+", q) if x.strip()]
+# What belongs to the session, or to a transaction that is open, does not outlive it.
+SESSION=re.compile(r"\b(PREPARE|SET VARIABLE|TEMP|BEGIN|COMMIT|ROLLBACK|pragma_table_info|PRAGMA|information_schema)\b", re.I)
+def middle(parts):
+    """Where the database is closed: before the last statement, or before BEGIN."""
+    for n, x in enumerate(parts):
+        if x.strip().upper()=='BEGIN': return n
+    return len(parts)-1
+def in_file(q, folder, who, i):
+    parts=split(q); at="ATTACH '%s/%s%d.db' AS d; USE d"%(folder, who, i)
+    m=middle(parts)
+    return [[at]+parts[:m]+["USE memory", "DETACH d"], [at]+parts[m:]]
+def result(c, parts):
+    r=[]
+    for x in parts: r=c.execute(x).fetchall()
+    return r
+def show(r): return sorted(tuple('NULL' if v is None else ('true' if v is True else 'false' if v is False else str(v)) for v in x) for x in r)
+def duck(runs):
     try:
-        r=c.execute(q).fetchall(); return sorted(tuple('NULL' if v is None else ('true' if v is True else 'false' if v is False else str(v)) for v in x) for x in r)
+        for parts in runs:
+            c=duckdb.connect(); r=result(c, parts); c.close()
+        return show(r)
     except Exception as e: return 'ERR '+str(e).split('\n')[0]
-def ours(q):
-    p=subprocess.run([B,'-c',q],capture_output=True,text=True,timeout=30)
-    if p.returncode: return ('ERR ' if p.returncode==1 else 'CRASH ')+p.stderr.split('\n')[0]
-    rows=list(csv.reader(io.StringIO(p.stdout)))[1:]
-    return sorted(map(tuple,rows))
-with cf.ThreadPoolExecutor(5) as ex: mine=list(ex.map(ours,C))
-bad=0
-for q,m in zip(C,mine):
-    d=duck(q); ok=(isinstance(m,str) and isinstance(d,str) and not m.startswith('CRASH')) or m==d
-    if isinstance(d,list) and isinstance(m,list) and not ok and len(m)==0 and all(len(x)==1 for x in d) and 'SELECT' not in q.split(';')[-1].upper() and 'RETURNING' not in q: ok=True
-    if a.v and isinstance(m,str): print('  refused:',m[:120],'<=',q[-60:])
-    if not ok: bad+=1; print('>',q.replace(K,'K '),'\n   ours',m,'\n   duck',d)
-print(len(C)-bad,'of',len(C),'alike')
+def ours(runs):
+    for parts in runs:
+        p=subprocess.run([B,'-c',"; ".join(parts[:-1]+["SELECT 'the last one' AS mark", parts[-1]])],capture_output=True,text=True,timeout=30)
+        if p.returncode: return ('ERR ' if p.returncode==1 else 'CRASH ')+p.stderr.split('\n')[0]
+    text=p.stdout.split("mark\nthe last one\n",1)[1]
+    return sorted(map(tuple,list(csv.reader(io.StringIO(text)))[1:]))
+with tempfile.TemporaryDirectory() as folder, cf.ThreadPoolExecutor(5) as ex:
+    names=C+FILES
+    alone=[(q, [split(q)], [split(q)]) for q in names]
+    again=[(q+'   -- in a file', in_file(q, folder, 'ours', i), in_file(q, folder, 'duck', i)) for i, q in enumerate(names) if len(split(q))>1 and (not SESSION.search(q) or 'ROLLBACK' in q and split(q)[0].strip().upper()!='ROLLBACK' and not re.search('PRAGMA|TEMP', q))]
+    jobs=alone+again
+    mine=list(ex.map(lambda j: ours(j[1]), jobs))
+    bad=0
+    for (q, _, theirs), m in zip(jobs, mine):
+        d=duck(theirs); ok=(isinstance(m,str) and isinstance(d,str) and not m.startswith('CRASH')) or m==d
+        if isinstance(d,list) and isinstance(m,list) and not ok and len(m)==0 and all(len(x)==1 for x in d) and 'SELECT' not in q.split(';')[-1].upper() and 'RETURNING' not in q: ok=True
+        if a.v and isinstance(m,str): print('  refused:',m[:120],'<=',q[-60:])
+        if not ok: bad+=1; print('>',q.replace(K,'K '),'\n   ours',m,'\n   duck',d)
+print(len(jobs)-bad,'of',len(jobs),'alike,',len(again),'of them in a database file that was closed and opened again')
 sys.exit(bad > 0)
