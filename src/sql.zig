@@ -180,7 +180,7 @@ pub fn alike(a: *const Select, b: *const Select) bool {
 
 /// Whether each call gives another value. The same call, in one place, has one value for each row.
 pub fn isVolatile(name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(name, "random") or std.ascii.eqlIgnoreCase(name, "uuid") or std.ascii.eqlIgnoreCase(name, "gen_random_uuid") or std.ascii.eqlIgnoreCase(name, "nextval");
+    return std.ascii.eqlIgnoreCase(name, "random") or std.ascii.eqlIgnoreCase(name, "uuid") or std.ascii.eqlIgnoreCase(name, "gen_random_uuid") or std.ascii.eqlIgnoreCase(name, "uuidv4") or std.ascii.eqlIgnoreCase(name, "uuidv7") or std.ascii.eqlIgnoreCase(name, "nextval");
 }
 
 fn compare(a: anytype, b: @TypeOf(a), comptime deep: bool) bool {
@@ -488,6 +488,9 @@ pub const row_in = "\x00rows";
 /// The same where it is a value, with the query and the row.
 pub const row_in_any = "\x00rows_in";
 
+/// A lambda: what it computes, and after that its parameters.
+pub const lambda = "\x00lambda";
+
 /// Text with a collation: the text, and what it is compared by.
 pub const collate = "\x00collate";
 
@@ -718,6 +721,8 @@ pub const Parser = struct {
     invented: usize = 0,
     /// Whether the last call had IGNORE NULLS.
     ignore_nulls: bool = false,
+    /// The parameters of the lambdas around this place, the innermost one last.
+    lambdas: std.ArrayList(Param) = .empty,
     /// What stands before the point of `x.f(y)`, until its arguments are read.
     receiver: ?*const Expr = null,
     /// ORDER BY in the arguments of the last call.
@@ -1506,9 +1511,12 @@ pub const Parser = struct {
         defer p.depth -= 1;
         var t = try p.oneType();
         while (try p.accept("[")) {
-            if (p.token.tag == .number) return p.diag.fail("arrays of a fixed length are not supported yet", .{});
+            const at_ = p.token.text;
+            const size = if (p.token.tag == .number) try p.unsigned() else null;
+            if (size) |n| if (n < 1 or n > table.max_array) return p.diag.failAt(at_, "an array has 1 to {d} elements", .{table.max_array});
             try p.expect("]");
             t = try p.typeOf(.list, &.{}, &.{t});
+            if (size) |n| @constCast(t.parts.?).size = @intCast(n);
         }
         return t;
     }
@@ -2865,7 +2873,9 @@ pub const Parser = struct {
             if (p.at("(") and is(name, "unnest")) {
                 try p.expect("(");
                 const q = try p.arena.create(Select);
-                q.* = .{ .items = try p.arena.dupe(SelectItem, &.{.{ .expr = .{ .expr = try p.callOf(name, &.{try p.expr()}), .name = "unnest", .named = false } }}), .unnests = true };
+                const e = try p.call(name);
+                if (e.call.args.len == 0) return p.unexpected("a list");
+                q.* = .{ .items = try p.arena.dupe(SelectItem, &.{.{ .expr = .{ .expr = e, .name = "unnest", .named = false } }}), .unnests = true };
                 try p.expect(")");
                 const as = try p.alias() orelse "unnest";
                 item.* = .{ .query = .{ .select = q, .alias = as, .columns = try p.columnNames() } };
@@ -3137,10 +3147,12 @@ pub const Parser = struct {
             const operators = .{
                 .{ "&", "bits_and" },     .{ "|", "bits_or" },        .{ "<<", "bits_left" },      .{ ">>", "bits_right" },
                 .{ "^@", "starts_with" }, .{ "~", "regexp_matches" }, .{ "!~", "regexp_matches" }, .{ "~~~", "glob" },
+                .{ "&&", "list_has_any" },    .{ "@>", "list_has_all" },  .{ "<@", "\x00within" },
             };
             inline for (operators) |op| {
                 if (try p.accept(op[0])) {
-                    const call_ = try p.callOf(op[1], &.{ left, try p.sum() });
+                    const other_ = try p.sum();
+                    const call_ = if (op[1][0] == 0) try p.callOf("list_has_all", &.{ other_, left }) else try p.callOf(op[1], &.{ left, other_ });
                     left = try p.negateIf(op[0][0] == '!', call_);
                     break;
                 }
@@ -3590,9 +3602,10 @@ pub const Parser = struct {
             defer p.depth -= 1;
             try p.advance();
             var items: std.ArrayList(*const Expr) = .empty;
+            const start = p.*;
             while (!p.at("]")) {
                 try items.append(p.arena, try p.expr());
-                if (p.at("for")) return p.diag.failAt(p.token.text, "[x FOR x IN list] is not supported yet", .{});
+                if (items.items.len == 1 and p.at("for")) return p.comprehension(start);
                 if (!try p.accept(",")) break;
             }
             try p.expect("]");
@@ -3635,6 +3648,7 @@ pub const Parser = struct {
             .string => return p.new(.{ .string = try p.string() }),
             .quoted => {
                 const name = try p.identifier();
+                if (!p.at("(")) if (p.lambdaParameter(name)) |e| return e;
                 if (!p.at(".")) if (try p.paramNamed(name)) |e| return e;
                 return p.columnOf(name);
             },
@@ -3644,6 +3658,7 @@ pub const Parser = struct {
                 if (try p.accept("true")) return p.new(.{ .boolean = true });
                 if (try p.accept("false")) return p.new(.{ .boolean = false });
                 const name = try p.identifier();
+                if (!p.at("(")) if (p.lambdaParameter(name)) |e| return e;
                 if (p.at("{") and std.ascii.eqlIgnoreCase(name, "map")) return p.mapOf();
                 if (p.at("(") and std.ascii.eqlIgnoreCase(name, "array")) {
                     const start = p.*;
@@ -3682,9 +3697,13 @@ pub const Parser = struct {
                     if (p.at("(") or (p.token.tag == .word and !isReserved(p.token.text))) {
                         const amount = try p.primary();
                         if (p.token.tag != .word) return p.unexpected("a unit such as DAY or MONTH");
-                        const unit = unitOf(p.token.text) orelse unitOf(p.token.text[0 .. p.token.text.len - 1]) orelse return p.unexpected("a unit such as DAY or MONTH");
+                        const unit = unitWord(p.token.text) orelse unitWord(p.token.text[0 .. p.token.text.len - 1]) orelse return p.unexpected("a unit such as DAY or MONTH");
                         try p.advance();
-                        return p.callOf(try std.fmt.allocPrint(p.arena, "to_{s}s", .{@tagName(unit)}), &.{amount});
+                        return p.callOf(switch (unit) {
+                            .century => "to_centuries",
+                            .millennium => "to_millennia",
+                            else => try std.fmt.allocPrint(p.arena, "to_{s}s", .{@tagName(unit)}),
+                        }, &.{amount});
                     }
                 }
                 if (!try p.accept("(")) return p.columnOf(name);
@@ -3909,23 +3928,25 @@ pub const Parser = struct {
         var number = parts.next();
         if (number == null) return p.diag.fail("the interval '{s}' is not supported", .{text});
         while (number) |word| : (number = parts.next()) {
-            const n: i64 = std.fmt.parseInt(i32, word, 10) catch
-                return p.diag.fail("the interval '{s}' is not supported", .{text});
-            var unit = parts.next() orelse unit: {
+            const exact = boxed.parseWide(word, 6);
+            if (exact == null or @abs(exact.?) > std.math.maxInt(i32) * 1_000_000) return p.diag.fail("the interval '{s}' is not supported", .{text});
+            // Only seconds and what is below them can have a fraction, as in DuckDB.
+            const n: i64 = @intCast(@divTrunc(exact.?, 1_000_000));
+            const unit = parts.next() orelse unit: {
                 if (p.token.tag != .word) return p.unexpected("a unit such as DAY or MONTH");
                 const name = p.token.text;
                 try p.advance();
                 break :unit name;
             };
-            if (std.ascii.endsWithIgnoreCase(unit, "s")) unit.len -= 1;
-            const u = unitOf(unit) orelse return p.diag.fail("intervals of {s} are not supported yet", .{unit});
+            const u = table.TimeUnit.named(unit) orelse return p.diag.fail("intervals of {s} are not supported yet", .{unit});
             switch (u) {
                 .day => result.days += n,
                 .week => result.days += n * 7,
                 .month => result.months += n,
                 .quarter => result.months += n * 3,
                 .year => result.months += n * 12,
-                .decade => result.months += n * 120,
+                .decade, .century, .millennium => result.months += n * u.months().?,
+                .second, .millisecond, .microsecond => result.micros += @intCast(@divTrunc(exact.? * u.micros().?, 1_000_000)),
                 else => result.micros += n * u.micros().?,
             }
         }
@@ -3937,12 +3958,8 @@ pub const Parser = struct {
 
     /// With or without an s at its end.
     fn unitWord(name: []const u8) ?table.TimeUnit {
-        return unitOf(name) orelse if (name.len > 1) unitOf(name[0 .. name.len - 1]) else null;
-    }
-
-    fn unitOf(name: []const u8) ?table.TimeUnit {
-        for (std.enums.values(table.TimeUnit)) |u| if (std.ascii.eqlIgnoreCase(name, @tagName(u))) return u;
-        return null;
+        // Short names may be the ones of columns.
+        return if (name.len > 3 or std.ascii.eqlIgnoreCase(name, "day")) table.TimeUnit.named(name) else null;
     }
 
     fn case(p: *Parser) Error!*const Expr {
@@ -3969,7 +3986,8 @@ pub const Parser = struct {
             var args: std.ArrayList(*const Expr) = .empty;
             try args.append(p.arena, of);
             while (!p.at(")")) {
-                try args.append(p.arena, try p.expr());
+                const own = p.at("lambda") and !p.follows(',') and !p.follows(')');
+                try args.append(p.arena, if (own) try p.lambdaHere() else try p.expr());
                 if (!try p.accept(",")) break;
             }
             return p.new(.{ .call = .{ .name = name, .args = args.items } });
@@ -4029,8 +4047,62 @@ pub const Parser = struct {
             if (try p.accept(",")) continue;
             return p.callOf(name, args.items);
         };
+        if (is(name, "overlay")) {
+            // OVERLAY(x PLACING y FROM 2 FOR 3)
+            try args.append(p.arena, try p.expr());
+            if (try p.accept("placing")) {
+                try args.append(p.arena, try p.expr());
+                try p.expect("from");
+                try args.append(p.arena, try p.expr());
+                if (try p.accept("for")) try args.append(p.arena, try p.expr());
+                return p.callOf(name, args.items);
+            }
+            while (try p.accept(",")) try args.append(p.arena, try p.expr());
+            return p.callOf(name, args.items);
+        }
+        if (is(name, "alias") and !p.at(")")) {
+            // What the value is called if it has no other name.
+            const from = p.token.text;
+            const arg = try p.expr();
+            if (arg.* == .column) return p.new(.{ .string = arg.column.name });
+            const text = from.ptr[0 .. @intFromPtr(p.token.text.ptr) - @intFromPtr(from.ptr)];
+            return p.new(.{ .string = std.mem.trimEnd(u8, text, " \t\r\n") });
+        }
+        if (is(name, "generate_subscripts")) {
+            // One row for each position.
+            const list = try p.expr();
+            try p.expect(",");
+            const at_ = p.token.text;
+            if (try p.unsigned() != 1) return p.diag.failAt(at_, "generate_subscripts only knows the first dimension", .{});
+            const one = try p.new(.{ .number = .{ .value = 1, .scale = 0 } });
+            return p.callOf("unnest", &.{try p.callOf("generate_series", &.{ one, try p.callOf("len", &.{list}) })});
+        }
+        if (is(name, "struct_insert") or is(name, "struct_update")) {
+            try args.append(p.arena, try p.expr());
+            while (try p.accept(",")) {
+                const field = try p.identifier();
+                if (!try p.assigns()) return p.unexpected(":=");
+                try args.appendSlice(p.arena, &.{ try p.new(.{ .string = field }), try p.expr() });
+            }
+            return p.callOf(name, args.items);
+        }
         if (!p.at(")") and !p.at("order")) while (true) {
-            if (p.at("lambda") and !p.follows(',') and !p.follows(')')) return p.diag.failAt(p.token.text, "lambda functions are not supported yet", .{});
+            if (p.at("lambda") and !p.follows(',') and !p.follows(')')) {
+                try args.append(p.arena, try p.lambdaHere());
+                if (!try p.accept(",")) break;
+                continue;
+            }
+            if (is(name, "unnest") and args.items.len == 1) {
+                // unnest(x, recursive := true) or max_depth := 2
+                const option = try p.identifier();
+                if (!try p.assigns()) return p.unexpected(":=");
+                const at_ = p.token.text;
+                const value = try p.optionValue();
+                const depth: i64 = if (is(option, "recursive")) (if (try p.truthOption(value, at_)) std.math.maxInt(i32) else 1) else if (is(option, "max_depth")) @intCast(try p.sizeOption(value, at_)) else return p.diag.failAt(option, "unnest does not know {s}", .{option});
+                try args.append(p.arena, try p.new(.{ .number = .{ .value = depth, .scale = 0 } }));
+                if (!try p.accept(",")) break;
+                continue;
+            }
             try args.append(p.arena, try p.expr());
             // substring(x FROM 1 FOR 2)
             if (is(name, "substring") and (try p.accept("from") or try p.accept("for"))) continue;
@@ -4051,6 +4123,83 @@ pub const Parser = struct {
         p.inner_order = try p.orderBy();
         p.ignore_nulls = try p.ignores();
         return p.new(.{ .call = .{ .name = name, .args = args.items } });
+    }
+
+    /// lambda x, i: x + i
+    fn lambdaHere(p: *Parser) Error!*const Expr {
+        try p.nest();
+        defer p.depth -= 1;
+        try p.expect("lambda");
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try names.append(p.arena, try p.identifier());
+            if (!try p.accept(",")) break;
+        }
+        try p.expect(":");
+        const outside = p.lambdas.items.len;
+        const own = try p.parameters(names.items);
+        const body = try p.expr();
+        p.lambdas.shrinkRetainingCapacity(outside);
+        return p.lambdaOf(body, own);
+    }
+
+    /// Gives names a meaning until `lambdas` shrinks again.
+    fn parameters(p: *Parser, names: []const []const u8) Error![]const *const Expr {
+        const own = try p.arena.alloc(*const Expr, names.len);
+        for (own, names, 0..) |*to, name, i| {
+            for (names[0..i]) |other_| if (std.ascii.eqlIgnoreCase(other_, name)) return p.diag.failAt(name, "the parameter {s} is there twice", .{name});
+            to.* = try p.new(.{ .column = .{ .table = lambda, .name = try p.invent() } });
+            try p.lambdas.append(p.arena, .{ .name = name, .expr = to.* });
+        }
+        return own;
+    }
+
+    fn lambdaOf(p: *Parser, body: *const Expr, own: []const *const Expr) Error!*const Expr {
+        return p.callOf(lambda, try std.mem.concat(p.arena, *const Expr, &.{ &.{body}, own }));
+    }
+
+    fn lambdaParameter(p: *const Parser, name: []const u8) ?*const Expr {
+        var i = p.lambdas.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.ascii.eqlIgnoreCase(p.lambdas.items[i].name, name)) return p.lambdas.items[i].expr;
+        }
+        return null;
+    }
+
+    /// [x + 1 FOR x, i IN list IF x > 2]. The value was read once already, to get to the names.
+    fn comprehension(p: *Parser, start: Parser) Error!*const Expr {
+        try p.expect("for");
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try names.append(p.arena, try p.identifier());
+            if (!try p.accept(",")) break;
+        }
+        if (names.items.len > 2) return p.unexpected("IN");
+        try p.expect("in");
+        const list = try p.expr();
+        const outside = p.lambdas.items.len;
+        const own = try p.parameters(names.items);
+        const condition = if (try p.accept("if")) try p.expr() else null;
+        try p.expect("]");
+        // Now the value, with its names.
+        try p.grow(10);
+        const after_ = p.*;
+        p.source = start.source;
+        p.pos = start.pos;
+        p.token = start.token;
+        const value = try p.expr();
+        p.pos = after_.pos;
+        p.token = after_.token;
+        p.lambdas.shrinkRetainingCapacity(outside);
+        const c = condition orelse return p.callOf("list_transform", &.{ list, try p.lambdaOf(value, own) });
+        // Both are computed at once, since a position is one in the whole list.
+        const pair = try p.callOf("struct_pack", &.{ try p.new(.{ .string = "keep" }), c, try p.new(.{ .string = "value" }), value });
+        const one = try p.new(.{ .column = .{ .table = lambda, .name = try p.invent() } });
+        const keep = try p.lambdaOf(try p.callOf("struct_extract", &.{ one, try p.new(.{ .string = "keep" }) }), &.{one});
+        const take = try p.lambdaOf(try p.callOf("struct_extract", &.{ one, try p.new(.{ .string = "value" }) }), &.{one});
+        const pairs = try p.callOf("list_transform", &.{ list, try p.lambdaOf(pair, own) });
+        return p.callOf("list_transform", &.{ try p.callOf("list_filter", &.{ pairs, keep }), take });
     }
 
     fn new(p: *Parser, e: Expr) Error!*const Expr {
@@ -4201,7 +4350,7 @@ pub const Parser = struct {
             p.token = .{ .tag = if (c == '"') .quoted else .string, .text = s[start..end] };
         } else {
             // Longer ones come first.
-            for ([_][]const u8{ "!~~*", "~~~", "!~~", "~~*", "->>", "<=", ">=", "<>", "!=", "||", "::", "//", "==", "**", "<<", ">>", "^@", "~~", "!~", "->", "=>" }) |word| {
+            for ([_][]const u8{ "!~~*", "~~~", "!~~", "~~*", "->>", "&&", "@>", "<@", "<=", ">=", "<>", "!=", "||", "::", "//", "==", "**", "<<", ">>", "^@", "~~", "!~", "->", "=>" }) |word| {
                 if (std.mem.startsWith(u8, s[start..], word)) {
                     end = start + word.len;
                     break;

@@ -53,6 +53,31 @@ pub const Op = enum {
     values,
     entries,
     has_key,
+    /// The first elements of all lists, then the second ones.
+    zip,
+    /// Up to a length, with NULL or a value for what is not there.
+    resize,
+    /// The elements for which another list says true.
+    where,
+    /// The elements at the positions of another list.
+    select,
+    /// The positions of the elements in their order.
+    grade_up,
+    intersect,
+    pop_back,
+    pop_front,
+    times,
+    distance,
+    cosine_similarity,
+    cosine_distance,
+    dot,
+    negative_dot,
+    cross,
+    /// A map from a list of pairs.
+    from_entries,
+    merge,
+    /// A list with the value of a key, or an empty one.
+    lookup,
 };
 
 const Name = struct { []const u8, Op };
@@ -60,7 +85,7 @@ const names = [_]Name{
     .{ "list_value", .make },                     .{ "list_pack", .make },                   .{ "array_value", .make },
     .{ "struct_pack", .pack },                    .{ "row", .pack },                         .{ "map", .map },
     .{ "map_from_arrays", .map },                 .{ "list_extract", .extract },             .{ "list_element", .extract },
-    .{ "array_extract", .extract },               .{ "element_at", .extract },               .{ "map_extract_value", .extract },
+    .{ "array_extract", .extract },               .{ "element_at", .lookup },               .{ "map_extract_value", .extract },
     .{ "struct_extract", .field },                .{ "list_slice", .slice },                 .{ "array_slice", .slice },
     .{ "len", .length },                          .{ "length", .length },                    .{ "array_length", .length },
     .{ "cardinality", .length },                  .{ "list_contains", .contains },           .{ "list_has", .contains },
@@ -83,6 +108,18 @@ const names = [_]Name{
     .{ "split", .split },                         .{ "string_split_regex", .split_pattern }, .{ "str_split_regex", .split_pattern },
     .{ "regexp_split_to_array", .split_pattern }, .{ "regexp_extract_all", .matches },       .{ "map_keys", .keys },
     .{ "map_values", .values },                   .{ "map_entries", .entries },              .{ "map_contains", .has_key },
+    .{ "list_zip", .zip },                        .{ "array_zip", .zip },
+    .{ "list_resize", .resize },                  .{ "array_resize", .resize },              .{ "list_where", .where },
+    .{ "array_where", .where },                   .{ "list_select", .select },               .{ "array_select", .select },
+    .{ "list_grade_up", .grade_up },              .{ "array_grade_up", .grade_up },          .{ "grade_up", .grade_up },
+    .{ "list_intersect", .intersect },            .{ "array_intersect", .intersect },        .{ "array_pop_back", .pop_back },
+    .{ "array_pop_front", .pop_front },           .{ "repeat", .times },                     .{ "list_distance", .distance },
+    .{ "array_distance", .distance },             .{ "list_cosine_similarity", .cosine_similarity }, .{ "array_cosine_similarity", .cosine_similarity },
+    .{ "list_cosine_distance", .cosine_distance }, .{ "array_cosine_distance", .cosine_distance }, .{ "list_inner_product", .dot },
+    .{ "list_dot_product", .dot },              .{ "array_inner_product", .dot },        .{ "array_dot_product", .dot },
+    .{ "list_negative_inner_product", .negative_dot }, .{ "list_negative_dot_product", .negative_dot }, .{ "array_negative_inner_product", .negative_dot },
+    .{ "array_negative_dot_product", .negative_dot }, .{ "array_cross_product", .cross }, .{ "map_from_entries", .from_entries },
+    .{ "map_concat", .merge },                    .{ "map_extract", .lookup },
 };
 
 pub fn find(name: []const u8) ?Op {
@@ -100,7 +137,7 @@ pub fn aggregateNamed(name: []const u8) ?Op {
 /// Whether other values than lists have a function of this name too.
 pub fn isShared(op: Op, name: []const u8) bool {
     return switch (op) {
-        .length, .slice, .extract => true,
+        .length, .slice, .extract, .times => true,
         .contains => std.ascii.eqlIgnoreCase(name, "contains"),
         .concat => std.ascii.eqlIgnoreCase(name, "concat"),
         else => false,
@@ -117,7 +154,7 @@ pub fn functionOf(op: Op) *const functions.Function {
                 .takes = &.{},
                 .gives = .any,
                 .nulls = switch (o) {
-                    .make, .pack, .append, .prepend, .concat, .position => true,
+                    .make, .pack, .append, .prepend, .concat, .position, .zip, .merge, .resize => true,
                     else => false,
                 },
                 .run = @field(run, @tagName(o)),
@@ -291,6 +328,192 @@ const run = struct {
         return listResult(c, out.items);
     }
 
+    /// If the last argument is no list, it says whether to stop at the end of the shortest one.
+    fn zip(c: *Context, a: []const Value) Error!Value {
+        const entry = elementOf(c.to);
+        const types = entry.parts.?.types;
+        const lists = try c.arena.alloc([]const Cell, types.len);
+        const short = a.len > types.len and a[types.len] != .null and a[types.len].int != 0;
+        var n: usize = if (short) std.math.maxInt(usize) else 0;
+        for (lists, 0..) |*to, i| {
+            to.* = if (a[i] == .null) &.{} else try cellsOf(c, i, a[i]);
+            n = if (short) @min(n, to.len) else @max(n, to.len);
+        }
+        var out: std.ArrayList(u8) = .empty;
+        for (0..n) |i| {
+            var one: std.ArrayList(u8) = .empty;
+            for (lists, types) |cells, t| try boxed.append(c.arena, &one, t, if (i < cells.len) cells[i] else .null);
+            try boxed.append(c.arena, &out, entry, .{ .bytes = one.items });
+        }
+        try boxed.finish(c.arena, &out);
+        return .{ .text = out.items };
+    }
+
+    fn resize(c: *Context, a: []const Value) Error!Value {
+        if (a[0] == .null) return .null;
+        const cells = try cellsOf(c, 0, a[0]);
+        const n: i64 = if (a[1] == .null) 0 else a[1].int;
+        if (n < 0) return c.refuse("a length cannot be negative");
+        if (n > most_elements) return c.refuse("a list of this length is not supported");
+        const out = try c.arena.alloc(Cell, @intCast(n));
+        @memset(out, if (a.len > 2) cellOf(a[2]) else .null);
+        const kept = @min(out.len, cells.len);
+        @memcpy(out[0..kept], cells[0..kept]);
+        return listResult(c, out);
+    }
+
+    fn where(c: *Context, a: []const Value) Error!Value {
+        const cells = try cellsOf(c, 0, a[0]);
+        var out: std.ArrayList(Cell) = .empty;
+        for (try cellsOf(c, 1, a[1]), 0..) |keep, i| {
+            if (keep == .null) return c.refuse("the second list cannot have NULL");
+            if (keep.int != 0) try out.append(c.arena, if (i < cells.len) cells[i] else .null);
+        }
+        return listResult(c, out.items);
+    }
+
+    fn select(c: *Context, a: []const Value) Error!Value {
+        const cells = try cellsOf(c, 0, a[0]);
+        var out: std.ArrayList(Cell) = .empty;
+        for (try cellsOf(c, 1, a[1])) |at| {
+            if (at == .null) return c.refuse("the second list cannot have NULL");
+            try out.append(c.arena, if (placeOf(cells.len, at.int)) |i| cells[i] else .null);
+        }
+        return listResult(c, out.items);
+    }
+
+    fn grade_up(c: *Context, a: []const Value) Error!Value {
+        const Place = struct { key: []const u8, missing: bool, at: usize };
+        const how = try orderOf(c, a);
+        const cells = try cellsOf(c, 0, a[0]);
+        const places = try c.arena.alloc(Place, cells.len);
+        for (places, cells, 0..) |*p, cell, i| p.* = .{ .key = if (cell == .null) "" else try keyOf(c.arena, elementOf(c.types[0]), cell), .missing = cell == .null, .at = i };
+        std.mem.sort(Place, places, how, struct {
+            fn before(h: How, x: Place, y: Place) bool {
+                if (x.missing != y.missing) return x.missing == h.nulls_first;
+                return if (h.down) std.mem.lessThan(u8, y.key, x.key) else std.mem.lessThan(u8, x.key, y.key);
+            }
+        }.before);
+        const out = try c.arena.alloc(Cell, cells.len);
+        for (out, places) |*to, p| to.* = .{ .int = @intCast(p.at + 1) };
+        return listResult(c, out);
+    }
+
+    fn intersect(c: *Context, a: []const Value) Error!Value {
+        const t = elementOf(c.types[0]);
+        var there: std.StringHashMapUnmanaged(void) = .empty;
+        for (try cellsOf(c, 1, a[1])) |cell| if (cell != .null) try there.put(c.arena, try keyOf(c.arena, t, cell), {});
+        var out: std.ArrayList(Cell) = .empty;
+        for (try cellsOf(c, 0, a[0])) |cell| {
+            // Each only once.
+            if (cell != .null and there.remove(try keyOf(c.arena, t, cell))) try out.append(c.arena, cell);
+        }
+        return listResult(c, out.items);
+    }
+
+    fn pop_back(c: *Context, a: []const Value) Error!Value {
+        const cells = try cellsOf(c, 0, a[0]);
+        return listResult(c, cells[0 .. cells.len -| 1]);
+    }
+
+    fn pop_front(c: *Context, a: []const Value) Error!Value {
+        const cells = try cellsOf(c, 0, a[0]);
+        return listResult(c, cells[@min(1, cells.len)..]);
+    }
+
+    fn times(c: *Context, a: []const Value) Error!Value {
+        const cells = try cellsOf(c, 0, a[0]);
+        const n: usize = @intCast(@max(a[1].int, 0));
+        if (cells.len > 0 and n > most_elements / cells.len) return c.refuse("a list of this length is not supported");
+        const out = try c.arena.alloc(Cell, cells.len * n);
+        for (0..n) |i| if (cells.len > 0) @memcpy(out[i * cells.len ..][0..cells.len], cells);
+        return listResult(c, out);
+    }
+
+    // --- Vectors
+
+    const Measure = enum { distance, cosine, inner };
+
+    /// Computes with as many digits as the elements have.
+    fn measured(comptime T: type, x: []const Cell, y: []const Cell, what: Measure) f64 {
+        var sum_: T = 0;
+        var left: T = 0;
+        var right: T = 0;
+        for (x, y) |p, q| {
+            const u: T = @floatCast(@as(f64, @bitCast(p.int)));
+            const v: T = @floatCast(@as(f64, @bitCast(q.int)));
+            if (what == .distance) {
+                sum_ += (u - v) * (u - v);
+                continue;
+            }
+            sum_ += u * v;
+            left += u * u;
+            right += v * v;
+        }
+        return switch (what) {
+            .distance => @sqrt(sum_),
+            .inner => sum_,
+            .cosine => std.math.clamp(sum_ / @sqrt(left * right), -1, 1),
+        };
+    }
+
+    fn vectors(c: *Context, a: []const Value) Error![2][]const Cell {
+        const both_ = [2][]const Cell{ try cellsOf(c, 0, a[0]), try cellsOf(c, 1, a[1]) };
+        if (both_[0].len != both_[1].len) return c.refuse("both lists need the same length");
+        for (both_) |list| for (list) |cell| if (cell == .null) return c.refuse("the lists cannot have NULL");
+        return both_;
+    }
+
+    fn measure(c: *Context, a: []const Value, what: Measure) Error!f64 {
+        const x = try vectors(c, a);
+        const v = if (c.to.bits == 32) measured(f32, x[0], x[1], what) else measured(f64, x[0], x[1], what);
+        // clamp does not keep it.
+        if (what == .cosine) for (x) |list| {
+            for (list) |cell| {
+                if (@as(f64, @bitCast(cell.int)) != 0) break;
+            } else return std.math.nan(f64);
+        };
+        return v;
+    }
+
+    fn distance(c: *Context, a: []const Value) Error!Value {
+        return .{ .double = try measure(c, a, .distance) };
+    }
+
+    fn cosine_similarity(c: *Context, a: []const Value) Error!Value {
+        return .{ .double = try measure(c, a, .cosine) };
+    }
+
+    fn cosine_distance(c: *Context, a: []const Value) Error!Value {
+        const v = 1 - try measure(c, a, .cosine);
+        return .{ .double = if (c.to.bits == 32) @as(f32, @floatCast(v)) else v };
+    }
+
+    fn dot(c: *Context, a: []const Value) Error!Value {
+        return .{ .double = try measure(c, a, .inner) };
+    }
+
+    fn negative_dot(c: *Context, a: []const Value) Error!Value {
+        return .{ .double = -try measure(c, a, .inner) };
+    }
+
+    fn cross(c: *Context, a: []const Value) Error!Value {
+        const lists = try vectors(c, a);
+        if (lists[0].len != 3) return c.refuse("a cross product needs three elements");
+        var out: [3]Cell = undefined;
+        for (&out, 0..) |*to, i| {
+            var x: [2]f64 = undefined;
+            var y: [2]f64 = undefined;
+            for (0..2) |k| {
+                x[k] = @bitCast(lists[0][(i + 1 + k) % 3].int);
+                y[k] = @bitCast(lists[1][(i + 1 + k) % 3].int);
+            }
+            const v = if (elementOf(c.to).bits == 32) @as(f64, @as(f32, @floatCast(x[0])) * @as(f32, @floatCast(y[1])) - @as(f32, @floatCast(x[1])) * @as(f32, @floatCast(y[0]))) else x[0] * y[1] - x[1] * y[0];
+            to.* = .{ .int = @bitCast(v + 0.0) };
+        }
+        return listResult(c, &out);
+    }
+
     fn length(c: *Context, a: []const Value) Error!Value {
         return .{ .int = @intCast((try cellsOf(c, 0, a[0])).len) };
     }
@@ -353,7 +576,10 @@ const run = struct {
         return listResult(c, out.items);
     }
 
-    fn sort(c: *Context, a: []const Value) Error!Value {
+    const How = struct { down: bool = false, nulls_first: bool = false };
+
+    /// What the texts after the list say.
+    fn orderOf(c: *Context, a: []const Value) Error!How {
         var down = false;
         if (a.len > 1) {
             down = std.ascii.eqlIgnoreCase(a[1].text, "desc");
@@ -364,7 +590,12 @@ const run = struct {
             first_ = std.ascii.eqlIgnoreCase(a[2].text, "nulls first");
             if (!first_ and !std.ascii.eqlIgnoreCase(a[2].text, "nulls last")) return c.refuse("the place of NULL is 'NULLS FIRST' or 'NULLS LAST'");
         }
-        return sorted(c, a, down, first_);
+        return .{ .down = down, .nulls_first = first_ };
+    }
+
+    fn sort(c: *Context, a: []const Value) Error!Value {
+        const how = try orderOf(c, a);
+        return sorted(c, a, how.down, how.nulls_first);
     }
 
     fn sort_down(c: *Context, a: []const Value) Error!Value {
@@ -586,6 +817,42 @@ const run = struct {
 
     // --- Maps
 
+    fn from_entries(c: *Context, a: []const Value) Error!Value {
+        const entry = elementOf(c.types[0]);
+        const types = entry.parts.?.types;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (try cellsOf(c, 0, a[0])) |cell| {
+            const pair = if (cell == .bytes) try boxed.elementsOf(c.arena, entry, cell.bytes) else &.{};
+            if (pair.len != 2 or pair[0] == .null) return c.refuse("a key cannot be NULL");
+            if ((try seen.getOrPut(c.arena, try keyOf(c.arena, types[0], pair[0]))).found_existing) return c.refuse("a key is there twice");
+        }
+        return a[0];
+    }
+
+    /// The last value of each key, at the place where the key was first.
+    fn merge(c: *Context, a: []const Value) Error!Value {
+        const entry = elementOf(c.to);
+        var found: std.StringArrayHashMapUnmanaged(Cell) = .empty;
+        var any = false;
+        for (a, 0..) |v, i| if (v != .null) {
+            any = true;
+            for (try cellsOf(c, i, v)) |cell| if (cell == .bytes) {
+                const pair = try boxed.elementsOf(c.arena, entry, cell.bytes);
+                if (pair.len == 2) try found.put(c.arena, try keyOf(c.arena, entry.parts.?.types[0], pair[0]), cell);
+            };
+        };
+        return if (any) listResult(c, found.values()) else .null;
+    }
+
+    fn lookup(c: *Context, a: []const Value) Error!Value {
+        const entry = elementOf(c.types[0]);
+        for (try cellsOf(c, 0, a[0])) |cell| if (cell == .bytes) {
+            const pair = try boxed.elementsOf(c.arena, entry, cell.bytes);
+            if (pair.len == 2 and try order(c.arena, entry.parts.?.types[0], pair[0], cellOf(a[1])) == .eq) return listResult(c, pair[1..]);
+        };
+        return listResult(c, &.{});
+    }
+
     fn half(c: *Context, a: []const Value, which: usize) Error!Value {
         const entry = elementOf(c.types[0]);
         var out: std.ArrayList(Cell) = .empty;
@@ -654,6 +921,14 @@ test "any bytes and values give a result" {
                     .keys, .values, .entries, .has_key => if (i == 0) map else t,
                     .to_text, .sort => if (i == 0) list else text,
                     .contains, .position, .append => if (i == 0) list else t,
+                    .resize => if (i == 0) list else if (i == 1) whole else t,
+                    .times => if (i == 0) list else whole,
+                    .where, .select => if (i == 0) list else try listOf(round.allocator(), whole),
+                    .grade_up => if (i == 0) list else text,
+                    .distance, .cosine_similarity, .cosine_distance, .dot, .negative_dot, .cross => try listOf(round.allocator(), .{ .kind = .double }),
+                    .from_entries, .merge => map,
+                    .lookup => if (i == 0) map else t,
+                    .zip => list,
                     .prepend => if (i == 1) list else t,
                     .make, .pack => t,
                     .flatten => try listOf(round.allocator(), list),
@@ -664,8 +939,9 @@ test "any bytes and values give a result" {
             }
             const n: usize = switch (op) {
                 .slice => 3 + @as(usize, @intFromBool(r.boolean())),
-                .map, .extract, .field, .contains, .has_any, .has_all, .position, .append, .prepend, .split, .split_pattern, .matches, .has_key => 2,
-                .make, .pack, .concat => r.intRangeAtMost(usize, 1, 4),
+                .map, .extract, .field, .contains, .has_any, .has_all, .position, .append, .prepend, .split, .split_pattern, .matches, .has_key, .times, .where, .select, .intersect, .distance, .cosine_similarity, .cosine_distance, .dot, .negative_dot, .cross, .lookup => 2,
+                .resize => 2 + @as(usize, @intFromBool(r.boolean())),
+                .make, .pack, .concat, .zip, .merge => r.intRangeAtMost(usize, 1, 4),
                 .range, .series => r.intRangeAtMost(usize, 1, 3),
                 else => 1,
             };
@@ -681,7 +957,12 @@ test "any bytes and values give a result" {
                 .split, .split_pattern, .matches => try listOf(round.allocator(), text),
                 .contains, .has_any, .has_all, .has_key => .{ .kind = .boolean },
                 .length, .position, .unique, .count => whole,
-                .avg, .product => .{ .kind = .double },
+                .avg, .product, .distance, .cosine_similarity, .cosine_distance, .dot, .negative_dot => .{ .kind = .double },
+                .cross => try listOf(round.allocator(), .{ .kind = .double }),
+                .grade_up => try listOf(round.allocator(), whole),
+                .from_entries, .merge => map,
+                .lookup => try listOf(round.allocator(), whole),
+                .zip => try listOf(round.allocator(), try recordOf(round.allocator(), &.{}, types[0..n].ptr[0..n])),
                 .to_text => text,
                 else => list,
             };

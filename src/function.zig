@@ -108,6 +108,16 @@ pub const wide = struct {
     /// Two columns with the upper and the lower half.
     pub const join: Function = .{ .name = "sum", .takes = &.{ .int, .int }, .gives = .any, .run = wideJoin };
 };
+/// In a unit of some seconds, without what is above the most.
+pub const zone_offset: Function = .{ .name = "", .takes = &.{ .any, .int, .int }, .gives = .int, .run = zoneOffset };
+pub const change_any: Function = .{ .name = "", .takes = &.{}, .gives = .any, .run = changeAny };
+pub const strftime_zoned: Function = .{ .name = "strftime", .takes = &.{ .any, .text }, .gives = .text, .run = strftimeZoned };
+pub const strptime_zoned: Function = .{ .name = "strptime", .takes = &.{ .text, .text, .int }, .gives = .timestamp, .run = strptimeZoned };
+pub const try_strptime_zoned: Function = .{ .name = "try_strptime", .takes = &.{ .text, .text, .int }, .gives = .timestamp, .run = tryStrptimeZoned };
+/// A text whose zone has its offset, and not its name, and the address of the zones that are known.
+pub const offset_for_name: Function = .{ .name = "", .takes = &.{ .text, .int }, .gives = .text, .run = offsetForName };
+/// Times from one to another, with an interval between them. The last value says if the end counts.
+pub const times: Function = .{ .name = "generate_series", .takes = &.{ .any, .any, .interval, .boolean }, .gives = .any, .run = timesBetween };
 pub const span = struct {
     pub const add: Function = .{ .name = "", .takes = &.{ .any, .interval }, .gives = .any, .run = spanAdd };
     pub const sub: Function = .{ .name = "", .takes = &.{ .any, .interval }, .gives = .any, .run = spanSub };
@@ -224,6 +234,7 @@ fn addSpan(c: *Context, to: Value, by: Interval, sign: i64) Error!Value {
         return putSpan(c, boxed.make(x.months + by.months * sign, x.days + by.days * sign, @as(i128, x.micros) + @as(i128, by.micros) * sign));
     }
     if (c.types[0].kind == .time) return .{ .int = @intCast(@mod(@as(i128, to.int) + @as(i128, by.micros) * sign, day_micros)) };
+    if (@abs(to.int) >= table.infinite_time) return to;
     if (c.types[0].isZoned()) {
         // Months and days are those of the calendar there, and hours pass everywhere.
         const zone = zones.of(c.types[0]);
@@ -317,6 +328,21 @@ fn unitSpan(comptime unit: table.TimeUnit) *const fn (*Context, []const Value) E
     }.f;
 }
 
+fn partSpan(comptime unit: f64) *const fn (*Context, []const Value) Error!Value {
+    return struct {
+        fn f(c: *Context, a: []const Value) Error!Value {
+            const v = @round(a[0].double * unit);
+            return putSpan(c, if (@abs(v) < 0x1p63) boxed.make(0, 0, @intFromFloat(v)) else null);
+        }
+    }.f;
+}
+
+/// From seconds since 1970.
+fn fromEpoch(c: *Context, a: []const Value) Error!Value {
+    const v = @round(a[0].double * 1e6);
+    return if (@abs(v) < 0x1p62) inRange(c, @intFromFloat(v)) else c.refuse("a timestamp is out of range");
+}
+
 fn partOfTime(c: *Context, a: []const Value) Error!Value {
     return partOf(c, a[0].text, .{ .micros = a[1].int }, true);
 }
@@ -339,6 +365,8 @@ fn partOf(c: *Context, name: []const u8, x: Interval, clock: bool) Error!Value {
         .quarter => @divTrunc(@rem(x.months, 12), 3) + 1,
         .year => @divTrunc(x.months, 12),
         .decade => @divTrunc(x.months, 120),
+        .century => @divTrunc(x.months, 1200),
+        .millennium => @divTrunc(x.months, 12_000),
     } };
 }
 
@@ -350,6 +378,47 @@ fn epochOfSpan(_: *Context, a: []const Value) Error!Value {
     // Years have 365.25 days here, and months 30.
     const days = @as(f64, @floatFromInt(@divTrunc(x.months, 12))) * 365.25 + @as(f64, @floatFromInt(@rem(x.months, 12))) * 30 + @as(f64, @floatFromInt(x.days));
     return .{ .double = days * 86400 + @as(f64, @floatFromInt(x.micros)) / 1e6 };
+}
+
+fn timesBetween(c: *Context, a: []const Value) Error!Value {
+    const by = boxed.intervalOf(a[2].text);
+    const signs = [_]i64{ std.math.sign(@as(i64, by.months)), std.math.sign(@as(i64, by.days)), std.math.sign(by.micros) };
+    const least = std.mem.min(i64, &signs);
+    const most = std.mem.max(i64, &signs);
+    if (least == most and least == 0) return c.refuse("the interval cannot be 0");
+    if (least < 0 and most > 0) return c.refuse("an interval of months, days and times needs one sign");
+    if (@abs(a[0].int) >= table.infinite_time or @abs(a[1].int) >= table.infinite_time) return c.refuse("a range needs finite times");
+    const own = @import("list.zig").elementOf(c.to);
+    var out: std.ArrayList(u8) = .empty;
+    var at = a[0].int;
+    const end = a[1].int;
+    var n: usize = 0;
+    while (if (most > 0) at < end else at > end) : (n += 1) {
+        if (n > 1 << 27) return c.refuse("a list of this length is not supported");
+        try boxed.append(c.arena, &out, own, .{ .int = at });
+        at = (try addSpan(c, .{ .int = at }, by, 1)).int;
+    }
+    if (at == end and a[3].int != 0) try boxed.append(c.arena, &out, own, .{ .int = at });
+    try boxed.finish(c.arena, &out);
+    return .{ .text = out.items };
+}
+
+fn zoneOffset(c: *Context, a: []const Value) Error!Value {
+    const seconds = @divTrunc(zones.of(c.types[0]).toLocal(a[0].int) - a[0].int, 1_000_000);
+    return .{ .int = @rem(@divTrunc(seconds, a[1].int), a[2].int) };
+}
+
+fn offsetForName(c: *Context, a: []const Value) Error!Value {
+    const text = std.mem.trimEnd(u8, a[0].text, " ");
+    const at = std.mem.lastIndexOfScalar(u8, text, ' ') orelse return a[0];
+    if (at < 11 or !std.ascii.isAlphabetic(text[at + 1])) return a[0];
+    const known: *const std.ArrayList(*const zones.Zone) = @ptrFromInt(@as(usize, @intCast(a[1].int)));
+    const zone = zones.known(known.items, text[at + 1 ..]) orelse return a[0];
+    const local = table.readTimestamp(text[0..at]) orelse return a[0];
+    var out: std.Io.Writer.Allocating = .init(c.arena);
+    write.writeInteger(&out.writer, .{ .kind = .timestamp }, zone.toUtc(local)) catch return error.OutOfMemory;
+    out.writer.writeAll("+00") catch return error.OutOfMemory;
+    return .{ .text = out.written() };
 }
 
 fn dateAndTime(c: *Context, a: []const Value) Error!Value {
@@ -399,8 +468,13 @@ fn randomUuid(c: *Context, a: []const Value) Error!Value {
     var bytes: [16]u8 = undefined;
     std.mem.writeInt(u64, bytes[0..8], std.hash.int(@as(u64, @bitCast(a[0].double))), .big);
     std.mem.writeInt(u64, bytes[8..], std.hash.int(@as(u64, @bitCast(a[1].double))), .big);
-    // Version 4, variant 1.
-    bytes[6] = bytes[6] & 15 | 0x40;
+    return uuidText(c, bytes, 4);
+}
+
+pub fn uuidText(c: *Context, given: [16]u8, version: u8) Error!Value {
+    var bytes = given;
+    bytes[6] = bytes[6] & 15 | version << 4;
+    // Variant 1.
     bytes[8] = bytes[8] & 63 | 0x80;
     const hex = std.fmt.bytesToHex(bytes, .lower);
     return .{ .text = try std.fmt.allocPrint(c.arena, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) };
@@ -428,7 +502,9 @@ const T = Kind.text;
 const I = Kind.int;
 const D = Kind.double;
 
-pub const list = [_]Function{
+pub const list = own_list ++ @import("format.zig").others;
+
+const own_list = [_]Function{
     // JSON
     .{ .name = "json_extract", .takes = &.{ T, I }, .gives = T, .run = jsonAt(jsonValue) },
     .{ .name = "json_extract", .takes = &.{ T, T }, .gives = T, .run = jsonAt(jsonValue) },
@@ -497,8 +573,6 @@ pub const list = [_]Function{
     .{ .name = "substr", .takes = &.{ T, I, I }, .gives = T, .run = substring },
     .{ .name = "substring", .takes = &.{ T, I }, .gives = T, .run = substring },
     .{ .name = "substr", .takes = &.{ T, I }, .gives = T, .run = substring },
-    .{ .name = "substring_grapheme", .takes = &.{ T, I, I }, .gives = T, .run = substringSimple },
-    .{ .name = "length_grapheme", .takes = &.{T}, .gives = I, .run = lengthSimple },
     .{ .name = "strip_accents", .takes = &.{T}, .gives = T, .run = stripAccents },
     .{ .name = "url_encode", .takes = &.{T}, .gives = T, .run = urlEncode },
     .{ .name = "url_decode", .takes = &.{T}, .gives = T, .run = urlDecode },
@@ -546,6 +620,8 @@ pub const list = [_]Function{
     .{ .name = "isnan", .takes = &.{D}, .gives = .boolean, .run = isNan },
     .{ .name = "isinf", .takes = &.{D}, .gives = .boolean, .run = isInf },
     .{ .name = "isfinite", .takes = &.{D}, .gives = .boolean, .run = isFinite },
+    .{ .name = "isinf", .takes = &.{.timestamp}, .gives = .boolean, .run = isEndless },
+    .{ .name = "isfinite", .takes = &.{.timestamp}, .gives = .boolean, .run = isTime },
     .{ .name = "xor", .takes = &.{ I, I }, .gives = I, .run = bitXor },
     .{ .name = "bits_and", .takes = &.{ I, I }, .gives = I, .run = bitAnd },
     .{ .name = "bits_or", .takes = &.{ I, I }, .gives = I, .run = bitOr },
@@ -591,6 +667,13 @@ pub const list = [_]Function{
     .{ .name = "to_microseconds", .takes = &.{I}, .gives = .interval, .run = unitSpan(.microsecond) },
     .{ .name = "to_quarters", .takes = &.{I}, .gives = .interval, .run = unitSpan(.quarter) },
     .{ .name = "to_decades", .takes = &.{I}, .gives = .interval, .run = unitSpan(.decade) },
+    .{ .name = "to_centuries", .takes = &.{I}, .gives = .interval, .run = unitSpan(.century) },
+    .{ .name = "to_millennia", .takes = &.{I}, .gives = .interval, .run = unitSpan(.millennium) },
+    .{ .name = "to_seconds", .takes = &.{D}, .gives = .interval, .run = partSpan(1e6) },
+    .{ .name = "to_milliseconds", .takes = &.{D}, .gives = .interval, .run = partSpan(1e3) },
+    .{ .name = "start_of_isoyear", .takes = &.{.timestamp}, .gives = .timestamp, .run = startOfIsoYear },
+    .{ .name = "to_timestamp", .takes = &.{D}, .gives = .timestamp, .run = fromEpoch },
+    .{ .name = "bucket_from", .takes = &.{ I, I, .timestamp, .timestamp }, .gives = .timestamp, .run = timeBucket },
     // An interval as its months and microseconds.
     .{ .name = "bucket_of", .takes = &.{ I, I, .timestamp }, .gives = .timestamp, .run = timeBucket },
     .{ .name = "shift_time", .takes = &.{ .timestamp, I, I }, .gives = .timestamp, .run = shiftTime },
@@ -1078,45 +1161,28 @@ fn right(_: *Context, a: []const Value) Error!Value {
     return .{ .text = text[skip(text, if (n >= 0) count(text) -| sizeOf(n) else sizeOf(0 -| n))..] };
 }
 
-fn substring(c: *Context, a: []const Value) Error!Value {
-    _ = c;
-    const text = a[0].text;
-    const all: i64 = @intCast(count(text));
-    var start = if (a[1].int < 0) all +| a[1].int else a[1].int -| 1;
-    var length = if (a.len > 2) a[2].int else std.math.maxInt(i64);
+/// Which characters a part has, from the first to behind the last. Null if it is empty.
+pub fn partRange(all: i64, from: i64, given: ?i64) ?[2]usize {
+    var start = if (from < 0) all +| from else from -| 1;
+    var length = given orelse std.math.maxInt(i64);
     if (length < 0) {
         start +|= length;
-        length = -length;
+        length = 0 -| length;
     }
     if (start < 0) {
         length +|= start;
         start = 0;
     }
-    if (length <= 0) return .{ .text = text[0..0] };
-    const from = std.math.clamp(start, 0, all);
-    const to = std.math.clamp(start +| length, from, all);
-    const at = skip(text, @intCast(from));
-    return .{ .text = text[at..][0..skip(text[at..], @intCast(to - from))] };
+    if (length <= 0) return null;
+    const first = std.math.clamp(start, 0, all);
+    return .{ @intCast(first), @intCast(std.math.clamp(start +| length, first, all)) };
 }
 
-/// Some characters consist of several code points. The rules for that are not here.
-fn simple(c: *Context, text: []const u8) Error!void {
-    var i: usize = 0;
-    while (i < text.len) {
-        const x, const n = unicode.decode(text[i..]);
-        if (unicode.joins(x)) return c.refuse("functions for graphemes do not support this text yet");
-        i += n;
-    }
-}
-
-fn substringSimple(c: *Context, a: []const Value) Error!Value {
-    try simple(c, a[0].text);
-    return substring(c, a);
-}
-
-fn lengthSimple(c: *Context, a: []const Value) Error!Value {
-    try simple(c, a[0].text);
-    return .{ .int = @intCast(count(a[0].text)) };
+fn substring(_: *Context, a: []const Value) Error!Value {
+    const text = a[0].text;
+    const from, const to = partRange(@intCast(count(text)), a[1].int, if (a.len > 2) a[2].int else null) orelse return .{ .text = text[0..0] };
+    const at = skip(text, from);
+    return .{ .text = text[at..][0..skip(text[at..], to - from)] };
 }
 
 fn stripAccents(c: *Context, a: []const Value) Error!Value {
@@ -1419,6 +1485,40 @@ fn hundreds(year: i64, size: i64) i64 {
     return if (year > 0) @divFloor(year - 1, size) + 1 else @divTrunc(year, size) - 1;
 }
 
+fn isEndless(_: *Context, a: []const Value) Error!Value {
+    return boolean(@abs(a[0].int) >= table.infinite_time);
+}
+fn isTime(_: *Context, a: []const Value) Error!Value {
+    return boolean(@abs(a[0].int) < table.infinite_time);
+}
+
+/// The Monday with which the ISO year starts.
+fn startOfIsoYear(_: *Context, a: []const Value) Error!Value {
+    if (@abs(a[0].int) >= table.infinite_time) return a[0];
+    const day = @divFloor(a[0].int, day_micros);
+    const year = table.dateFromDays(day - @mod(day + 3, 7) + 3).year;
+    const fourth = table.daysOf(year, 1, 4);
+    return .{ .int = (fourth - @mod(fourth + 3, 7)) * day_micros };
+}
+
+/// Any of the changes of time, for dates and timestamps of which some are infinite. The arguments
+/// are the value, the change, its unit, and its number of months.
+fn changeAny(c: *Context, a: []const Value) Error!Value {
+    const is_date = c.types[0].kind == .date;
+    const v = a[0].int;
+    const what: std.meta.Tag(table.TimeChange) = @enumFromInt(a[1].int);
+    const unit: table.TimeUnit = @enumFromInt(a[2].int);
+    if (@abs(v) >= @as(u64, if (is_date) table.infinite_date else table.infinite_time)) return switch (what) {
+        .to_date, .last_day => .{ .int = @as(i64, std.math.sign(v)) * table.infinite_date },
+        .to_timestamp, .truncate, .add_months => .{ .int = @as(i64, std.math.sign(v)) * table.infinite_time },
+        else => .null,
+    };
+    if (@abs(v) > @as(u64, if (is_date) table.max_days else table.max_days * day_micros)) return c.refuse("a date or timestamp is out of range");
+    return .{ .int = switch (what) {
+        inline else => |tag| table.changeTime(tag, unit, a[3].int, is_date, v),
+    } };
+}
+
 fn century(_: *Context, a: []const Value) Error!Value {
     return .{ .int = hundreds(table.dateFromDays(a[0].int).year, 100) };
 }
@@ -1433,15 +1533,29 @@ fn julian(_: *Context, a: []const Value) Error!Value {
 }
 
 fn strptime(c: *Context, a: []const Value) Error!Value {
-    const v = try parseTime(c, a[0].text, a[1].text) orelse return c.refuse("a text does not have the format of strptime");
+    const v = try parseTime(c, a[0].text, a[1].text, null) orelse return c.refuse("a text does not have the format of strptime");
     return .{ .int = v };
 }
 
-fn tryStrptime(c: *Context, a: []const Value) Error!Value {
-    return if (try parseTime(c, a[0].text, a[1].text)) |v| .{ .int = v } else .null;
+fn strptimeZoned(c: *Context, a: []const Value) Error!Value {
+    const v = try tryStrptimeZoned(c, a);
+    return if (v == .null) c.refuse("a text does not have the format of strptime") else v;
 }
 
-fn parseTime(c: *Context, text: []const u8, format: []const u8) Error!?i64 {
+fn tryStrptimeZoned(c: *Context, a: []const Value) Error!Value {
+    var zone: Offset = .{ .zones = @ptrFromInt(@as(usize, @intCast(a[2].int))) };
+    const local = try parseTime(c, a[0].text, a[1].text, &zone) orelse return .null;
+    return .{ .int = if (zone.zone) |z| z.toUtc(local) else local - zone.seconds * 1_000_000 };
+}
+
+/// What a text says about its zone.
+const Offset = struct { zones: *const std.ArrayList(*const zones.Zone), seconds: i64 = 0, zone: ?*const zones.Zone = null };
+
+fn tryStrptime(c: *Context, a: []const Value) Error!Value {
+    return if (try parseTime(c, a[0].text, a[1].text, null)) |v| .{ .int = v } else .null;
+}
+
+fn parseTime(c: *Context, text: []const u8, format: []const u8, offset: ?*Offset) Error!?i64 {
     var year: i64 = 1900;
     var month: i64 = 1;
     var day: i64 = 1;
@@ -1530,6 +1644,34 @@ fn parseTime(c: *Context, text: []const u8, format: []const u8) Error!?i64 {
                 if (t == text.len or text[t] != '%') return null;
                 t += 1;
             },
+            'z' => {
+                // +02, +0230 or +02:30
+                if (t == text.len or (text[t] != '+' and text[t] != '-')) return null;
+                const minus = text[t] == '-';
+                t += 1;
+                const start = t;
+                var seconds = (number.read(text, &t, 2) orelse return null) * 3600;
+                if (t - start != 2) return null;
+                if (t < text.len and text[t] == ':') t += 1;
+                const minutes = number.read(text, &t, 2) orelse 0;
+                if (minutes > 59) return null;
+                seconds += minutes * 60;
+                if (offset) |o| o.seconds = if (minus) -seconds else seconds;
+            },
+            'Z' => {
+                const start = t;
+                while (t < text.len and (std.ascii.isAlphanumeric(text[t]) or std.mem.indexOfScalar(u8, "_/+-", text[t]) != null)) t += 1;
+                if (offset) |o| o.zone = zones.known(o.zones.items, text[start..t]) orelse return null;
+            },
+            'c', 'x', 'X' => |x| {
+                // Others that stand for several.
+                const long = switch (x) {
+                    'c' => "%Y-%m-%d %H:%M:%S",
+                    'x' => "%Y-%m-%d",
+                    else => "%H:%M:%S",
+                };
+                return parseTime(c, text, try std.mem.concat(c.arena, u8, &.{ format[0 .. i - 1], long, format[i + 1 ..] }), offset);
+            },
             else => return c.refuse("this format of strptime is not supported yet"),
         }
     }
@@ -1547,7 +1689,14 @@ fn parseTime(c: *Context, text: []const u8, format: []const u8) Error!?i64 {
 
 fn strftime(c: *Context, a: []const Value) Error!Value {
     var out: std.Io.Writer.Allocating = .init(c.arena);
-    const ok = write.formatTime(&out.writer, a[1].text, a[0].int) catch return error.OutOfMemory;
+    const ok = write.formatTime(&out.writer, a[1].text, a[0].int, null) catch return error.OutOfMemory;
+    if (ok == null) return c.refuse("the pattern of strftime is not supported yet");
+    return .{ .text = out.written() };
+}
+
+fn strftimeZoned(c: *Context, a: []const Value) Error!Value {
+    var out: std.Io.Writer.Allocating = .init(c.arena);
+    const ok = write.formatTime(&out.writer, a[1].text, a[0].int, zones.of(c.types[0])) catch return error.OutOfMemory;
     if (ok == null) return c.refuse("the pattern of strftime is not supported yet");
     return .{ .text = out.written() };
 }
@@ -1556,11 +1705,7 @@ fn strftime(c: *Context, a: []const Value) Error!Value {
 fn dateSub(c: *Context, a: []const Value) Error!Value {
     const from = a[1].int;
     const to = a[2].int;
-    const unit = for (std.enums.values(table.TimeUnit)) |u| {
-        const name = @tagName(u);
-        const given = a[0].text;
-        if (std.ascii.eqlIgnoreCase(given, name) or (given.len == name.len + 1 and std.ascii.startsWithIgnoreCase(given, name) and (given[name.len] | 0x20) == 's')) break u;
-    } else return c.refuse("this unit of time is not supported");
+    const unit = table.TimeUnit.named(a[0].text) orelse return c.refuse("this unit of time is not supported");
     if (unit.micros()) |size| return .{ .int = @divTrunc(to - from, size) };
     const size = unit.months().?;
     const low = @min(from, to);
@@ -1596,17 +1741,21 @@ fn timeBucket(c: *Context, a: []const Value) Error!Value {
     const months = a[0].int;
     const micros = a[1].int;
     if (months < 0 or micros < 0 or (months > 0) == (micros > 0)) return c.refuse("time_bucket needs an interval above 0 of months, or of days and times");
+    if (@abs(a[2].int) >= table.infinite_time) return a[2];
     if (months > 0) {
         // They are counted from 2000-01-01, and others from Monday, 2000-01-03.
         const d = table.dateFromDays(@divFloor(a[2].int, day_micros));
-        const at = @divFloor((d.year - 2000) * 12 + d.month - 1, months) * months + 2000 * 12;
+        const from = if (a.len > 3) table.dateFromDays(@divFloor(a[3].int, day_micros)) else table.Date{ .year = 2000, .month = 1, .day = 1 };
+        const zero = from.year * 12 + from.month - 1;
+        const at = @divFloor(d.year * 12 + d.month - 1 - zero, months) * months + zero;
         return inRange(c, @as(i128, table.dayOf(@divFloor(at, 12), @mod(at, 12) + 1, 1) orelse return c.refuse("a date is out of range")) * day_micros);
     }
-    const origin = 10959 * day_micros;
-    return inRange(c, @as(i128, @divFloor(a[2].int - origin, micros)) * micros + origin);
+    const origin: i128 = if (a.len > 3) a[3].int else 10959 * day_micros;
+    return inRange(c, @divFloor(a[2].int - origin, micros) * micros + origin);
 }
 
 fn shiftTime(c: *Context, a: []const Value) Error!Value {
+    if (@abs(a[0].int) >= table.infinite_time) return a[0];
     if (@abs(a[1].int) > 1_200_000 or @abs(a[2].int) > table.max_days * day_micros) return c.refuse("an interval goes up to 100000 years");
     const moved = if (a[1].int == 0) a[0].int else table.changeTime(.add_months, .day, a[1].int, false, a[0].int);
     return inRange(c, @as(i128, moved) + a[2].int);

@@ -84,7 +84,7 @@ pub fn within(z: *const Zone, arena: Allocator, t: table.Type) Allocator.Error!t
     const types = try arena.alloc(table.Type, parts.types.len);
     for (types, parts.types) |*to, x| to.* = try within(z, arena, x);
     const own = try arena.create(table.Parts);
-    own.* = .{ .names = parts.names, .types = types };
+    own.* = .{ .names = parts.names, .types = types, .size = parts.size };
     var result = t;
     result.parts = own;
     return result;
@@ -105,6 +105,13 @@ pub const utc: Zone = .{ .name = "UTC", .parts = .{ .zone = &utc } };
 pub fn of(t: table.Type) *const Zone {
     const parts = t.parts orelse return &utc;
     return parts.zone orelse &utc;
+}
+
+/// One of those that were read before. Null if it is none of them.
+pub fn known(list: []const *const Zone, name: []const u8) ?*const Zone {
+    for ([_][]const u8{ "UTC", "GMT", "Etc/UTC", "Z" }) |other| if (std.ascii.eqlIgnoreCase(name, other)) return &utc;
+    for (list) |z| if (std.ascii.eqlIgnoreCase(z.name, name)) return z;
+    return null;
 }
 
 /// What the end of a zone file says about all later years, such as CET-1CEST,M3.5.0,M10.5.0/3.
@@ -239,8 +246,7 @@ pub const Zones = struct {
 
     /// Null if there is no zone of this name, or if the system has no files about zones.
     pub fn find(z: *Zones, gpa: Allocator, io: std.Io, name: []const u8) Allocator.Error!?*const Zone {
-        for ([_][]const u8{ "UTC", "GMT", "Etc/UTC", "Z" }) |other| if (std.ascii.eqlIgnoreCase(name, other)) return &utc;
-        for (z.list.items) |known| if (std.mem.eql(u8, known.name, name)) return known;
+        if (known(z.list.items, name)) |old| return old;
         if (name.len == 0 or name.len > 60 or name[0] == '/' or std.mem.indexOf(u8, name, "..") != null) return null;
         for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "/_+-", c) == null) return null;
         if (@import("builtin").os.tag == .freestanding) return null;

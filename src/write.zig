@@ -103,6 +103,7 @@ pub fn writeInteger(w: *Writer, t: table.Type, v: i64) Writer.Error!void {
         .boolean => try w.writeAll(if (v != 0) "true" else "false"),
         .date => try writeDate(w, v),
         .timestamp => {
+            if (@abs(v) >= table.infinite_time) return w.writeAll(if (v < 0) "-infinity" else "infinity");
             const local = if (t.isZoned()) zones.of(t).toLocal(v) else v;
             const day = @divFloor(local, table.day_micros);
             try writeDate(w, day);
@@ -138,14 +139,17 @@ pub fn writeClock(w: *Writer, micros: u64) Writer.Error!void {
 }
 
 fn writeDate(w: *Writer, days: i64) Writer.Error!void {
+    if (@abs(days) >= table.infinite_date) return w.writeAll(if (days < 0) "-infinity" else "infinity");
     const d = table.dateFromDays(days);
     if (d.year < 0) try w.writeByte('-');
     try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @abs(d.year), d.month, d.day });
 }
 
-/// Text for a date or timestamp by a pattern: %Y %y %m %d %H %M %S %f %j %a %A %b %B %%.
-/// Null if the pattern has something else.
-pub fn formatTime(w: *Writer, pattern: []const u8, micros: i64) Writer.Error!?void {
+/// Text for a date or timestamp by a pattern. Null if the pattern has something that is not known.
+/// With a zone, the time is one in UTC.
+pub fn formatTime(w: *Writer, pattern: []const u8, given: i64, zone: ?*const zones.Zone) Writer.Error!?void {
+    if (@abs(given) >= table.infinite_time) return try w.writeAll(if (given < 0) "-infinity" else "infinity");
+    const micros = if (zone) |z| z.toLocal(given) else given;
     const day = @divFloor(micros, table.day_micros);
     const second: u64 = @intCast(@divFloor(micros - day * table.day_micros, 1_000_000));
     const d = table.dateFromDays(day);
@@ -198,6 +202,28 @@ pub fn formatTime(w: *Writer, pattern: []const u8, micros: i64) Writer.Error!?vo
             'b' => try w.writeAll(month[0..3]),
             'B' => try w.writeAll(month),
             '%' => try w.writeByte('%'),
+            // The weeks of the year before its first Sunday, or Monday, have the number 0.
+            'U', 'W' => |first| {
+                const of_year = table.changeTime(.doy, .day, 0, true, day) - 1;
+                const since = @mod(day + @as(i64, if (first == 'U') 4 else 3), 7);
+                try w.print("{d:0>2}", .{@as(u64, @intCast(@divFloor(of_year + 7 - since, 7)))});
+            },
+            'V' => try w.print("{d:0>2}", .{@as(u64, @intCast(table.changeTime(.part, .week, 0, true, day)))}),
+            'G' => {
+                const thursday = day - @mod(day + 3, 7) + 3;
+                try w.print("{d:0>4}", .{@abs(table.dateFromDays(thursday).year)});
+            },
+            'h' => try w.writeAll(month[0..3]),
+            'x' => try writeDate(w, day),
+            'X', 'c' => |x| {
+                if (x == 'c') {
+                    try writeDate(w, day);
+                    try w.writeByte(' ');
+                }
+                try writeClock(w, second * 1_000_000);
+            },
+            'z' => if (zone) |z| try z.writeOffset(w, given) else try w.writeAll("+00"),
+            'Z' => if (zone) |z| try w.writeAll(z.name),
             else => return null,
         }
     }

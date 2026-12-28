@@ -53,6 +53,184 @@ pub fn joins(c: u21) bool {
         (c >= 0x20d0 and c < 0x2100) or (c >= 0xfe00 and c < 0xfe30) or c >= 0x1f000;
 }
 
+const data = @embedFile("unicode.bin");
+
+/// One of the lists of `unicode.bin`, which `test/unicode.py` describes.
+fn Records(comptime size: usize) type {
+    return struct {
+        bytes: []const u8,
+
+        const Self = @This();
+
+        fn len(r: Self) usize {
+            return r.bytes.len / size;
+        }
+
+        fn number(r: Self, i: usize, comptime at: usize, comptime T: type) T {
+            return std.mem.readInt(T, r.bytes[i * size + at ..][0..@divExact(@bitSizeOf(T), 8)], .little);
+        }
+
+        /// The last one that starts at the character or before it.
+        fn find(r: Self, c: u21) ?usize {
+            var low: usize = 0;
+            var high = r.len();
+            while (low < high) {
+                const middle = (low + high) / 2;
+                if (r.number(middle, 0, u24) & 0x7fffff <= c) low = middle + 1 else high = middle;
+            }
+            return if (low == 0) null else low - 1;
+        }
+    };
+}
+
+const decompositions: Records(9) = .{ .bytes = part(0) };
+const classes: Records(6) = .{ .bytes = part(1) };
+const extending: Records(5) = .{ .bytes = part(2) };
+
+fn part(comptime which: usize) []const u8 {
+    comptime {
+        var at: usize = 0;
+        for ([_]usize{ 9, 6, 5 }, 0..) |size, i| {
+            const n = std.mem.readInt(u32, data[at..][0..4], .little);
+            if (i == which) return data[at + 4 ..][0 .. n * size];
+            at += 4 + n * size;
+        }
+        unreachable;
+    }
+}
+
+fn classOf(c: u21) u8 {
+    const i = classes.find(c) orelse return 0;
+    return if (c - classes.number(i, 0, u24) < classes.number(i, 3, u16)) classes.number(i, 5, u8) else 0;
+}
+
+/// Whether it belongs to the character before it.
+fn extends(c: u21) bool {
+    if (c < 0x300) return false;
+    const i = extending.find(c) orelse return false;
+    return c - extending.number(i, 0, u24) < extending.number(i, 3, u16);
+}
+
+/// How many bytes the first `n` characters take.
+pub fn first(text: []const u8, n: usize) usize {
+    var i: usize = 0;
+    var left = n;
+    while (left > 0 and i < text.len) : (left -= 1) i += decode(text[i..])[1];
+    return i;
+}
+
+/// How many bytes the first character takes, with all that belongs to it: accents, the parts of an
+/// emoji, both halves of a flag, and the letters of a Korean syllable.
+pub fn grapheme(text: []const u8) usize {
+    var before, var i = decode(text);
+    var flags: usize = @intFromBool(isFlag(before));
+    while (i < text.len) {
+        const c, const n = decode(text[i..]);
+        const joined = extends(c) or c == 0x200d or (before == 0x200d and c >= 0x2190) or (isFlag(c) and flags == 1) or
+            (before >= 0x1100 and before < 0x1160 and c >= 0x1100 and c < 0x1200) or (before >= 0x1160 and before < 0x11a8 and c >= 0x1160 and c < 0x1200) or
+            (before >= 0x11a8 and before < 0x1200 and c >= 0x11a8 and c < 0x1200) or (before >= 0xac00 and before < 0xd7a4 and c >= 0x1160 and c < 0x1200);
+        if (!joined) break;
+        flags += @intFromBool(isFlag(c));
+        before = c;
+        i += n;
+    }
+    return i;
+}
+
+fn isFlag(c: u21) bool {
+    return c >= 0x1f1e6 and c <= 0x1f1ff;
+}
+
+/// The text with characters such as é in one piece and not two: the form NFC. Bytes that are not
+/// UTF-8 stay.
+pub fn composed(gpa: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    for (text) |b| {
+        // All below U+0300 is composed already.
+        if (b >= 0xcc) break;
+    } else return text;
+    if (!std.unicode.utf8ValidateSlice(text)) return text;
+    var list: std.ArrayList(u21) = try .initCapacity(gpa, text.len);
+    defer list.deinit(gpa);
+    var i: usize = 0;
+    while (i < text.len) {
+        const c, const n = decode(text[i..]);
+        try split(gpa, &list, c);
+        i += n;
+    }
+    // Marks on one character have an order.
+    const all = list.items;
+    for (1..all.len) |k| {
+        const class = classOf(all[k]);
+        if (class == 0) continue;
+        var at = k;
+        while (at > 0 and classOf(all[at - 1]) > class) : (at -= 1) std.mem.swap(u21, &all[at], &all[at - 1]);
+    }
+    var kept: usize = 0;
+    var starter: ?usize = null;
+    var last_class: ?u8 = null;
+    for (all) |c| {
+        const class = classOf(c);
+        if (starter) |s| if (last_class == null or last_class.? < class) if (join(all[s], c)) |whole| {
+            all[s] = whole;
+            continue;
+        };
+        if (class == 0) starter = kept;
+        last_class = if (class == 0) null else class;
+        all[kept] = c;
+        kept += 1;
+    }
+    var out: std.ArrayList(u8) = try .initCapacity(gpa, text.len);
+    errdefer out.deinit(gpa);
+    for (all[0..kept]) |c| {
+        var buffer: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(c, &buffer) catch unreachable; // it was in a text
+        try out.appendSlice(gpa, buffer[0..n]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn split(gpa: Allocator, list: *std.ArrayList(u21), c: u21) Allocator.Error!void {
+    if (c < 0xc0) return list.append(gpa, c);
+    if (c >= 0xac00 and c < 0xd7a4) {
+        const n = c - 0xac00;
+        try list.appendSlice(gpa, &.{ 0x1100 + n / 588, 0x1161 + n % 588 / 28 });
+        if (n % 28 > 0) try list.append(gpa, 0x11a7 + n % 28);
+        return;
+    }
+    if (decompositions.find(c)) |i| if (decompositions.number(i, 0, u24) & 0x7fffff == c) {
+        try split(gpa, list, @intCast(decompositions.number(i, 3, u24)));
+        const second = decompositions.number(i, 6, u24);
+        return if (second != 0) list.append(gpa, @intCast(second));
+    };
+    return list.append(gpa, c);
+}
+
+/// The character that has both. Null if there is none.
+fn join(a: u21, b: u21) ?u21 {
+    if (a >= 0x1100 and a < 0x1113 and b >= 0x1161 and b < 0x1176) return 0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28;
+    if (a >= 0xac00 and a < 0xd7a4 and (a - 0xac00) % 28 == 0 and b > 0x11a7 and b < 0x11c3) return a + b - 0x11a7;
+    if (b < 0x300) return null;
+    for (0..decompositions.len()) |i| if (decompositions.number(i, 6, u24) == b and decompositions.number(i, 3, u24) == a) {
+        const c = decompositions.number(i, 0, u24);
+        return if (c >> 23 != 0) null else @intCast(c);
+    };
+    return null;
+}
+
+test composed {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{ .{ "e\u{301}", "é" }, .{ "é", "é" }, .{ "a\u{323}\u{302}", "ậ" }, .{ "a\u{302}\u{323}", "ậ" }, .{ "\u{1112}\u{1161}\u{11ab}", "한" }, .{ "\u{212b}", "Å" }, .{ "\u{958}", "\u{915}\u{93c}" }, .{ "한글 ü", "한글 ü" } }) |x| {
+        const got = try composed(gpa, x[0]);
+        defer if (got.ptr != x[0].ptr) gpa.free(got);
+        try std.testing.expectEqualStrings(x[1], got);
+    }
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: Allocator) !void {
+            a.free(try composed(a, "e\u{301}e\u{301}"));
+        }
+    }.run, .{});
+}
+
 /// Every character of a text through a function. Bytes that are not UTF-8 stay.
 pub fn map(gpa: Allocator, text: []const u8, comptime f: fn (u21) u21) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = try .initCapacity(gpa, text.len + 8);

@@ -927,7 +927,8 @@ fn encodeType(out: *Out, t: table.Type) Allocator.Error!void {
     for ([_]u8{ kindCode(t.kind), t.scale, t.precision, t.bits, formCode(t.form) }) |x| try out.int(u8, x);
     // A zone is one of the session, not of the file.
     const parts = if (t.isZoned()) return else t.parts orelse return;
-    try out.int(u32, @intCast(parts.names.len));
+    // An array has its length where others have the number of names.
+    try out.int(u32, if (t.is(.list)) parts.size else @intCast(parts.names.len));
     for (parts.names) |name| try out.text(name);
     try out.int(u32, @intCast(parts.types.len));
     for (parts.types) |x| try encodeType(out, x);
@@ -968,8 +969,10 @@ fn decodeType(in: *In, arena: Allocator, from: u32, depth: usize) error{ OutOfMe
     const parts = try arena.create(table.Parts);
     const n = try in.int(u32);
     // Each takes some bytes.
-    if (n > in.bytes.len or n > 1 << 16 or (names == 0 and n != 0) or (t.form == .member and n == 0)) return error.Damaged;
-    const own_names = try arena.alloc([]const u8, n);
+    const size = if (t.is(.list)) n else 0;
+    if (size > table.max_array) return error.Damaged;
+    if (size == 0 and (n > in.bytes.len or n > 1 << 16) or (names == 0 and n != size) or (t.form == .member and n == 0)) return error.Damaged;
+    const own_names = try arena.alloc([]const u8, n - size);
     for (own_names) |*name| name.* = try arena.dupe(u8, try in.text());
     const m = try in.int(u32);
     if (m > in.bytes.len or (types == 0) != (m == 0) or (t.form != .record and m > 1)) return error.Damaged;
@@ -977,7 +980,7 @@ fn decodeType(in: *In, arena: Allocator, from: u32, depth: usize) error{ OutOfMe
     const own_types = try arena.alloc(table.Type, m);
     for (own_types) |*x| x.* = try decodeType(in, arena, from, depth + 1);
     if (t.form == .map and (!own_types[0].is(.record) or own_types[0].parts.?.types.len != 2)) return error.Damaged;
-    parts.* = .{ .names = own_names, .types = own_types };
+    parts.* = .{ .names = own_names, .types = own_types, .size = size };
     t.parts = parts;
     return t;
 }

@@ -52,7 +52,7 @@ fn printWide(w: *Writer, v: i128, scale: u8) Writer.Error!void {
     if (scale > 0) try w.print(".{d:0>[1]}", .{ @abs(v) % unit, @as(usize, scale) });
 }
 
-fn parseWide(text: []const u8, scale: u8) ?i128 {
+pub fn parseWide(text: []const u8, scale: u8) ?i128 {
     var at: usize = 0;
     const negative = text.len > 0 and text[0] == '-';
     if (text.len > 0 and (negative or text[0] == '+')) at = 1;
@@ -162,15 +162,16 @@ pub fn parseInterval(text: []const u8) ?Interval {
         }
         const n = parseWide(word, 9) orelse return null;
         if (@abs(n) > 1 << 80) return null;
-        var unit = parts.next() orelse return null;
-        if (unit.len > 1 and std.ascii.endsWithIgnoreCase(unit, "s")) unit.len -= 1;
-        const u = for (std.enums.values(table.TimeUnit)) |u| {
-            if (std.ascii.eqlIgnoreCase(unit, @tagName(u))) break u;
-        } else return null;
+        const unit = parts.next() orelse return null;
+        const u = table.TimeUnit.named(unit) orelse return null;
         const one = power(9);
         if (u.months()) |by| {
-            if (@rem(n, one) != 0) return null;
-            months += @divTrunc(n, one) * by;
+            // What is left of a month is in days of 30 to the month.
+            const own = n * by;
+            const more = @rem(own, one) * 30;
+            months += @divTrunc(own, one);
+            days += @divTrunc(more, one);
+            micros += @divTrunc(@rem(more, one) * table.day_micros, one);
         } else if (u == .day or u == .week) {
             const own = n * @as(i128, if (u == .week) 7 else 1);
             days += @divTrunc(own, one);
@@ -217,7 +218,7 @@ pub fn common(arena: Allocator, x: Type, y: Type) Allocator.Error!?Type {
     const types = try arena.alloc(Type, a.types.len);
     for (types, a.types, b.types) |*to, m, n| to.* = try common(arena, m, n) orelse return null;
     const parts = try arena.create(table.Parts);
-    parts.* = .{ .names = a.names, .types = types };
+    parts.* = .{ .names = a.names, .types = types, .size = if (a.size == b.size) a.size else 0 };
     var result = x;
     result.parts = parts;
     return result;
@@ -351,6 +352,7 @@ pub fn cast(arena: Allocator, from: Type, to: Type, cell: Cell) Allocator.Error!
         if (from.form == .record and inner.types.len != outer.types.len) return null;
         var out: std.ArrayList(u8) = .empty;
         var x: Elements = .{ .arena = arena, .type = from, .bytes = cell.bytes };
+        if (outer.size > 0 and from.form == .list and (try elementsOf(arena, from, cell.bytes)).len != outer.size) return null;
         while (try x.next()) |element| {
             const i = if (from.form == .record) x.index - 1 else 0;
             try append(arena, &out, outer.types[i], try cast(arena, inner.types[i], outer.types[i], element) orelse return null);
@@ -358,16 +360,19 @@ pub fn cast(arena: Allocator, from: Type, to: Type, cell: Cell) Allocator.Error!
         if (from.form != .record) try finish(arena, &out);
         return .{ .bytes = out.items };
     }
+    if (from.isZoned() and @abs(cell.int) >= table.infinite_time and to.kind == .timestamp) return cell;
     if (from.isZoned()) {
         const local: Cell = .{ .int = zones.of(from).toLocal(cell.int) };
         return cast(arena, .{ .kind = .timestamp }, to, local);
     }
     if (to.isZoned()) {
         const local = try cast(arena, from, .{ .kind = .timestamp }, cell) orelse return null;
+        if (@abs(local.int) >= table.infinite_time) return local;
         return .{ .int = zones.of(to).toUtc(local.int) };
     }
     if (from.kind == .timestamp and to.kind == .timestamp) return cell;
-    if (from.kind == .date and to.kind == .timestamp) return .{ .int = std.math.mul(i64, cell.int, table.day_micros) catch return null };
+    if (from.kind == .date and to.kind == .timestamp) return .{ .int = if (@abs(cell.int) >= table.infinite_date) @as(i64, std.math.sign(cell.int)) * table.infinite_time else std.math.mul(i64, cell.int, table.day_micros) catch return null };
+    if (from.kind == .timestamp and @abs(cell.int) >= table.infinite_time) return if (to.kind == .date) .{ .int = @as(i64, std.math.sign(cell.int)) * table.infinite_date } else null;
     if (from.kind == .timestamp and to.kind == .date) return .{ .int = @divFloor(cell.int, table.day_micros) };
     if (from.kind == .timestamp and to.kind == .time) return .{ .int = @mod(cell.int, table.day_micros) };
     if (from.kind == .double) {
@@ -644,7 +649,9 @@ const Nested = struct {
             for (cells, parts.types) |cell, own| try append(p.arena, &out, own, cell);
             return .{ .bytes = out.items };
         }
+        var n: usize = 0;
         if (!p.accept(close)) while (true) {
+            n += 1;
             if (t.form == .map) {
                 const own = parts.types[0].parts.?.types;
                 var pair: std.ArrayList(u8) = .empty;
@@ -656,6 +663,7 @@ const Nested = struct {
             if (p.accept(close)) break;
             if (!p.accept(',')) return null;
         };
+        if (parts.size > 0 and n != parts.size) return null;
         try finish(p.arena, &out);
         return .{ .bytes = out.items };
     }

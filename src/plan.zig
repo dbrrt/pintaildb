@@ -16,6 +16,7 @@ const rewrite = @import("rewrite.zig").rewrite;
 const Allocator = std.mem.Allocator;
 const boxed = @import("boxed.zig");
 const functions = @import("function.zig");
+const formats = @import("format.zig");
 const nesting = @import("list.zig");
 const zoning = @import("zone.zig");
 const storage = @import("store.zig");
@@ -1459,10 +1460,13 @@ pub fn hasWindow(e: *const Expr) bool {
 /// it is better if the other conditions have dropped rows before.
 /// Whether a function may be computed for each row, and not in vectors or for each string.
 fn perRow(name: []const u8, args: []const *const Expr) bool {
-    for ([_][]const u8{ "concat", "concat_ws", "random", "nextval", "to_days", "to_months", "to_years", "to_hours", "to_minutes", "to_seconds", "to_weeks", "unnest", "list_aggregate", "array_aggregate" }) |known| if (std.ascii.eqlIgnoreCase(known, name)) return true;
+    for ([_][]const u8{ "concat", "concat_ws", "random", "nextval", "to_days", "to_months", "to_years", "to_hours", "to_minutes", "to_seconds", "to_weeks", "unnest", "list_aggregate", "array_aggregate", sql.lambda }) |known| if (std.ascii.eqlIgnoreCase(known, name)) return true;
     if (nesting.find(name)) |op| if (!nesting.isShared(op, name)) return true;
     var varying: usize = 0;
-    for (args) |a| varying += @intFromBool(!isConstant(a));
+    for (args) |a| {
+        varying += @intFromBool(!isConstant(a));
+        if (a.* == .call and a.call.name.ptr == sql.lambda.ptr) return true;
+    }
     var text = false;
     var from: usize = 0;
     while (functions.find(name, args.len, from)) |i| : (from = i + 1) {
@@ -2223,7 +2227,9 @@ pub const Block = struct {
             if (sql.equal(r.name, name)) break true;
         } else false;
         if (!known and !try o.block.sees(name)) {
-            const node = try o.block.outside(name) orelse return null;
+            const own = if (o.block.grouping) |g| g.block else o.block;
+            const said = name.table == null and (namedItem(o.block.items, name.name) != null or namedItem(own.items, name.name) != null);
+            const node = if (said) try o.block.value(try b.e.node_(.{ .column = name })) else try o.block.outside(name) orelse return null;
             const n = o.block.at(node);
             if (n.op == .constant or n.op == .null) return try b.add(n);
         }
@@ -2453,6 +2459,7 @@ pub const Block = struct {
                     return b.call("coalesce", &.{ try b.placeOf(m.shown), try b.placeOf(m.hidden) });
                 const place = try b.resolve(c) orelse {
                     if (c.table == null) if (try b.nowNamed(c.name)) |node| return node;
+                    if (c.table == null) for ([_][]const u8{ "current_schema", "current_catalog", "current_user", "session_user", "user", "current_role" }) |word| if (std.ascii.eqlIgnoreCase(c.name, word)) return (try b.fact(word, &.{})).?;
                     if (try b.fieldOf(c)) |e_| return b.value(e_);
                     const item = (if (c.table == null) namedItem(b.items, c.name) else null) orelse
                         return try b.outside(c) orelse b.noColumn(c);
@@ -2714,11 +2721,11 @@ pub const Block = struct {
                 if (isLength(right_expr)) {
                     const moment = try b.value(left_expr);
                     if (b.at(moment).type.isZoned()) return (try b.specialArith(if (op == .add) .add else .sub, moment, try b.value(right_expr))).?;
-                    if (b.isMoment(moment)) return if (right_expr.* == .interval) b.shift(moment, right_expr.interval, op == .sub) else b.shiftBy(moment, (try b.lengthOfTime(right_expr)).?, op == .sub);
+                    if (b.isMoment(moment)) return if (right_expr.* == .interval) b.shift(moment, right_expr.interval, op == .sub) else if (try b.lengthOfTime(right_expr)) |by| b.shiftBy(moment, by, op == .sub) else (try b.specialArith(if (op == .add) .add else .sub, moment, try b.value(right_expr))).?;
                 }
                 if (op == .add and isLength(left_expr)) {
                     const moment = try b.value(right_expr);
-                    if (b.isMoment(moment)) return if (left_expr.* == .interval) b.shift(moment, left_expr.interval, false) else b.shiftBy(moment, (try b.lengthOfTime(left_expr)).?, false);
+                    if (b.isMoment(moment)) return if (left_expr.* == .interval) b.shift(moment, left_expr.interval, false) else if (try b.lengthOfTime(left_expr)) |by| b.shiftBy(moment, by, false) else (try b.specialArith(.add, moment, try b.value(left_expr))).?;
                 }
             },
             else => {},
@@ -3124,8 +3131,7 @@ pub const Block = struct {
         if (e.* != .call or e.call.args.len != 1 or e.call.name.len < 6) return false;
         const name = e.call.name;
         if (!std.ascii.startsWithIgnoreCase(name, "to_") or (name[name.len - 1] | 0x20) != 's') return false;
-        for (std.enums.values(table.TimeUnit)) |u| if (std.ascii.eqlIgnoreCase(name[3 .. name.len - 1], @tagName(u))) return true;
-        return false;
+        return table.TimeUnit.named(name[3..]) != null;
     }
 
     /// An interval that is computed from numbers, such as to_days(n). Null if it is none.
@@ -3137,13 +3143,13 @@ pub const Block = struct {
         if (e.* != .call or e.call.args.len != 1 or e.call.name.len < 6) return null;
         const name = e.call.name;
         if (!std.ascii.startsWithIgnoreCase(name, "to_") or (name[name.len - 1] | 0x20) != 's') return null;
-        for (std.enums.values(table.TimeUnit)) |u| if (std.ascii.eqlIgnoreCase(name[3 .. name.len - 1], @tagName(u))) {
+        if (table.TimeUnit.named(name[3..])) |u| {
             const n = try b.value(e.call.args[0]);
-            if (b.at(n).op != .null and b.at(n).type.kind != .bigint) return b.e.diag.failAt(name, "{s} needs a whole number", .{name});
+            if (b.at(n).op != .null and b.at(n).type.kind != .bigint) return null;
             const zero = try b.constantNode(.{ .kind = .bigint }, 0);
             const amount = try b.arith(.mul, n, try b.constantNode(.{ .kind = .bigint }, u.micros() orelse u.months().?));
             return if (u.micros() != null) .{ .months = zero, .micros = amount } else .{ .months = amount, .micros = zero };
-        };
+        }
         return null;
     }
 
@@ -3161,6 +3167,8 @@ pub const Block = struct {
         const kind = b.at(arg).type.kind;
         if (b.at(arg).op == .null) return b.nullNode(.{ .kind = .timestamp });
         if (kind != .date and kind != .timestamp) return b.fail("an interval can only be added to a date or timestamp", .{});
+        const limit: i64 = if (kind == .date) table.max_days else table.max_days * table.day_micros;
+        if (b.at(arg).min < -limit or b.at(arg).max > limit) return b.shiftBy(arg, (try b.lengthOfTime(&.{ .interval = by })).?, minus);
         const from = if (by.months != 0) try b.time(arg, .{ .add_months = sign * by.months }) else try b.time(arg, .to_timestamp);
         const micros = sign * (by.days * table.day_micros + by.micros);
         if (micros == 0) return from;
@@ -3210,7 +3218,16 @@ pub const Block = struct {
         const is_date = n.type.kind == .date;
         const limit: i64 = if (is_date) table.max_days else table.max_days * table.day_micros;
         // An empty input has a smallest value above its largest.
-        if (n.min <= n.max and (n.min < -limit or n.max > limit)) return b.fail("a date or timestamp is out of range", .{});
+        if (n.min <= n.max and (n.min < -limit or n.max > limit)) {
+            // Some may be infinite.
+            const unit: table.TimeUnit, const months: i64 = switch (what) {
+                .part, .count, .truncate => |unit| .{ unit, 0 },
+                .add_months => |m| .{ .day, m },
+                else => .{ .day, 0 },
+            };
+            const whole: Type = .{ .kind = .bigint };
+            return b.runTo(&functions.change_any, &.{ arg, try b.constantNode(whole, @intFromEnum(what)), try b.constantNode(whole, @intFromEnum(unit)), try b.constantNode(whole, months) }, .{ .kind = kind }, true);
+        }
         if (n.min > n.max) return b.nullNode(.{ .kind = kind });
         const Range = struct { i64, i64 };
         const min, const max = switch (what) {
@@ -3226,7 +3243,7 @@ pub const Block = struct {
                 .week => Range{ 1, 53 },
                 .month => Range{ 1, 12 },
                 .quarter => Range{ 1, 4 },
-                .year, .decade => Range{ changeOne(what, is_date, n.min), changeOne(what, is_date, n.max) },
+                .year, .decade, .century, .millennium => Range{ changeOne(what, is_date, n.min), changeOne(what, is_date, n.max) },
             },
             // The others keep the order.
             else => Range{ changeOne(what, is_date, n.min), changeOne(what, is_date, n.max) },
@@ -3254,10 +3271,7 @@ pub const Block = struct {
     fn timePart(b: *Block, name: []const u8, arg_expr: *const Expr) Error!?NodeIndex {
         const is = std.ascii.eqlIgnoreCase;
         const what: table.TimeChange = what: {
-            for (std.enums.values(table.TimeUnit)) |unit| {
-                const word = @tagName(unit);
-                if (is(name, word) or (name.len == word.len + 1 and is(name[0..word.len], word) and (name[word.len] | 0x20) == 's')) break :what .{ .part = unit };
-            }
+            if (name.len > 2 and !is(name, "min")) if (table.TimeUnit.named(name)) |unit| break :what .{ .part = unit };
             if (is(name, "dow") or is(name, "dayofweek") or is(name, "weekday")) break :what .dow;
             if (is(name, "isodow")) break :what .isodow;
             if (is(name, "doy") or is(name, "dayofyear")) break :what .doy;
@@ -3317,13 +3331,14 @@ pub const Block = struct {
         const n = b.at(arg);
         const unit: i64 = if (n.type.kind == .date) table.day_micros else 1;
         const first = b.constantOf(arg) orelse n.min;
-        const count = if (b.constantOf(arg) != null) 1 else @divFloor(n.max - n.min, @divExact(table.day_micros, unit)) + 1;
-        if (count > 1 << 20) return b.fail("strftime supports only dates within 2800 years yet", .{});
+        const endless = @max(-n.min, n.max) > @as(i64, if (n.type.kind == .date) table.max_days else table.max_days * table.day_micros);
+        const count = if (endless) std.math.maxInt(i64) else if (b.constantOf(arg) != null) 1 else @divFloor(n.max - n.min, @divExact(table.day_micros, unit)) + 1;
+        if (count > 1 << 20) return b.runFunction(&functions.list[functions.find("strftime", 2, 0).?], &.{ try b.time(arg, .to_timestamp), try b.textNode(pattern) });
         const items = try arena.alloc([]const u8, @intCast(count));
         for (items, 0..) |*item, i| {
             var out: std.Io.Writer.Allocating = .init(arena);
             const step = @as(i64, @intCast(i)) * table.day_micros;
-            const ok = write.formatTime(&out.writer, pattern, first * unit + step) catch return error.OutOfMemory;
+            const ok = write.formatTime(&out.writer, pattern, first * unit + step, null) catch return error.OutOfMemory;
             if (ok == null) return b.fail("the pattern '{s}' of strftime is not supported yet", .{pattern});
             item.* = out.written();
         }
@@ -3340,10 +3355,7 @@ pub const Block = struct {
 
     fn unitNamed(b: *Block, e: *const Expr) Error!table.TimeUnit {
         const text = b.textOf(try b.value(e)) orelse return b.fail("the unit of time must be a constant string", .{});
-        for (std.enums.values(table.TimeUnit)) |u| {
-            const word = @tagName(u);
-            if (std.ascii.eqlIgnoreCase(text, word) or (text.len == word.len + 1 and std.ascii.startsWithIgnoreCase(text, word) and (text[word.len] | 0x20) == 's')) return u;
-        }
+        if (table.TimeUnit.named(text)) |u| return u;
         return b.fail("the unit of time '{s}' is not supported", .{text});
     }
 
@@ -3367,6 +3379,196 @@ pub const Block = struct {
         return b.add(n);
     }
 
+    /// Reads the zones that texts name, before several threads look for them. Gives a number that
+    /// says where they are.
+    fn readZones(b: *Block, texts: NodeIndex) Error!NodeIndex {
+        const e = b.e;
+        const z = e.zones orelse return b.fail("this needs time zones", .{});
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        const one = [_][]const u8{b.textOf(texts) orelse ""};
+        for (if (b.at(texts).strings != null and b.constantOf(texts) == null) b.at(texts).strings.?.items else &one) |text| {
+            var words = std.mem.tokenizeScalar(u8, text, ' ');
+            while (words.next()) |word| if (std.ascii.isAlphabetic(word[0]) and word.len < 60 and !(try seen.getOrPut(e.arena, word)).found_existing) {
+                // Names of months are no zones, and are not looked for.
+                if (word.len > 3 or std.ascii.isUpper(word[word.len - 1])) _ = try z.find(e.gpa, e.io, word);
+            };
+        }
+        return b.constantNode(.{ .kind = .bigint }, @intCast(@intFromPtr(&z.list)));
+    }
+
+    /// The texts of a constant list. Null if it is something else.
+    fn textsOf(b: *Block, node: NodeIndex) Error!?[]const []const u8 {
+        const n = b.at(node);
+        if (!n.type.is(.list) or !nesting.elementOf(n.type).isText()) return null;
+        const bytes = b.bytesOf(node) orelse return null;
+        const cells = try boxed.elementsOf(b.e.arena, n.type, bytes);
+        const texts = try b.e.arena.alloc([]const u8, cells.len);
+        for (texts, cells) |*to, cell| to.* = if (cell == .bytes) cell.bytes else return null;
+        return texts;
+    }
+
+    /// How far the zone of the session is from UTC.
+    fn offsetPart(b: *Block, part: []const u8, given: NodeIndex) Error!NodeIndex {
+        if (!b.at(given).type.isZoned()) return b.fail("only a time with a zone has a {s}", .{part});
+        const unit: i64, const most: i64 = if (part.len == "timezone".len) .{ 1, std.math.maxInt(i64) } else if (std.ascii.endsWithIgnoreCase(part, "hour")) .{ 3600, 100 } else .{ 60, 60 };
+        const whole: Type = .{ .kind = .bigint };
+        return b.runFunction(&functions.zone_offset, &.{ given, try b.constantNode(whole, unit), try b.constantNode(whole, most) });
+    }
+
+    /// Functions that say something about values, about their types or about the session.
+    fn fact(b: *Block, name: []const u8, args: []const *const Expr) Error!?NodeIndex {
+        const e = b.e;
+        const arena = e.arena;
+        const is = std.ascii.eqlIgnoreCase;
+        const text: Type = .{ .kind = .varchar };
+        const whole: Type = .{ .kind = .bigint };
+        if (args.len == 0) {
+            for ([_][2][]const u8{ .{ "current_schema", "main" }, .{ "current_database", "memory" }, .{ "current_catalog", "memory" }, .{ "current_user", "duckdb" }, .{ "session_user", "duckdb" }, .{ "user", "duckdb" }, .{ "current_role", "duckdb" }, .{ "version", "scaupdb" } }) |x| if (is(name, x[0])) return try b.textNode(x[1]);
+            if (is(name, "uuidv4")) return try b.runFunction(&functions.random_uuid, &.{ try b.randomNumbers(), try b.randomNumbers() });
+            if (is(name, "uuidv7")) return try b.runFunction(&formats.uuid_7, &.{ try b.withType((try b.nowNamed("now")).?, whole), try b.randomNumbers(), try b.randomNumbers() });
+            return null;
+        }
+        const many: ?*const functions.Function = if (is(name, "format")) &formats.format else if (is(name, "printf")) &formats.printf else if (is(name, "hash")) &formats.hash else null;
+        if (many) |f| {
+            const nodes = try arena.alloc(NodeIndex, args.len);
+            for (nodes, args) |*node, arg| node.* = try b.value(arg);
+            if (f == &formats.hash) return try b.withType(try b.runFunction(f, nodes), .{ .kind = .bigint, .bits = 63 });
+            nodes[0] = try b.textual(nodes[0]);
+            return try b.runFunction(f, nodes);
+        }
+        if (is(name, "constant_or_null")) {
+            const first = try b.value(args[0]);
+            var missing = try b.boolean(false);
+            for (args[1..]) |arg| missing = try b.either(missing, try b.isNull(try b.value(arg)));
+            var both_ = [2]NodeIndex{ try b.nullNode(b.at(first).type), first };
+            return try b.case(&.{missing}, &both_);
+        }
+        if (is(name, "regexp_extract") and args.len >= 3) if (try b.textsOf(try b.value(args[2]))) |fields| {
+            // A field for each group.
+            const all = try arena.alloc(*const Expr, fields.len * 2);
+            for (fields, 0..) |field, i| {
+                const own = try arena.dupe(*const Expr, args);
+                own[2] = try e.node_(.{ .number = .{ .value = @intCast(i + 1), .scale = 0 } });
+                all[i * 2] = try e.node_(.{ .string = field });
+                all[i * 2 + 1] = try e.node_(.{ .call = .{ .name = name, .args = own } });
+            }
+            const all_fields = (try b.nested("struct_pack", all)).?;
+            const missing = try b.isNull(try b.value(args[0]));
+            if (b.constantOf(missing) == 0) return all_fields;
+            var both_ = [2]NodeIndex{ try b.nullNode(b.at(all_fields).type), all_fields };
+            return try b.case(&.{missing}, &both_);
+        };
+        if (is(name, "parse_path") and args.len <= 2) {
+            const nodes = try arena.alloc(NodeIndex, args.len);
+            for (nodes, args) |*node, arg| node.* = try b.textual(try b.value(arg));
+            return try b.runTo(&formats.parts_of_path, nodes, try nesting.listOf(arena, text), true);
+        }
+        if (is(name, "trunc") and args.len == 2) {
+            const x = try b.value(args[0]);
+            const digits = try b.value(args[1]);
+            var to = b.at(x).type;
+            if (b.at(x).op == .null or b.at(digits).op == .null) return try b.nullNode(to);
+            if (!boxed.isNumeric(to) or b.at(digits).type.kind != .bigint) return b.fail("trunc needs two numbers", .{});
+            if (to.kind == .decimal or to.is(.wide)) if (b.constantOf(digits)) |n| {
+                to.scale = @intCast(std.math.clamp(n, 0, to.scale));
+                if (to.kind == .decimal and to.scale == 0) to = whole;
+            };
+            return try b.runTo(&formats.cut, &.{ x, digits }, to, true);
+        }
+        if (args.len != 1 and !std.ascii.startsWithIgnoreCase(name, "enum_range")) return null;
+        if (is(name, "typeof")) return try b.textNode(try (try b.declared(args[0])).name(arena));
+        if (is(name, "pg_typeof")) return try b.textNode(try std.ascii.allocLowerString(arena, try (try b.declared(args[0])).name(arena)));
+        if (is(name, "error")) {
+            // Rows have it, and not the query, so that a branch that nothing takes has no error.
+            const settled = try b.fixRows();
+            const lines = try arena.alloc(i64, settled.rows);
+            for (lines, 0..) |*l, i| l.* = @intCast(i);
+            const line = try b.attachColumn(.{ .name = "", .type = whole, .values = .{ .w64 = lines }, .min = 0, .max = @intCast(settled.rows -| 1) });
+            return try b.runTo(&formats.failure, &.{ line, try b.toText(try b.value(args[0])) }, .{ .kind = .bigint, .bits = 0 }, true);
+        }
+        if (is(name, "uuid_extract_timestamp")) return try b.withType(try b.function(name, args), e.zone().typeOf());
+        if (!std.ascii.startsWithIgnoreCase(name, "enum_")) return null;
+        const first = try b.value(args[0]);
+        const bounds = is(name, "enum_range_boundary") and args.len == 2;
+        const last = if (bounds) try b.value(args[1]) else first;
+        const t = if (b.at(first).type.is(.member)) b.at(first).type else b.at(last).type;
+        if (!t.is(.member)) return b.fail("{s} needs a value of an enum", .{name});
+        const names = t.parts.?.names;
+        if (is(name, "enum_first")) return try b.textNode(names[0]);
+        if (is(name, "enum_last")) return try b.textNode(names[names.len - 1]);
+        if (is(name, "enum_code")) return try b.runFunction(&formats.place_in_enum, &.{first});
+        if (!bounds and !is(name, "enum_range")) return null;
+        var from: usize = 0;
+        var to = names.len;
+        if (bounds) for ([_]NodeIndex{ first, last }, 0..) |node, i| if (b.at(node).op != .null) {
+            const bytes = b.bytesOf(node) orelse return b.fail("{s} needs constant values", .{name});
+            const place = std.mem.readInt(u16, bytes[0..2], .big);
+            if (i == 0) from = place else to = place + 1;
+        };
+        const nodes = try arena.alloc(NodeIndex, to -| from);
+        for (nodes, from..) |*node, i| node.* = try b.textNode(names[i]);
+        return try b.runTo(nesting.functionOf(.make), nodes, try nesting.listOf(arena, text), true);
+    }
+
+    /// The type of a value as DuckDB sees it, where constants and sums have another width than here.
+    fn declared(b: *Block, x: *const Expr) Error!Type {
+        const arena = b.e.arena;
+        const is = std.ascii.eqlIgnoreCase;
+        const narrow: Type = .{ .kind = .bigint, .bits = 32 };
+        switch (x.*) {
+            .number => |n| {
+                if (n.scale == 0) return if (n.value >= std.math.minInt(i32) and n.value <= std.math.maxInt(i32)) narrow else .{ .kind = .bigint };
+                var digits: u8 = 1;
+                while (digits < 18 and @abs(n.value) >= table.pow10(digits)) digits += 1;
+                return .{ .kind = .decimal, .scale = n.scale, .precision = @max(digits, n.scale + @intFromBool(n.scale == 0)) };
+            },
+            .cast => |c| return if (c.type.isZoned()) b.e.zone().typeOf() else c.type,
+            .column => |c| if (try (if (b.grouping) |g| g.block else b).resolve(c)) |p| return (if (b.grouping) |g| g.block else b).relations.items[p.relation].table.columns[p.column].declaredType(),
+            .binary => |o| switch (o.op) {
+                .add, .sub, .mul, .mod, .int_div => {
+                    const l = try b.declared(o.left);
+                    const r = try b.declared(o.right);
+                    if (l.kind == .bigint and r.kind == .bigint) {
+                        // A constant takes the type of the other side.
+                        if (o.right.* == .number and o.left.* != .number and l.bits > 0) return l;
+                        if (o.left.* == .number and o.right.* != .number and r.bits > 0) return r;
+                        return if (l.bits >= r.bits) l else r;
+                    }
+                },
+                else => {},
+            },
+            .aggregate => |g| {
+                if (g.func == .count) return .{ .kind = .bigint };
+                const arg = if (g.arg) |a| try b.declared(a) else narrow;
+                if (g.func == .min or g.func == .max) return arg;
+                if (g.func == .sum and arg.kind == .bigint) return .huge;
+                if (g.func == .sum and arg.kind == .decimal) return .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = arg.scale };
+                if (g.func == .avg) return .{ .kind = .double };
+            },
+            .call => |c| {
+                if (is(c.name, "list_value") or is(c.name, "array_value")) {
+                    var t: ?Type = null;
+                    for (c.args) |arg| {
+                        const own = try b.declared(arg);
+                        t = if (t) |old| (if (old.kind == .bigint and own.kind == .bigint) (if (old.bits >= own.bits) old else own) else try boxed.common(arena, old, own) orelse old) else own;
+                    }
+                    const element = t orelse return b.typeOrUnknown(try b.value(x));
+                    return if (is(c.name, "array_value")) arrayOf(arena, element, @intCast(c.args.len)) else nesting.listOf(arena, element);
+                }
+                if (is(c.name, "struct_pack") or is(c.name, "row")) {
+                    const step: usize = if (is(c.name, "row")) 1 else 2;
+                    const types = try arena.alloc(Type, c.args.len / step);
+                    const names = try arena.alloc([]const u8, if (step == 2) types.len else 0);
+                    for (types, 0..) |*t, i| t.* = try b.declared(c.args[(i + 1) * step - 1]);
+                    for (names, 0..) |*n, i| n.* = c.args[i * 2].string;
+                    return nesting.recordOf(arena, names, types);
+                }
+            },
+            else => {},
+        }
+        return b.typeOrUnknown(try b.value(x));
+    }
+
     /// x AT TIME ZONE 'name': what the clocks there show at x, or when they show x.
     fn atZone(b: *Block, name: NodeIndex, arg: NodeIndex) Error!NodeIndex {
         const e = b.e;
@@ -3386,6 +3588,14 @@ pub const Block = struct {
         if (to.isText()) return b.toText(arg);
         if (n.type.same(to)) return arg;
         if (n.type.isBoxed() or to.isBoxed() or n.type.isZoned() or to.isZoned() or (n.type.kind != .varchar and to.kind == .time)) {
+            if (to.isZoned() and n.type.isText()) {
+                // A text may name a zone.
+                const named = for (if (b.constantOf(arg) == null) n.strings.?.items else &.{b.textOf(arg).?}) |text| {
+                    const word = std.mem.trimEnd(u8, text, " ");
+                    if (word.len > 17 and std.ascii.isAlphabetic(word[word.len - 1]) and !std.ascii.endsWithIgnoreCase(word, "z") and !std.ascii.endsWithIgnoreCase(word, "utc") and !std.ascii.endsWithIgnoreCase(word, "bc")) break true;
+                } else false;
+                if (named) return b.convertTo(try b.runFunction(&functions.offset_for_name, &.{ arg, try b.readZones(arg) }), to, strict);
+            }
             if (!castable(n.type, to)) return b.fail("a cast from {s} to {s} is not supported", .{ n.type.word(), to.word() });
             return b.convertTo(arg, to, strict);
         }
@@ -3615,6 +3825,25 @@ pub const Block = struct {
             for (nodes, args) |*node, arg| node.* = try b.castTo(try b.value(arg), .{ .kind = .varchar }, true);
             return b.runFunction(&functions.concat_ws, nodes);
         }
+        if (try b.fact(name, args)) |node| return node;
+        if (args.len == 1 and is(name, "to_timestamp")) return b.withType(try b.function(name, args), b.e.zone().typeOf());
+        if (args.len == 2 and (is(name, "strptime") or is(name, "try_strptime"))) {
+            const patterns = try b.textsOf(try b.value(args[1])) orelse {
+                const how = b.textOf(try b.value(args[1])) orelse return b.function(name, args);
+                if (std.ascii.indexOfIgnoreCase(how, "%z") == null) return b.function(name, args);
+                const text = try b.textual(try b.value(args[0]));
+                const known = try b.readZones(text);
+                const f = if (is(name, "strptime")) &functions.strptime_zoned else &functions.try_strptime_zoned;
+                return b.withType(try b.runFunction(f, &.{ text, try b.value(args[1]), known }), b.e.zone().typeOf());
+            };
+            if (patterns.len == 0) return b.fail("{s} needs a format", .{name});
+            const tries = try b.e.arena.alloc(*const Expr, patterns.len);
+            for (tries, patterns, 1..) |*to, how, i| to.* = try b.e.node_(.{ .call = .{
+                .name = if (i == patterns.len) name else "try_strptime",
+                .args = try b.e.arena.dupe(*const Expr, &.{ args[0], try b.e.node_(.{ .string = how }) }),
+            } });
+            return b.call("coalesce", tries);
+        }
         if (args.len == 2 and is(name, "timezone")) return b.atZone(try b.value(args[0]), try b.value(args[1]));
         if (args.len == 1 and is(name, "current_setting")) {
             const of = b.textOf(try b.value(args[0])) orelse return b.fail("current_setting needs a constant name", .{});
@@ -3622,26 +3851,59 @@ pub const Block = struct {
             if (is(of, "threads")) return b.constantNode(.{ .kind = .bigint }, @intCast(b.e.pool.wanted));
             return b.fail("the setting {s} is not supported", .{of});
         }
-        if (args.len == 2 and is(name, "time_bucket")) {
+        if ((args.len == 2 or args.len == 3) and is(name, "time_bucket")) {
             const by = try b.lengthOfTime(args[0]) orelse return b.fail("time_bucket needs an interval first", .{});
             var t = try b.value(args[1]);
             const zoned = b.at(t).type.isZoned();
-            if (zoned) {
-                // Buckets of days start at midnight in UTC, as in DuckDB.
-                if (b.constantOf(by.months) != 0) return b.fail("time_bucket of months is not supported yet for times with a zone", .{});
-                t = try b.withType(t, .{ .kind = .timestamp });
+            const plain: Type = .{ .kind = .timestamp };
+            var values: std.ArrayList(NodeIndex) = .empty;
+            try values.appendSlice(b.e.arena, &.{ by.months, by.micros });
+            const third = if (args.len == 3) try b.value(args[2]) else 0;
+            const of = b.at(third).type;
+            const by_zone = args.len == 3 and zoned and of.isText();
+            // Buckets start at midnight in UTC, as in DuckDB, if no zone is given.
+            if (by_zone) t = try b.atZone(third, t) else if (zoned) t = try b.withType(t, plain);
+            const is_date = b.at(t).type.kind == .date;
+            var at_ = try b.time(t, .to_timestamp);
+            const moves = args.len == 3 and of.is(.interval);
+            const f = &functions.list[functions.find("shift_time", 3, 0).?];
+            if (moves) {
+                const length = try b.lengthOfTime(args[2]) orelse return b.fail("time_bucket needs an interval of a known kind", .{});
+                const zero = try b.constantNode(.{ .kind = .bigint }, 0);
+                at_ = try b.runFunction(f, &.{ at_, try b.arith(.sub, zero, length.months), try b.arith(.sub, zero, length.micros) });
             }
-            const result = try b.runFunction(&functions.list[functions.find("bucket_of", 3, 0).?], &.{ by.months, by.micros, try b.time(t, .to_timestamp) });
+            try values.append(b.e.arena, at_);
+            const origin = args.len == 3 and !moves and !by_zone;
+            if (origin) try values.append(b.e.arena, try b.time(if (of.isZoned()) try b.withType(third, plain) else third, .to_timestamp));
+            var result = try b.runFunction(&functions.list[if (origin) functions.find("bucket_from", 4, 0).? else functions.find("bucket_of", 3, 0).?], values.items);
+            if (moves) {
+                const length = (try b.lengthOfTime(args[2])).?;
+                result = try b.runFunction(f, &.{ result, length.months, length.micros });
+            }
+            if (by_zone) return b.atZone(third, result);
             if (zoned) return b.withType(result, b.e.zone().typeOf());
-            return if (b.at(t).type.kind == .date) b.time(result, .to_date) else result;
+            return if (is_date) b.time(result, .to_date) else result;
         }
         if (args.len == 1) if (try b.timePart(name, args[0])) |node| return node;
         if (args.len == 2 and (is(name, "date_part") or is(name, "datepart"))) {
-            const part = b.textOf(try b.value(args[0])) orelse return b.fail("the part of a date must be a constant string", .{});
-            return try b.timePart(part, args[1]) orelse b.fail("the part '{s}' of a date is not supported", .{part});
+            if (try b.textsOf(try b.value(args[0]))) |parts| {
+                // Several of them are a struct.
+                const all = try b.e.arena.alloc(*const Expr, parts.len * 2);
+                for (parts, 0..) |part, i| {
+                    all[i * 2] = try b.e.node_(.{ .string = part });
+                    all[i * 2 + 1] = try b.e.node_(.{ .call = .{ .name = "date_part", .args = try b.e.arena.dupe(*const Expr, &.{ all[i * 2], args[1] }) } });
+                }
+                return (try b.nested("struct_pack", all)).?;
+            }
+            const text = b.textOf(try b.value(args[0])) orelse return b.fail("the part of a date must be a constant string", .{});
+            const part = if (table.TimeUnit.named(text)) |unit| @tagName(unit) else text;
+            if (try b.timePart(part, args[1])) |node| return node;
+            for ([_][]const u8{ "isoyear", "yearweek", "era", "julian", "epoch" }) |known| if (is(part, known)) return b.function(known, args[1..]);
+            if (is(part, "timezone") or is(part, "timezone_hour") or is(part, "timezone_minute")) return b.offsetPart(part, try b.value(args[1]));
+            return b.fail("the part '{s}' of a date is not supported", .{part});
         }
         if (args.len == 2 and (is(name, "date_trunc") or is(name, "datetrunc")))
-            return b.time(try b.value(args[1]), .{ .truncate = try b.unitNamed(args[0]) });
+            return if (is(b.textOf(try b.value(args[0])) orelse "", "isoyear")) b.function("start_of_isoyear", args[1..]) else b.time(try b.value(args[1]), .{ .truncate = try b.unitNamed(args[0]) });
         if (args.len == 3 and (is(name, "date_diff") or is(name, "datediff"))) {
             const unit = try b.unitNamed(args[0]);
             if (unit == .week) return b.function("week_diff", args[1..]);
@@ -3652,11 +3914,13 @@ pub const Block = struct {
             return b.arith(.sub, try b.time(ends[0], .{ .count = unit }), try b.time(ends[1], .{ .count = unit }));
         }
         if (args.len == 2 and is(name, "strftime")) {
-            const pattern = b.textOf(try b.value(args[1])) orelse return b.function(name, args);
+            const pattern = b.textOf(try b.value(args[1])) orelse
+                return if (b.at(try b.value(args[0])).type.isZoned()) b.runFunction(&functions.strftime_zoned, &.{ try b.value(args[0]), try b.textual(try b.value(args[1])) }) else b.function(name, args);
             const arg = try b.value(args[0]);
             const with_time = for (pattern, 0..) |c, i| {
-                if (i > 0 and pattern[i - 1] == '%' and std.mem.indexOfScalar(u8, "HMSfIpgn-", c) != null) break true;
+                if (i > 0 and pattern[i - 1] == '%' and std.mem.indexOfScalar(u8, "HMSfIpgn-cX", c) != null) break true;
             } else false;
+            if (b.at(arg).type.isZoned()) return b.runFunction(&functions.strftime_zoned, &.{ arg, try b.textual(try b.value(args[1])) });
             // A day has one text, unless it says more than the day.
             if (with_time or b.at(arg).type.kind == .varchar or b.at(arg).type.isZoned()) return b.function(name, args);
             return b.formatTime(arg, pattern);
@@ -3778,13 +4042,23 @@ pub const Block = struct {
         if (is(name, "list_aggregate") or is(name, "array_aggregate") or is(name, "list_aggr") or is(name, "array_aggr")) {
             if (args.len < 2) return b.e.diag.failAt(name, "{s} does not take {d} values", .{ name, args.len });
             const what = b.textOf(try b.value(args[1])) orelse return b.fail("{s} needs the name of an aggregate", .{name});
-            const op = nesting.aggregateNamed(what) orelse return b.fail("{s} with {s} is not supported yet", .{ name, what });
+            const op = nesting.aggregateNamed(what) orelse {
+                const rest = try std.mem.concat(arena, *const Expr, &.{ args[0..1], args[2..] });
+                return try b.aggregateLists(name, what, rest) orelse b.fail("{s} with {s} is not supported yet", .{ name, what });
+            };
             const nodes = try arena.alloc(NodeIndex, args.len - 1);
             nodes[0] = try b.value(args[0]);
             for (nodes[1..], args[2..]) |*node, arg| node.* = try b.value(arg);
             return try b.nestedOf(op, nodes);
         }
-        const op = nesting.find(name) orelse return null;
+        for ([_]struct { []const u8, Lambda }{
+            .{ "list_transform", .transform }, .{ "list_apply", .transform }, .{ "array_transform", .transform }, .{ "array_apply", .transform }, .{ "apply", .transform },
+            .{ "list_filter", .filter },       .{ "array_filter", .filter },  .{ "filter", .filter },             .{ "list_reduce", .reduce },    .{ "array_reduce", .reduce },
+            .{ "reduce", .reduce },
+        }) |x| if (is(name, x[0])) return try b.withLambda(name, x[1], args);
+        if (try b.changedStruct(name, args)) |node| return node;
+        const op = nesting.find(name) orelse
+            return if (std.ascii.startsWithIgnoreCase(name, "list_")) b.aggregateLists(name, name["list_".len..], args) else null;
         if (op == .pack) {
             const named = !is(name, "row");
             const n = if (named) args.len / 2 else args.len;
@@ -3803,6 +4077,7 @@ pub const Block = struct {
             return try b.runTo(nesting.functionOf(.pack), nodes, try nesting.recordOf(arena, fields, types), true);
         }
         const nodes = try arena.alloc(NodeIndex, args.len);
+        if (is(name, "array_push_front") and args.len == 2) return b.nested("list_prepend", &.{ args[1], args[0] });
         if (nesting.isShared(op, name)) {
             if (args.len == 0) return null;
             const first = try b.value(args[0]);
@@ -3816,13 +4091,14 @@ pub const Block = struct {
                     if (!t.isText() or from < 1 or end < 0) return b.fail("a part of {s} needs two constant positions from its start", .{t.word()});
                     return try b.function("substring", &.{ args[0], try b.e.node_(.{ .number = .{ .value = from, .scale = 0 } }), try b.e.node_(.{ .number = .{ .value = @max(end -| from +| 1, 0), .scale = 0 } }) });
                 }
-                if (op != .concat) return if (op == .length and is(name, "len")) try b.function("length", args) else if (op == .length or op == .contains) null else b.fail("{s} of {s} is not supported", .{ name, t.word() });
+                if (op == .times) return null;
+                if (op != .concat) return if (op == .length and is(name, "len")) try b.call("length", args) else if (op == .length or op == .contains) null else b.fail("{s} of {s} is not supported", .{ name, t.word() });
                 const any = for (args[1..]) |arg| {
                     if (b.at(try b.value(arg)).type.is(.list)) break true;
                 } else false;
                 if (!any) return null;
             }
-            if (b.at(first).op == .null and (op == .length or op == .concat or op == .contains)) return null;
+            if (b.at(first).op == .null and (op == .length or op == .concat or op == .contains or op == .times)) return null;
         }
         for (nodes, args) |*node, arg| node.* = try b.value(arg);
         if (op == .make and nodes.len > most_arguments) {
@@ -3836,7 +4112,270 @@ pub const Block = struct {
             }
             return all;
         }
-        return try b.nestedOf(op, nodes);
+        const made = try b.nestedOf(op, nodes);
+        if (op != .make or !is(name, "array_value") or nodes.len == 0) return made;
+        return try b.withType(made, try arrayOf(arena, nesting.elementOf(b.at(made).type), @intCast(nodes.len)));
+    }
+
+    fn arrayOf(arena: Allocator, element: Type, size: u32) Error!Type {
+        const t = try nesting.listOf(arena, element);
+        @constCast(t.parts.?).size = size;
+        return t;
+    }
+
+    /// struct_insert and struct_update, whose names and values come after the struct, struct_concat,
+    /// and struct_keys. All are other ways to write a struct.
+    fn changedStruct(b: *Block, name: []const u8, args: []const *const Expr) Error!?NodeIndex {
+        const e = b.e;
+        const arena = e.arena;
+        const is = std.ascii.eqlIgnoreCase;
+        const joins = is(name, "struct_concat");
+        const inserts = is(name, "struct_insert");
+        const keys = is(name, "struct_keys");
+        if (!joins and !inserts and !keys and !is(name, "struct_update")) return null;
+        if (args.len == 0 or (keys and args.len != 1)) return b.fail("{s} does not take {d} values", .{ name, args.len });
+        var names: std.ArrayList([]const u8) = .empty;
+        var values: std.ArrayList(*const Expr) = .empty;
+        var unnamed: ?bool = null;
+        for (if (joins) args else args[0..1]) |arg| {
+            const node = try b.value(arg);
+            const t = b.typeOrUnknown(node);
+            if (!t.is(.record)) return b.fail("{s} needs a struct", .{name});
+            const parts = t.parts.?;
+            if (keys) {
+                if (parts.names.len == 0) return b.fail("{s} needs a struct with names", .{name});
+                const list = try arena.alloc(NodeIndex, parts.names.len);
+                for (list, parts.names) |*to, n| to.* = try b.textNode(n);
+                const all = try b.nestedOf(.make, list);
+                const missing = try b.isNull(node);
+                if (b.constantOf(missing) == 0) return all;
+                var both_ = [2]NodeIndex{ try b.nullNode(b.at(all).type), all };
+                return try b.case(&.{missing}, &both_);
+            }
+            if (unnamed) |u| if (u != (parts.names.len == 0)) return b.fail("{s} needs names for all fields, or for none", .{name});
+            unnamed = parts.names.len == 0;
+            for (parts.types, 0..) |_, i| {
+                const key = if (parts.names.len > 0) try e.node_(.{ .string = parts.names[i] }) else try e.node_(.{ .number = .{ .value = @intCast(i + 1), .scale = 0 } });
+                try names.append(arena, if (parts.names.len > 0) parts.names[i] else "");
+                try values.append(arena, try e.node_(.{ .call = .{ .name = "struct_extract", .args = try arena.dupe(*const Expr, &.{ arg, key }) } }));
+            }
+        }
+        if (!joins) {
+            if (unnamed.?) return b.fail("{s} needs a struct with names", .{name});
+            var i: usize = 1;
+            while (i + 1 < args.len) : (i += 2) {
+                const field = args[i].string;
+                const old: ?usize = for (names.items, 0..) |n, k| {
+                    if (is(n, field)) break k;
+                } else null;
+                if (old) |k| {
+                    if (inserts) return b.fail("the field {s} is there twice", .{field});
+                    values.items[k] = args[i + 1];
+                    continue;
+                }
+                try names.append(arena, field);
+                try values.append(arena, args[i + 1]);
+            }
+        }
+        if (unnamed.?) return try b.nested("row", values.items);
+        const all = try arena.alloc(*const Expr, 2 * names.items.len);
+        for (names.items, values.items, 0..) |n, v, i| {
+            all[2 * i] = try e.node_(.{ .string = n });
+            all[2 * i + 1] = v;
+        }
+        return try b.nested("struct_pack", all);
+    }
+
+    /// Any aggregate over the elements of each list.
+    fn aggregateLists(b: *Block, name: []const u8, what: []const u8, args: []const *const Expr) Error!?NodeIndex {
+        const e = b.e;
+        const arena = e.arena;
+        const is = std.ascii.eqlIgnoreCase;
+        var short = what;
+        for ([_][2][]const u8{ .{ "bool_and", "min" }, .{ "bool_or", "max" }, .{ "stddev", "stddev_samp" }, .{ "variance", "var_samp" }, .{ "mean", "avg" }, .{ "approx_count_distinct", "count" } }) |x| if (is(what, x[0])) {
+            short = x[1];
+        };
+        const which = aggregation.find(short) orelse return null;
+        const f = &aggregation.list[which];
+        if (args.len < 1 or f.args != 1) return b.fail("{s} does not take {d} values", .{ name, args.len });
+        const given = try b.value(args[0]);
+        const t = b.typeOrUnknown(given);
+        if (t.isUnknown()) return try b.nullNode(.{ .kind = .bigint });
+        if (!t.is(.list)) return b.fail("{s} of {s} is not supported", .{ name, t.word() });
+        const settled = try b.evaluate(&.{given});
+        var cells: std.ArrayList(boxed.Cell) = .empty;
+        const ends = try arena.alloc([2]usize, settled.rows);
+        for (ends, 0..) |*to, row| {
+            const cell = boxedCell(&settled.columns[0], row);
+            to[0] = cells.items.len;
+            if (cell != .null) try cells.appendSlice(arena, try boxed.elementsOf(arena, t, cell.bytes));
+            to[1] = cells.items.len;
+        }
+        const elements = try arena.create(Table);
+        elements.* = .{ .name = "", .columns = try arena.alloc(table.Column, 1), .rows = cells.items.len };
+        elements.columns[0] = try columnOf(arena, nesting.elementOf(t), cells.items);
+        elements.columns[0].name = "x";
+        const inner = try e.blockOf(elements);
+        const x = try e.node_(.{ .column = .{ .name = "x" } });
+        const o = try inner.otherAggregate(&.{ .function = which, .args = &.{x}, .constant = if (args.len > 1) args[1] else null, .distinct = is(what, "approx_count_distinct") });
+        const values = try inner.evaluate(o.args);
+        var in = try inputOf(arena, o, values, 0);
+        const ids = try b.positions(cells.items.len);
+        var c: functions.Context = .{ .arena = arena, .keep = arena };
+        const results = try arena.alloc(boxed.Cell, ends.len);
+        for (results, ends, 0..) |*to, range, row| {
+            to.* = .null;
+            if (boxedCell(&settled.columns[0], row) == .null) continue;
+            in.ids = ids[range[0]..range[1]];
+            const v = f.run(&c, &in) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Refused => return b.fail("{s}: {s}", .{ name, c.problem }),
+            };
+            to.* = switch (v) {
+                .null => .null,
+                .int => |i| if (o.info.strings) |s| .{ .bytes = s.items[@intCast(i)] } else .{ .int = i },
+                .double => |d| .{ .int = @bitCast(d + 0.0) },
+                .text => |text| .{ .bytes = text },
+            };
+        }
+        return try b.attachColumn(try columnOf(arena, o.info.type, results));
+    }
+
+    const Lambda = enum { transform, filter, reduce };
+
+    /// A function that calls a lambda for the elements of a list. The elements of all lists become
+    /// the rows of one table, over which the lambda runs like any other expression.
+    fn withLambda(b: *Block, name: []const u8, what: Lambda, args: []const *const Expr) Error!NodeIndex {
+        const e = b.e;
+        const arena = e.arena;
+        const most: usize = if (what == .reduce) 3 else 2;
+        if (args.len < 2 or args.len > most) return e.diag.failAt(name, "{s} does not take {d} values", .{ name, args.len });
+        const call_ = args[1];
+        if (call_.* != .call or call_.call.name.ptr != sql.lambda.ptr) return e.diag.failAt(name, "{s} needs a lambda, such as lambda x: x + 1", .{name});
+        const body = call_.call.args[0];
+        const own = call_.call.args[1..];
+        const least: usize = if (what == .reduce) 2 else 1;
+        if (own.len < least or own.len > least + 1) return e.diag.failAt(name, "the lambda of {s} takes {d} or {d} parameters", .{ name, least, least + 1 });
+        const names = try arena.alloc([]const u8, own.len);
+        for (names, own) |*to, x| to.* = x.column.name;
+
+        const given = try b.value(args[0]);
+        var t = b.typeOrUnknown(given);
+        if (!t.isUnknown() and !t.is(.list)) return b.fail("{s} of {s} is not supported", .{ name, t.word() });
+        // What is made of an array is a list.
+        if (t.is(.list)) t = try nesting.listOf(arena, nesting.elementOf(t));
+        const initial = if (args.len > 2) try b.value(args[2]) else null;
+        const settled = try b.evaluate(if (initial) |x| &.{ given, x } else &.{given});
+        const column = &settled.columns[0];
+        const lists = try arena.alloc([]const boxed.Cell, settled.rows);
+        const missing = try arena.alloc(bool, settled.rows);
+        for (lists, missing, 0..) |*to, *none, row| {
+            const cell = if (t.isUnknown()) boxed.Cell.null else boxedCell(column, row);
+            none.* = cell == .null;
+            to.* = if (cell == .null) &.{} else try boxed.elementsOf(arena, t, cell.bytes);
+        }
+        const element = nesting.elementOf(t);
+        if (what == .reduce) return b.reduceLists(name, body, names, element, lists, missing, if (initial != null) &settled.columns[1] else null);
+
+        var ids: std.ArrayList(u32) = .empty;
+        var cells: std.ArrayList(boxed.Cell) = .empty;
+        var places: std.ArrayList(boxed.Cell) = .empty;
+        for (lists, 0..) |list, row| {
+            try ids.appendNTimes(arena, @intCast(row), list.len);
+            try cells.appendSlice(arena, list);
+            if (own.len > 1) for (0..list.len) |i| try places.append(arena, .{ .int = @intCast(i + 1) });
+        }
+        if (cells.items.len >= vector.absent) return error.OutOfMemory;
+        const found = try b.runLambda(body, names, &.{ element, .{ .kind = .bigint } }, &.{ cells.items, places.items }, ids.items, if (what == .filter) .{ .kind = .boolean } else null);
+        const to = if (what == .filter) t else try nesting.listOf(arena, if (Engine.allNull(found.*, cells.items.len) and cells.items.len > 0) .{ .kind = .bigint, .bits = 0 } else found.type);
+        if (to.isUnknown()) return b.nullNode(.{ .kind = .bigint });
+        const results = try arena.alloc(boxed.Cell, lists.len);
+        var at_: usize = 0;
+        for (results, lists, missing) |*result, list, none| {
+            defer at_ += list.len;
+            if (none) {
+                result.* = .null;
+                continue;
+            }
+            var out: std.ArrayList(boxed.Cell) = .empty;
+            for (list, at_..) |cell, i| {
+                const new = boxedCell(found, i);
+                if (what == .transform) try out.append(arena, new) else if (new == .int and new.int != 0) try out.append(arena, cell);
+            }
+            result.* = .{ .bytes = try nesting.encode(arena, nesting.elementOf(to), out.items) };
+        }
+        return b.attachColumn(try columnOf(arena, to, results));
+    }
+
+    /// What a lambda gives for each row of its parameters. `ids` are the rows of this block that
+    /// they belong to, from which it can read columns.
+    fn runLambda(b: *Block, body: *const Expr, names: []const []const u8, types: []const Type, cells: []const []const boxed.Cell, ids: []const u32, to: ?Type) Error!*const table.Column {
+        const arena = b.e.arena;
+        const t = try arena.create(Table);
+        t.* = .{ .name = "", .columns = try arena.alloc(table.Column, names.len), .rows = ids.len };
+        for (t.columns, names, types[0..names.len], cells[0..names.len]) |*c, name, type_, own| {
+            c.* = try columnOf(arena, type_, own);
+            c.name = name;
+        }
+        const inner = try b.e.blockOf(t);
+        inner.relations.items[0].name = sql.lambda;
+        const o = try arena.create(Outer);
+        o.* = .{ .block = b, .arena = arena, .rows = .{ .all = ids } };
+        inner.outer = o;
+        inner.names = b.names;
+        var node = try inner.value(body);
+        if (to) |x| node = try inner.castTo(node, x, true);
+        return &(try inner.evaluate(&.{node})).columns[0];
+    }
+
+    /// list_reduce: one step for all lists that are long enough.
+    fn reduceLists(b: *Block, name: []const u8, body: *const Expr, names: []const []const u8, given: Type, given_lists: []const []const boxed.Cell, missing: []const bool, initial: ?*const table.Column) Error!NodeIndex {
+        const arena = b.e.arena;
+        var t = if (given.isUnknown()) Type{ .kind = .bigint } else given;
+        if (initial) |c| if (!Engine.allNull(c.*, given_lists.len)) {
+            t = try boxed.common(arena, t, c.type) orelse return b.fail("{s}: {s} and {s} have no type that both fit in", .{ name, t.word(), c.type.word() });
+        };
+        var lists = given_lists;
+        if (!t.same(given)) {
+            const other = try arena.alloc([]const boxed.Cell, lists.len);
+            for (other, given_lists) |*to, list| {
+                const own = try arena.alloc(boxed.Cell, list.len);
+                for (own, list) |*x, cell| x.* = if (cell == .null) .null else try boxed.cast(arena, given, t, cell) orelse .null;
+                to.* = own;
+            }
+            lists = other;
+        }
+        // What the lambda gives for two elements is what it always gives.
+        const whole: Type = .{ .kind = .bigint };
+        const first = (try b.runLambda(body, names, &.{ t, t, whole }, &.{ &.{}, &.{}, &.{} }, &.{}, null)).type;
+        const to = if (first.isUnknown()) t else first;
+        const states = try arena.alloc(boxed.Cell, lists.len);
+        var longest: usize = 0;
+        const taken: usize = @intFromBool(initial == null);
+        for (states, lists, missing, 0..) |*state, list, none, row| {
+            state.* = .null;
+            if (none) continue;
+            longest = @max(longest, list.len);
+            const cell, const from = if (initial) |c| .{ boxedCell(c, row), c.type } else cell: {
+                if (list.len == 0) return b.fail("{s} of an empty list needs a first value", .{name});
+                break :cell .{ list[0], t };
+            };
+            if (cell != .null) state.* = try boxed.cast(arena, from, to, cell) orelse .null;
+        }
+        var step = taken;
+        while (step < longest) : (step += 1) {
+            var ids: std.ArrayList(u32) = .empty;
+            var parts: [3]std.ArrayList(boxed.Cell) = @splat(.empty);
+            for (lists, states, 0..) |list, state, row| if (step < list.len) {
+                try ids.append(arena, @intCast(row));
+                try parts[0].append(arena, state);
+                try parts[1].append(arena, list[step]);
+                try parts[2].append(arena, .{ .int = @intCast(step + 1) });
+            };
+            const found = try b.runLambda(body, names, &.{ to, t, whole }, &.{ parts[0].items, parts[1].items, parts[2].items }, ids.items, to);
+            for (ids.items, 0..) |row, i| states[row] = boxedCell(found, i);
+        }
+        return b.attachColumn(try columnOf(arena, to, states));
     }
 
     fn typeOrUnknown(b: *Block, node: NodeIndex) Type {
@@ -3868,21 +4407,33 @@ pub const Block = struct {
         const text: Type = .{ .kind = .varchar };
         const least: usize, const most: usize = switch (op) {
             .make => .{ 0, most_arguments },
-            .concat => .{ 1, most_arguments },
+            .resize => .{ 2, 3 },
+            .grade_up => .{ 1, 3 },
+            .concat, .zip, .merge => .{ 1, most_arguments },
             .pack => unreachable,
-            .map, .extract, .field, .contains, .has_any, .has_all, .position, .append, .prepend, .split, .has_key => .{ 2, 2 },
+            .map, .extract, .field, .contains, .has_any, .has_all, .position, .append, .prepend, .split, .has_key, .where, .select, .intersect, .times, .distance, .cosine_similarity, .cosine_distance, .dot, .negative_dot, .cross, .lookup => .{ 2, 2 },
             .slice => .{ 3, 4 },
             .sort, .range, .series => .{ 1, 3 },
             .to_text => .{ 1, 2 },
             .split_pattern => .{ 2, 3 },
             .matches => .{ 2, 4 },
-            .sort_down, .length, .reverse, .distinct, .unique, .flatten, .sum, .avg, .min, .max, .count, .product, .first, .last, .keys, .values, .entries => .{ 1, 1 },
+            .sort_down, .length, .reverse, .distinct, .unique, .flatten, .sum, .avg, .min, .max, .count, .product, .first, .last, .keys, .values, .entries, .pop_back, .pop_front, .from_entries => .{ 1, 1 },
         };
         if (given.len < least or given.len > most) return b.fail("{s} does not take {d} values", .{ f.name, given.len });
         const nodes = try arena.dupe(NodeIndex, given);
+        // What is made of an array is a list.
+        if (op != .make) for (nodes) |*node| if (b.at(node.*).type.is(.list) and b.at(node.*).type.parts.?.size > 0) {
+            node.* = try b.withType(node.*, try nesting.listOf(arena, nesting.elementOf(b.at(node.*).type)));
+        };
+        if ((op == .range or op == .series) and nodes.len == 3 and b.at(nodes[2]).type.is(.interval)) {
+            const zoned = b.at(nodes[0]).type.isZoned() or b.at(nodes[1]).type.isZoned();
+            const own: Type = if (zoned) b.e.zone().typeOf() else .{ .kind = .timestamp };
+            for (nodes[0..2]) |*node| node.* = if (zoned) try b.castTo(node.*, own, true) else try b.time(node.*, .to_timestamp);
+            return b.runTo(&functions.times, &.{ nodes[0], nodes[1], nodes[2], try b.constantNode(.{ .kind = .boolean }, @intFromBool(op == .series)) }, try nesting.listOf(arena, own), true);
+        }
         const at_: usize = if (op == .prepend) 1 else 0;
         const from_list = switch (op) {
-            .make, .range, .series, .split, .split_pattern, .matches => false,
+            .make, .range, .series, .split, .split_pattern, .matches, .zip => false,
             else => true,
         };
         var t: Type = if (nodes.len > 0) b.typeOrUnknown(nodes[at_]) else whole;
@@ -3891,7 +4442,7 @@ pub const Block = struct {
                 .extract => t.is(.list) or t.is(.map) or t.is(.record),
                 .field => t.is(.record),
                 .length => t.is(.list) or t.is(.map),
-                .keys, .values, .entries, .has_key => t.is(.map),
+                .keys, .values, .entries, .has_key, .merge, .lookup => t.is(.map),
                 .concat => true,
                 else => t.is(.list),
             };
@@ -3951,7 +4502,74 @@ pub const Block = struct {
                     else => all,
                 };
             },
-            .has_any, .has_all, .concat => all: {
+            .resize => resize: {
+                if (b.at(nodes[1]).op != .null and b.at(nodes[1]).type.kind != .bigint) return b.fail("{s} needs a whole number", .{f.name});
+                if (nodes.len > 2 and b.at(nodes[2]).op != .null) {
+                    element = try b.jointType(element, null, nodes[2]);
+                    if (b.at(nodes[0]).op != .null) nodes[0] = try b.castTo(nodes[0], try nesting.listOf(arena, element), true);
+                    nodes[2] = try b.castTo(nodes[2], element, true);
+                }
+                if (t.isUnknown()) return b.nullNode(whole);
+                break :resize try nesting.listOf(arena, element);
+            },
+            .times => times: {
+                if (t.isUnknown()) return b.nullNode(whole);
+                if (b.at(nodes[1]).op != .null and b.at(nodes[1]).type.kind != .bigint) return b.fail("{s} needs a whole number", .{f.name});
+                break :times t;
+            },
+            .where, .select => pick: {
+                if (t.isUnknown() or b.at(nodes[1]).op == .null) return b.nullNode(t);
+                nodes[1] = try b.castTo(nodes[1], try nesting.listOf(arena, if (op == .where) .{ .kind = .boolean } else whole), true);
+                break :pick t;
+            },
+            .grade_up => grade: {
+                for (nodes[1..]) |*node| node.* = try b.textual(node.*);
+                break :grade try nesting.listOf(arena, whole);
+            },
+            .pop_back, .pop_front => t,
+            .distance, .cosine_similarity, .cosine_distance, .dot, .negative_dot, .cross => vector_: {
+                const single_: Type = .{ .kind = .double, .bits = 32 };
+                var both_single = true;
+                for (nodes) |node| {
+                    const list = b.typeOrUnknown(node);
+                    if (list.isUnknown()) continue;
+                    const own = nesting.elementOf(list);
+                    if (!list.is(.list) or !(boxed.isNumeric(own) or own.isUnknown())) return b.fail("{s} of {s} is not supported", .{ f.name, list.word() });
+                    both_single = both_single and own.same(single_);
+                }
+                const of: Type = if (both_single) single_ else .{ .kind = .double };
+                const list = try nesting.listOf(arena, of);
+                for (nodes) |*node| {
+                    if (b.at(node.*).op == .null) return b.nullNode(if (op == .cross) list else of);
+                    node.* = try b.castTo(node.*, list, true);
+                }
+                if (op != .cross) break :vector_ of;
+                break :vector_ try arrayOf(arena, of, 3);
+            },
+            .from_entries => entries: {
+                if (t.isUnknown()) return b.nullNode(whole);
+                if (!element.is(.record) or element.parts.?.types.len != 2) return b.fail("{s} needs a list of structs with two fields", .{f.name});
+                break :entries try nesting.mapOf(arena, element.parts.?.types[0], element.parts.?.types[1]);
+            },
+            .merge => merge: {
+                for (nodes[1..]) |node| {
+                    const other = b.typeOrUnknown(node);
+                    t = try boxed.common(arena, t, other) orelse return b.fail("{s} and {s} cannot be used together", .{ t.word(), other.word() });
+                }
+                if (t.isUnknown()) return b.nullNode(whole);
+                for (nodes) |*node| if (b.at(node.*).op != .null) {
+                    node.* = try b.castTo(node.*, t, true);
+                };
+                break :merge t;
+            },
+            .lookup => lookup: {
+                if (t.isUnknown()) return b.nullNode(whole);
+                const pair = element.parts.?.types;
+                if (b.at(nodes[1]).op == .null) return b.nestedOf(.make, &.{});
+                nodes[1] = try b.castTo(nodes[1], pair[0], true);
+                break :lookup try nesting.listOf(arena, pair[1]);
+            },
+            .has_any, .has_all, .concat, .intersect => all: {
                 for (nodes[1..]) |node| {
                     const other = b.typeOrUnknown(node);
                     t = try boxed.common(arena, t, other) orelse return b.fail("{s} and {s} cannot be used together", .{ t.word(), other.word() });
@@ -3961,7 +4579,7 @@ pub const Block = struct {
                 for (nodes) |*node| if (b.at(node.*).op != .null) {
                     node.* = try b.castTo(node.*, t, true);
                 };
-                break :all if (op == .concat) t else .{ .kind = .boolean };
+                break :all if (op == .concat or op == .intersect) t else .{ .kind = .boolean };
             },
             .has_key => key: {
                 if (t.isUnknown()) return b.nullNode(.{ .kind = .boolean });
@@ -3989,6 +4607,16 @@ pub const Block = struct {
                     node.* = try b.textual(node.*);
                 } else if (b.at(node.*).type.kind != .bigint) return b.fail("the group must be a whole number", .{});
                 break :split try nesting.listOf(arena, text);
+            },
+            .zip => zip: {
+                const n = nodes.len - @intFromBool(nodes.len > 1 and b.at(nodes[nodes.len - 1]).type.kind == .boolean);
+                const types = try arena.alloc(Type, n);
+                for (types, nodes[0..n]) |*to, node| {
+                    const list = b.typeOrUnknown(node);
+                    if (!list.isUnknown() and !list.is(.list)) return b.fail("{s} of {s} is not supported", .{ f.name, list.word() });
+                    to.* = nesting.elementOf(list);
+                }
+                break :zip try nesting.listOf(arena, try nesting.recordOf(arena, &.{}, types));
             },
             .keys, .values => half: {
                 if (t.isUnknown()) return b.nullNode(t);
@@ -4129,8 +4757,6 @@ pub const Block = struct {
             if (epoch and zoned) for (nodes) |*node| if (b.at(node.*).type.isZoned()) {
                 node.* = try b.withType(node.*, .{ .kind = .timestamp });
             };
-            if (zoned and std.ascii.eqlIgnoreCase(name, "strftime")) for (nodes) |node| if (b.textOf(node)) |pattern|
-                if (std.ascii.indexOfIgnoreCase(pattern, "%z") != null) return b.fail("%z and %Z are not supported yet", .{});
             for (nodes, f.takes) |*node, kind| node.* = switch (kind) {
                 .text => try b.textual(node.*),
                 .int, .boolean, .blob, .uuid, .interval, .any => node.*,
@@ -7058,6 +7684,57 @@ fn starItems(block: *Block, only: ?[]const u8, items: *std.ArrayList(sql.SelectI
     }
 }
 
+/// unnest of a struct gives a column for each field, and with a depth it goes into lists of lists.
+fn unpackItems(block: *Block, items: *std.ArrayList(sql.SelectItem)) Error!void {
+    for (items.items) |item| {
+        if (item == .expr and sql.isUnnest(item.expr.expr)) break;
+    } else return;
+    var out: std.ArrayList(sql.SelectItem) = .empty;
+    for (items.items) |item| {
+        if (item != .expr or !sql.isUnnest(item.expr.expr) or item.expr.expr.call.args.len == 0) {
+            try out.append(block.e.arena, item);
+            continue;
+        }
+        const args = item.expr.expr.call.args;
+        // Aggregates get their types later.
+        const t: Type = if (hasAggregate(args[0]) or hasWindow(args[0])) .{ .kind = .bigint, .bits = 0 } else block.typeOrUnknown(try block.value(args[0]));
+        const depth = if (args.len > 1) args[1].number.value else 1;
+        try unpacked(block.e, item, args[0], t, depth, &out);
+    }
+    items.* = out;
+}
+
+fn unpacked(e: *Engine, item: sql.SelectItem, given: *const Expr, given_type: Type, given_depth: i64, out: *std.ArrayList(sql.SelectItem)) Error!void {
+    var t = given_type;
+    var depth = given_depth;
+    var of = given;
+    if (t.is(.list)) {
+        while (depth > 1 and nesting.elementOf(t).is(.list)) : (depth -= 1) {
+            of = try e.node_(.{ .call = .{ .name = "flatten", .args = try e.arena.dupe(*const Expr, &.{of}) } });
+            t = nesting.elementOf(t);
+        }
+        of = try e.node_(.{ .call = .{ .name = "unnest", .args = try e.arena.dupe(*const Expr, &.{of}) } });
+        t = nesting.elementOf(t);
+        depth -= 1;
+    } else if (!t.is(.record)) {
+        of = try e.node_(.{ .call = .{ .name = "unnest", .args = try e.arena.dupe(*const Expr, &.{of}) } });
+        depth = 0;
+    }
+    if (depth < 1 or !t.is(.record)) {
+        var one = item;
+        one.expr.expr = of;
+        return out.append(e.arena, one);
+    }
+    const parts = t.parts.?;
+    for (parts.types, 0..) |x, i| {
+        const name = if (parts.names.len > 0) parts.names[i] else try std.fmt.allocPrint(e.arena, "element{d}", .{i + 1});
+        const key = if (parts.names.len > 0) try e.node_(.{ .string = name }) else try e.node_(.{ .number = .{ .value = @intCast(i + 1), .scale = 0 } });
+        const field = try e.node_(.{ .call = .{ .name = "struct_extract", .args = try e.arena.dupe(*const Expr, &.{ of, key }) } });
+        const own: sql.SelectItem = .{ .expr = .{ .expr = field, .name = name, .named = false } };
+        if (x.is(.record) and depth > 1) try unpacked(e, own, field, x, depth - 1, out) else try out.append(e.arena, own);
+    }
+}
+
 /// `s.*` for the column `s`, which is a struct.
 fn fieldItems(block: *Block, name: []const u8, items: *std.ArrayList(sql.SelectItem)) Error!void {
     const e = block.e;
@@ -7467,6 +8144,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
     }
 
     // ORDER BY can name a column of the result, count it, or be an expression.
+    try unpackItems(block, &items);
     const visible = items.items.len;
     if (q.order_by.len > 0) {
         const all = try arena.create(sql.Select);
@@ -7511,7 +8189,8 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
     const shown = items.items;
     var exploding: Exploding = .{ .e = e };
     if (explodes) {
-        if (q.qualify != null) return e.diag.fail("unnest next to QUALIFY is not supported yet", .{});
+        // Windows and QUALIFY see the rows from before.
+        if (q.qualify) |x| if (sql.hasUnnest(x)) return e.diag.fail("unnest inside of QUALIFY is not supported yet", .{});
         for (shown) |item| try exploding.add(item);
         items = .empty;
         try items.appendSlice(arena, exploding.items.items);

@@ -14,8 +14,11 @@ pub const Kind = enum { bigint, decimal, date, timestamp, varchar, boolean, doub
 pub const Form = enum { text, blob, uuid, interval, wide, member, list, record, map, zoned };
 
 /// The names of an ENUM or of the fields of a struct, and the types inside of a list, a struct, or
-/// a map, which has structs of two fields.
-pub const Parts = struct { names: []const []const u8 = &.{}, types: []const Type = &.{}, zone: ?*const @import("zone.zig").Zone = null };
+/// a map, which has structs of two fields. A list with a size is an array, which always has as many.
+pub const Parts = struct { names: []const []const u8 = &.{}, types: []const Type = &.{}, size: u32 = 0, zone: ?*const @import("zone.zig").Zone = null };
+
+/// The longest array, as in DuckDB.
+pub const max_array = 100_000;
 
 pub const Type = struct {
     kind: Kind,
@@ -81,7 +84,7 @@ pub const Type = struct {
         if (a.parts == b.parts or a.isZoned()) return true;
         const x = a.parts orelse return false;
         const y = b.parts orelse return false;
-        if (x.names.len != y.names.len or x.types.len != y.types.len) return false;
+        if (x.names.len != y.names.len or x.types.len != y.types.len or x.size != y.size) return false;
         for (x.names, y.names) |m, n| if (!std.mem.eql(u8, m, n)) return false;
         for (x.types, y.types) |m, n| if (!m.same(n)) return false;
         return true;
@@ -96,7 +99,7 @@ pub const Type = struct {
         const types = try arena.alloc(Type, parts.types.len);
         for (types, parts.types) |*to, x| to.* = try x.copy(arena);
         const own = try arena.create(Parts);
-        own.* = .{ .names = names, .types = types };
+        own.* = .{ .names = names, .types = types, .size = parts.size };
         var result = t;
         result.parts = own;
         return result;
@@ -145,7 +148,7 @@ pub const Type = struct {
             .uuid => return "UUID",
             .interval => return "INTERVAL",
             .wide => return if (t.precision > 38) "HUGEINT" else print(arena, "DECIMAL({d},{d})", .{ t.precision, t.scale }),
-            .list => return print(arena, "{s}[]", .{try parts.types[0].name(arena)}),
+            .list => return if (parts.size > 0) print(arena, "{s}[{d}]", .{ try parts.types[0].name(arena), parts.size }) else print(arena, "{s}[]", .{try parts.types[0].name(arena)}),
             .map => {
                 const pair = parts.types[0].parts.?.types;
                 return print(arena, "MAP({s}, {s})", .{ try pair[0].name(arena), try pair[1].name(arena) });
@@ -154,7 +157,7 @@ pub const Type = struct {
             .zoned => unreachable, // is no varchar
         }
         var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(arena, if (t.form == .member) "ENUM(" else "STRUCT(");
+        try out.appendSlice(arena, if (t.form == .member) "ENUM(" else if (parts.names.len == 0) "TUPLE(" else "STRUCT(");
         for (0..@max(parts.names.len, parts.types.len)) |i| {
             if (i > 0) try out.appendSlice(arena, ", ");
             if (i < parts.names.len) {
@@ -947,6 +950,7 @@ pub fn readDate(given: []const u8) ?i64 {
     const text = std.mem.trim(u8, given, " \t\r\n");
     if (parseDate(text)) |day| return day;
     if (std.ascii.eqlIgnoreCase(text, "epoch")) return 0;
+    if (infinity(text)) |sign| return sign * infinite_date;
     const by = for ("-/ \\") |c| {
         if (std.mem.indexOfScalar(u8, text, c) == 4) break c;
     } else return null;
@@ -965,9 +969,23 @@ pub fn readDate(given: []const u8) ?i64 {
 
 /// The same for timestamps.
 pub fn readTimestamp(given: []const u8) ?i64 {
-    const text = std.mem.trim(u8, given, " \t\r\n");
+    var text = std.mem.trim(u8, given, " \t\r\n");
     if (parseTimestamp(text)) |v| return v;
+    if (infinity(text)) |sign| return sign * infinite_time;
     if (readDate(text)) |day| return day * day_micros;
+    // DuckDB reads over an offset, the name of a zone, and digits that are too small.
+    if (text.len > 16) {
+        if (std.mem.lastIndexOfScalar(u8, text, ' ')) |i| if (i > 11 and std.ascii.isAlphabetic(text[i + 1])) {
+            text = std.mem.trimEnd(u8, text[0..i], " ");
+        };
+        if (std.mem.lastIndexOfAny(u8, text, "+-")) |i| if (i > 11 and text.len - i <= 9 and text.len - i > 2 and std.mem.indexOfNone(u8, text[i + 1 ..], "0123456789:") == null) {
+            text = std.mem.trimEnd(u8, text[0..i], " ");
+        };
+        if (std.mem.lastIndexOfScalar(u8, text, '.')) |i| if (text.len - i > 7 and std.mem.indexOfNone(u8, text[i + 1 ..], "0123456789") == null) {
+            text = text[0 .. i + 7];
+        };
+        if (parseTimestamp(text)) |v| return v;
+    }
     // A date that parseTimestamp does not know, before a time that it does.
     const at = std.mem.indexOfAnyPos(u8, text, @min(text.len, 8), " T") orelse return null;
     const day = readDate(text[0..at]) orelse return null;
@@ -1008,7 +1026,10 @@ fn readZoned(given: []const u8, t: Type) ?i64 {
         const local = readTimestamp(std.mem.trimEnd(u8, text[0..at], " ")) orelse return null;
         return if (text[at] == '-') local + seconds * 1_000_000 else local - seconds * 1_000_000;
     };
-    return zone.of(t).toUtc(readTimestamp(text) orelse return null);
+    // A name that is no zone is a mistake.
+    if (text.len > 16 and std.ascii.isAlphabetic(text[text.len - 1])) return null;
+    const local = readTimestamp(text) orelse return null;
+    return if (@abs(local) >= infinite_time) local else zone.of(t).toUtc(local);
 }
 
 /// A timestamp written as YYYY-MM-DD, with or without HH:MM, seconds and up to 6 digits after them.
@@ -1050,6 +1071,16 @@ fn twoDigits(text: *const [2]u8) ?i64 {
 pub const day_micros = 86_400_000_000;
 /// About 100,000 years. Dates and intervals within it can be added without an overflow.
 pub const max_days = 36_500_000;
+/// Later than all others. The opposite is earlier than all others.
+pub const infinite_date: i64 = std.math.maxInt(i32);
+pub const infinite_time: i64 = std.math.maxInt(i64);
+
+fn infinity(text: []const u8) ?i64 {
+    const minus = text.len > 0 and text[0] == '-';
+    const word = text[@intFromBool(minus)..];
+    if (!std.ascii.eqlIgnoreCase(word, "infinity") and !std.ascii.eqlIgnoreCase(word, "inf")) return null;
+    return if (minus) -1 else 1;
+}
 
 pub const TimeUnit = enum {
     microsecond,
@@ -1063,6 +1094,8 @@ pub const TimeUnit = enum {
     quarter,
     year,
     decade,
+    century,
+    millennium,
 
     /// How long it is, if that is always the same.
     pub fn micros(u: TimeUnit) ?i64 {
@@ -1078,6 +1111,24 @@ pub const TimeUnit = enum {
         };
     }
 
+    /// With one of its other names, such as years, hrs and ms.
+    pub fn named(text: []const u8) ?TimeUnit {
+        for (std.enums.values(TimeUnit)) |u| {
+            const word = @tagName(u);
+            if (std.ascii.eqlIgnoreCase(text, word) or (text.len == word.len + 1 and std.ascii.startsWithIgnoreCase(text, word) and (text[word.len] | 0x20) == 's')) return u;
+        }
+        inline for (.{
+            .{ "us", .microsecond }, .{ "usec", .microsecond },     .{ "usecs", .microsecond },    .{ "ms", .millisecond },   .{ "msec", .millisecond },
+            .{ "msecs", .millisecond }, .{ "s", .second },          .{ "sec", .second },           .{ "secs", .second },      .{ "m", .minute },
+            .{ "min", .minute },     .{ "mins", .minute },          .{ "h", .hour },               .{ "hr", .hour },          .{ "hrs", .hour },
+            .{ "d", .day },          .{ "w", .week },               .{ "mon", .month },            .{ "mons", .month },       .{ "y", .year },
+            .{ "yr", .year },        .{ "yrs", .year },             .{ "dec", .decade },           .{ "decs", .decade },      .{ "c", .century },
+            .{ "cent", .century },   .{ "centuries", .century },    .{ "mil", .millennium },       .{ "mils", .millennium },  .{ "millennia", .millennium },
+            .{ "millenium", .millennium },
+        }) |x| if (std.ascii.eqlIgnoreCase(text, x[0])) return x[1];
+        return null;
+    }
+
     /// In months, for those that are longer than a week.
     pub fn months(u: TimeUnit) ?i64 {
         return switch (u) {
@@ -1085,6 +1136,8 @@ pub const TimeUnit = enum {
             .quarter => 3,
             .year => 12,
             .decade => 120,
+            .century => 1200,
+            .millennium => 12_000,
             else => null,
         };
     }
@@ -1138,6 +1191,8 @@ pub fn changeTime(comptime what: std.meta.Tag(TimeChange), unit: TimeUnit, given
             .quarter => return @divFloor(@as(i64, dateFromDays(day).month) + 2, 3),
             .year => return dateFromDays(day).year,
             .decade => return @divFloor(dateFromDays(day).year, 10),
+            .century => return numbered(dateFromDays(day).year, 100),
+            .millennium => return numbered(dateFromDays(day).year, 1000),
         },
         .count => {
             if (unit.months()) |n| {
@@ -1166,6 +1221,11 @@ pub fn changeTime(comptime what: std.meta.Tag(TimeChange), unit: TimeUnit, given
             return (daysOf(year, month, @min(d.day, monthLength(year, month))) *| day_micros) +| micros;
         },
     }
+}
+
+/// The first century starts with the year 1, and the one before it is the first before Christ.
+pub fn numbered(year: i64, size: i64) i64 {
+    return if (year > 0) @divFloor(year - 1, size) + 1 else -(@divFloor(-year, size) + 1);
 }
 
 /// Null if the calendar has no such day.
