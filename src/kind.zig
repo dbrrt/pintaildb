@@ -246,7 +246,7 @@ pub fn cast(arena: Allocator, from: Type, to: Type, cell: Cell) Allocator.Error!
         boxed.printJson(arena, &out.writer, from, cell) catch return error.OutOfMemory;
         return .{ .bytes = out.written() };
     }
-    if (from.is(.json)) return fromJson(arena, to, cell.bytes, true);
+    if (from.is(.json)) return fromJson(arena, to, cell.bytes, .exact);
     if (to.is(.choice)) {
         if (from.is(.choice)) {
             const i, const inner = try memberOf(arena, from, cell.bytes) orelse return null;
@@ -397,50 +397,66 @@ fn bitsTo(arena: Allocator, to: Type, bits: []const u8) Allocator.Error!?Cell {
 
 // --- JSON
 
-/// A JSON value as another type. Without `strict`, parts that do not fit are NULL.
-pub fn fromJson(arena: Allocator, to: Type, text: []const u8, strict: bool) Allocator.Error!?Cell {
+pub const Fit = enum {
+    /// What does not fit is NULL.
+    loose,
+    /// It is an error, also if a field is missing.
+    strict,
+    /// Also if there is a field that is not wanted, as in a cast.
+    exact,
+};
+
+/// A JSON value as another type. Null if it does not fit and that is an error.
+pub fn fromJson(arena: Allocator, to: Type, text: []const u8, how: Fit) Allocator.Error!?Cell {
     const value = json.only(text) catch return null;
     if (to.is(.json)) return .{ .bytes = value };
     const what = json.kindOf(value);
     if (what == .null) return .null;
     if (to.is(.list) or to.is(.record) or to.is(.map)) {
         const parts = to.parts orelse return null;
-        if (if (to.is(.list)) what != .array else what != .object) return if (strict) null else .null;
+        if (if (to.is(.list)) what != .array else what != .object) return if (how == .loose) .null else null;
         var out: std.ArrayList(u8) = .empty;
         var members: json.Members = .init(value);
         if (to.is(.record)) {
             const cells = try arena.alloc(Cell, parts.types.len);
             @memset(cells, .null);
+            const there = try arena.alloc(bool, parts.types.len);
+            @memset(there, false);
             while (members.next()) |m| {
                 const key = try json.unescape(arena, m.key);
-                for (parts.names, 0..) |name, i| if (std.ascii.eqlIgnoreCase(name, key)) {
-                    cells[i] = try fromJson(arena, parts.types[i], m.value, strict) orelse return null;
-                };
+                const i = for (parts.names, 0..) |name, i| {
+                    if (std.mem.eql(u8, name, key)) break i;
+                } else if (how == .exact) return null else continue;
+                // The first of several with the same name counts.
+                if (there[i]) continue;
+                there[i] = true;
+                cells[i] = try fromJson(arena, parts.types[i], m.value, how) orelse return null;
             }
+            if (how != .loose and std.mem.indexOfScalar(bool, there, false) != null) return null;
             for (cells, parts.types) |cell, t| try boxed.append(arena, &out, t, cell);
             return .{ .bytes = out.items };
         }
         var n: usize = 0;
         while (members.next()) |m| : (n += 1) {
             if (to.is(.list)) {
-                try boxed.append(arena, &out, parts.types[0], try fromJson(arena, parts.types[0], m.value, strict) orelse return null);
+                try boxed.append(arena, &out, parts.types[0], try fromJson(arena, parts.types[0], m.value, how) orelse return null);
                 continue;
             }
             const own = parts.types[0].parts.?.types;
             var pair: std.ArrayList(u8) = .empty;
             const key = try boxed.cast(arena, .{ .kind = .varchar }, own[0], .{ .bytes = try json.unescape(arena, m.key) }) orelse return null;
             try boxed.append(arena, &pair, own[0], key);
-            try boxed.append(arena, &pair, own[1], try fromJson(arena, own[1], m.value, strict) orelse return null);
+            try boxed.append(arena, &pair, own[1], try fromJson(arena, own[1], m.value, how) orelse return null);
             try boxed.append(arena, &out, parts.types[0], .{ .bytes = pair.items });
         }
-        if (parts.size > 0 and n != parts.size) return if (strict) null else .null;
+        if (parts.size > 0 and n != parts.size) return if (how == .loose) .null else null;
         try boxed.finish(arena, &out);
         return .{ .bytes = out.items };
     }
     const plain = try json.plain(arena, value) orelse return .null;
     if (try boxed.cast(arena, .{ .kind = .varchar }, to, .{ .bytes = plain })) |cell| return cell;
     if (what == .boolean and boxed.isNumeric(to)) return boxed.cast(arena, .{ .kind = .boolean }, to, .{ .int = @intFromBool(value[0] == 't') });
-    return if (strict) null else .null;
+    return if (how == .loose) .null else null;
 }
 
 // --- Functions, which get their values as they are

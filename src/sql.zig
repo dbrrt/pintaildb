@@ -506,6 +506,15 @@ pub fn parseExpr(arena: Allocator, diag: *Diagnostic, definitions: ?*const Defin
     return e;
 }
 
+/// The type that a text names.
+pub fn parseType(arena: Allocator, diag: *Diagnostic, definitions: ?*const Definitions, text: []const u8) Error!table.Type {
+    var p: Parser = .{ .arena = arena, .source = text, .diag = diag, .definitions = definitions };
+    try p.advance();
+    const t = try p.typeName();
+    if (p.token.tag != .end) return p.unexpected("the end of the type");
+    return t;
+}
+
 pub const Error = error{Sql} || Allocator.Error;
 
 /// Whether a word cannot be a name without quotes.
@@ -2969,6 +2978,18 @@ pub const Parser = struct {
                 item.* = .{ .query = .{ .select = q, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
                 return item;
             }
+            if (p.at("(") and (is(name, "json_each") or is(name, "json_tree"))) {
+                try p.expect("(");
+                const value = try p.expr();
+                const path = if (try p.accept(",")) try p.expr() else try p.new(.{ .string = "$" });
+                try p.expect(")");
+                const deep = try p.new(.{ .number = .{ .value = @intFromBool(is(name, "json_tree")), .scale = 0 } });
+                const q = try p.arena.create(Select);
+                const list = try p.callOf("json_rows", &.{ value, path, deep });
+                q.* = .{ .items = try p.arena.dupe(SelectItem, &.{.{ .expr = .{ .expr = try p.callOf("unnest", &.{ list, try p.new(.{ .number = .{ .value = 2, .scale = 0 } }) }), .name = "unnest", .named = false } }}), .lateral = @import("plan.zig").hasColumns(list) };
+                item.* = .{ .query = .{ .select = q, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
+                return p.ordinality(item);
+            }
             if (p.at("(") and is(name, "glob")) {
                 try p.expect("(");
                 const pattern = try p.string();
@@ -4103,6 +4124,15 @@ pub const Parser = struct {
         if (is(name, "count_if") or is(name, "countif"))
             return p.new(.{ .aggregate = .{ .func = .count, .arg = try p.when(try p.expr(), try p.new(.{ .number = .{ .value = 1, .scale = 0 } })) } });
         if (aggregate.find(name)) |f| return p.otherAggregate(name, f);
+        if (is(name, "json_group_array") or is(name, "json_group_structure") or is(name, "json_group_object")) {
+            var value = try p.expr();
+            if (is(name, "json_group_object")) {
+                try p.expect(",");
+                value = try p.callOf("struct_pack", &.{ try p.new(.{ .string = "key" }), value, try p.new(.{ .string = "value" }), try p.expr() });
+            }
+            const list = try p.new(.{ .aggregate = .{ .func = .other, .arg = null, .more = try p.other("list", &.{value}, false) } });
+            return p.callOf(if (is(name, "json_group_array")) "to_json" else name, &.{list});
+        }
         if (is(name, "position")) {
             const wanted = try p.others();
             try p.expect("in");

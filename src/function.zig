@@ -1851,7 +1851,11 @@ fn jsonScalar(c: *Context, v: []const u8) Error!Value {
 }
 
 fn jsonType(_: *Context, v: []const u8) Error!Value {
-    return .{ .text = switch (json.kindOf(v)) {
+    return .{ .text = jsonTypeName(v) };
+}
+
+pub fn jsonTypeName(v: []const u8) []const u8 {
+    return switch (json.kindOf(v)) {
         .object => "OBJECT",
         .array => "ARRAY",
         .text => "VARCHAR",
@@ -1859,7 +1863,7 @@ fn jsonType(_: *Context, v: []const u8) Error!Value {
         .null => "NULL",
         .double => "DOUBLE",
         .int => if (v[0] == '-') (if (std.fmt.parseInt(i64, v, 10)) |_| "BIGINT" else |_| "DOUBLE") else if (std.fmt.parseInt(u64, v, 10)) |_| "UBIGINT" else |_| "DOUBLE",
-    } };
+    };
 }
 
 fn jsonLength(_: *Context, v: []const u8) Error!Value {

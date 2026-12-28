@@ -23,6 +23,8 @@ const storage = @import("store.zig");
 const unicode = @import("unicode.zig");
 const aggregation = @import("aggregate.zig");
 const kinds = @import("kind.zig");
+const documents = @import("document.zig");
+const json = @import("json.zig");
 const regex = @import("regex.zig");
 const files = @import("files.zig");
 const define = @import("define.zig");
@@ -2894,6 +2896,90 @@ pub const Block = struct {
         return null;
     }
 
+    /// A value as JSON. A text has to be one already.
+    fn documentOf(b: *Block, node: NodeIndex) Error!NodeIndex {
+        const n = b.at(node);
+        if (n.op == .null or n.type.isText() or n.type.is(.json)) return node;
+        return b.runTo(&documents.from_value, &.{node}, documents.type_, true);
+    }
+
+    /// Functions of `document.zig`, and those with a path that gives several values.
+    fn documented(b: *Block, name: []const u8, args: []const *const Expr) Error!?NodeIndex {
+        const arena = b.e.arena;
+        const is = std.ascii.eqlIgnoreCase;
+        const text: Type = .{ .kind = .varchar };
+        const json_type = documents.type_;
+        const strict = is(name, "from_json_strict") or is(name, "json_transform_strict");
+        const known = [_][]const u8{ "to_json", "row_to_json", "array_to_json", "json_quote", "json_object", "json_array", "json_group_object", "json_group_structure", "json_merge_patch", "json_structure", "json_contains", "json_pretty", "json_rows", "from_json", "json_transform", "json_keys" };
+        const with_path = [_][]const u8{ "json_extract", "json_extract_path", "json_extract_string", "json_extract_path_text", "json_exists", "json_type", "json_array_length", "json_keys", "json_value" };
+        if (args.len == 2) for (with_path) |n| if (is(name, n)) {
+            if (args[1].* == .call and is(args[1].call.name, "list_value")) {
+                const each = try arena.alloc(*const Expr, args[1].call.args.len);
+                for (each, args[1].call.args) |*to, path| to.* = try b.e.node_(.{ .call = .{ .name = name, .args = try arena.dupe(*const Expr, &.{ args[0], path }) } });
+                const list = try b.value(try b.e.node_(.{ .call = .{ .name = "list_value", .args = each } }));
+                const missing = try b.isNull(try b.value(args[0]));
+                if (b.constantOf(missing) == 0) return list;
+                var values = [2]NodeIndex{ try b.nullNode(b.at(list).type), list };
+                return try b.case(&.{missing}, &values);
+            }
+            const path = try b.value(args[1]);
+            if (b.textOf(path)) |x| if (documents.isWild(x)) {
+                const plain = is(name, "json_extract_string") or is(name, "json_extract_path_text");
+                const found = is(name, "json_extract") or is(name, "json_extract_path");
+                if (plain or found) return try b.runTo(&documents.all, &.{ try b.documentOf(try b.value(args[0])), path }, try nesting.listOf(arena, if (plain) text else json_type), true);
+                const parts = try b.e.node_(.{ .call = .{ .name = "json_extract", .args = args } });
+                const one = try b.e.node_(.{ .column = .{ .name = "part" } });
+                const each = try b.e.node_(if (is(name, "json_exists")) .{ .boolean = true } else .{ .call = .{ .name = name, .args = try arena.dupe(*const Expr, &.{one}) } });
+                const lambda = try b.e.node_(.{ .call = .{ .name = sql.lambda, .args = try arena.dupe(*const Expr, &.{ each, one }) } });
+                return try b.value(try b.e.node_(.{ .call = .{ .name = "list_transform", .args = try arena.dupe(*const Expr, &.{ parts, lambda }) } }));
+            };
+            if (!is(name, "json_keys")) return null;
+        };
+        if (!strict) for (known) |n| {
+            if (is(name, n)) break;
+        } else return null;
+        const nodes = try arena.alloc(NodeIndex, args.len);
+        for (nodes, args) |*node, arg| node.* = try b.value(arg);
+        if (is(name, "json_object")) {
+            if (args.len % 2 != 0) return b.fail("json_object takes a key and a value in turns", .{});
+            for (nodes, 0..) |node, i| if (i % 2 == 0 and !b.at(node).type.isText()) return b.fail("the keys of json_object must be VARCHAR", .{});
+            return try b.runTo(&documents.object, nodes, json_type, true);
+        }
+        if (is(name, "json_array")) return try b.runTo(&documents.array, nodes, json_type, true);
+        if (is(name, "json_merge_patch") and nodes.len > 1) {
+            var all = try b.documentOf(nodes[0]);
+            for (nodes[1..]) |node| all = try b.runTo(&documents.merge_patch, &.{ all, try b.documentOf(node) }, json_type, true);
+            return all;
+        }
+        if (is(name, "json_rows")) {
+            const pair = try arena.create(table.Parts);
+            pair.* = .{ .names = &documents.row_names, .types = &documents.row_types };
+            return try b.runTo(&documents.rows, &.{ try b.documentOf(nodes[0]), nodes[1], nodes[2] }, try nesting.listOf(arena, .{ .kind = .varchar, .form = .record, .parts = pair }), true);
+        }
+        if (strict or is(name, "from_json") or is(name, "json_transform")) {
+            if (nodes.len != 2) return b.fail("{s} takes a value and a structure", .{name});
+            const given = b.bytesOf(nodes[1]) orelse return b.fail("{s} needs a constant structure", .{name});
+            const shape = json.only(given) catch return b.fail("the structure is not valid JSON", .{});
+            const to = try documents.typeOf(arena, shape, b, typeNamed) orelse return b.fail("the structure has a mistake. An example is {{\"a\": \"INTEGER\", \"b\": [\"VARCHAR\"]}}", .{});
+            return try b.runTo(&documents.transform, &.{try b.documentOf(nodes[0])}, to, strict);
+        }
+        const least: usize = if (is(name, "json_contains") or is(name, "json_merge_patch")) 2 else 1;
+        if (nodes.len != least and !(nodes.len == 2 and is(name, "json_keys"))) return b.e.diag.failAt(name, "{s} does not take {d} values", .{ name, nodes.len });
+        if (is(name, "json_group_object")) return try b.runTo(&documents.object_of, nodes, json_type, true);
+        if (is(name, "json_group_structure")) return try b.runTo(&documents.structure_of, nodes, json_type, true);
+        for ([_][]const u8{ "to_json", "row_to_json", "array_to_json", "json_quote" }) |n| if (is(name, n)) return try b.runTo(&documents.from_value, nodes, json_type, true);
+        for (nodes) |*node| node.* = try b.documentOf(node.*);
+        if (is(name, "json_contains")) return try b.runFunction(&documents.contains, nodes);
+        if (is(name, "json_structure")) return try b.runTo(&documents.structure, nodes, json_type, true);
+        if (is(name, "json_pretty")) return try b.runFunction(&documents.pretty, nodes);
+        const of = if (nodes.len == 1) nodes[0] else try b.value(try b.e.node_(.{ .call = .{ .name = "json_extract", .args = args } }));
+        return try b.runTo(&documents.keys, &.{of}, try nesting.listOf(arena, text), true);
+    }
+
+    fn typeNamed(b: *Block, name: []const u8) Error!Type {
+        return sql.parseType(b.e.arena, b.e.diag, b.e.definitions, name);
+    }
+
     fn isDecimal(t: Type) bool {
         return t.kind == .decimal or (t.is(.wide) and t.precision <= 38);
     }
@@ -3927,6 +4013,7 @@ pub const Block = struct {
         if (sql.isUnnest(&.{ .call = .{ .name = name, .args = args } })) return b.e.diag.failAt(name, "unnest is only supported in the SELECT list and in FROM", .{});
         if (try b.kindly(name, args)) |node| return node;
         if (args.len == 1 and (is(name, "timezone_hour") or is(name, "timezone_minute"))) return b.offsetPart(name, try b.value(args[0]));
+        if (try b.documented(name, args)) |node| return node;
         if (try b.nested(name, args)) |node| return node;
         if (is(name, "json") or is(name, "json_extract") or is(name, "json_extract_path")) return b.withType(try b.function(name, args), .{ .kind = .varchar, .form = .json });
         if (args.len == 0 and is(name, "random")) return b.randomNumbers();
