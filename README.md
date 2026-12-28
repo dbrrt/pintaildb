@@ -52,7 +52,7 @@ zig fetch --save git+https://github.com/dbrrt/scaupdb
 
 On TPC-H in memory (scale factor 1), each query takes 0.16 to 0.80 of the time of DuckDB 2.0.1, on 1 and on 8 threads. The average at the top is the geometric mean of the 22 ratios. These numbers are provisional, from a laptop in use.
 
-On TPC-DS, 96 of the 99 queries were faster in one run. The other three were too close or slower then, and are faster since they were improved.
+On TPC-DS, all 99 queries are faster too, and take 0.35 of the time of DuckDB on average. One of them, Q21, needed a longer measurement to tell.
 
 <details>
 <summary>TPC-H in numbers</summary>

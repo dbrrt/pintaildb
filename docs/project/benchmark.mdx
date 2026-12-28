@@ -12,7 +12,7 @@ scaupdb 1ec4a38 against DuckDB 2.0.1, on TPC-H data (scale factor 1, 6 million r
 
 ## TPC-DS
 
-In a provisional run of 7b0647a on a laptop in use (scale factor 1, 8 threads), scaupdb was clearly faster in 96 of the 99 queries of TPC-DS, 2 were too close to call (Q4 and Q21), and it was slower in 1, Q37. The queries that were close in 3 rounds were measured again with 10. These three were measured again with 232c06a, and are now clearly faster: Q4 took 0.82 of the time of DuckDB (0.75 to 0.89), Q21 0.50, and Q37 0.33. The other 96 have not been measured again since. In the geometric mean it took 0.37 of the time of DuckDB. To run it yourself: `uv run bench/run.py --suite tpcds`.
+In a provisional run of a7933bf on a laptop in use (scale factor 1, 8 threads, 3 rounds), scaupdb was clearly faster in 98 of the 99 queries of TPC-DS, and Q21 was too close to call. Measured again with 10 rounds, Q21 took 0.51 of the time of DuckDB (0.46 to 0.56), Q4 0.74, and Q37 0.33. In the geometric mean of all 99, it took 0.35 of the time of DuckDB. To run it yourself: `uv run bench/run.py --suite tpcds`.
 
 ## Parquet files
 
