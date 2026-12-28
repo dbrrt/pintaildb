@@ -334,7 +334,7 @@ pub fn isUnnest(e: *const Expr) bool {
 }
 
 /// A `recursive` one can read its own rows.
-pub const With = struct { name: []const u8, columns: []const []const u8, select: *const Select, recursive: bool = false };
+pub const With = struct { name: []const u8, columns: []const []const u8, select: *const Select, recursive: bool = false, key: []const []const u8 = &.{} };
 pub const Select = struct {
     with: []const With = &.{},
     /// It is an unnest(x) in FROM, which can read the table before it.
@@ -356,6 +356,9 @@ pub const Select = struct {
     qualify: ?*const Expr = null,
     order_by: []const OrderItem = &.{},
     limit: ?usize = null,
+    /// What LIMIT and OFFSET say, if only running it tells. `limit` allows all rows then.
+    limit_by: ?*const Expr = null,
+    offset_by: ?*const Expr = null,
     /// Of all rows, instead of the number in `limit`.
     percent: ?f64 = null,
     offset: usize = 0,
@@ -366,7 +369,7 @@ pub const Select = struct {
 pub const IfExists = enum { fail, keep, replace };
 pub const ColumnDef = struct { name: []const u8, type: table.Type, not_null: bool = false };
 pub const System = struct {
-    what: enum { tables, columns, duckdb_tables, table_info, views, parquet_schema, parquet_metadata },
+    what: enum { tables, columns, duckdb_tables, table_info, views, parquet_schema, parquet_metadata, glob },
     name: []const u8 = "",
 };
 
@@ -485,6 +488,9 @@ pub const row_in = "\x00rows";
 /// The same where it is a value, with the query and the row.
 pub const row_in_any = "\x00rows_in";
 
+/// Text with a collation: the text, and what it is compared by.
+pub const collate = "\x00collate";
+
 /// Stands for DEFAULT among the values of INSERT.
 pub const default_value = "\x00default";
 
@@ -504,7 +510,7 @@ pub fn isReserved(text: []const u8) bool {
     const reserved = [_][]const u8{
         "select",   "from",       "where", "group", "order", "by",    "limit", "offset", "having",  "and",     "or",   "as",    "between", "not",     "in",          "is",     "like",      "on",
         "join",     "inner",      "left",  "right", "full",  "cross", "using", "case",   "when",    "values",  "then", "else",  "end",     "null",    "union",       "except", "intersect", "with",
-        "distinct", "asc",        "desc",  "nulls", "true",  "false", "for",   "window", "qualify", "natural", "asof", "outer", "pivot",   "unpivot", "tablesample", "into",   "returning", "semi",
+        "collate",  "distinct", "asc",        "desc",  "nulls", "true",  "false", "for",   "window", "qualify", "natural", "asof", "outer", "pivot",   "unpivot", "tablesample", "into",   "returning", "semi",
         "anti",     "positional",
     };
     for (reserved) |word| if (std.ascii.eqlIgnoreCase(word, text)) return true;
@@ -712,6 +718,8 @@ pub const Parser = struct {
     invented: usize = 0,
     /// Whether the last call had IGNORE NULLS.
     ignore_nulls: bool = false,
+    /// What stands before the point of `x.f(y)`, until its arguments are read.
+    receiver: ?*const Expr = null,
     /// ORDER BY in the arguments of the last call.
     inner_order: []const OrderItem = &.{},
     depth: usize = 0,
@@ -1446,7 +1454,7 @@ pub const Parser = struct {
             .table_info => &.{ .{ "cid", int }, .{ "name", null }, .{ "type", null }, .{ "notnull", truth_ }, .{ "dflt_value", null }, .{ "pk", truth_ } },
             .views => &.{ .{ "view_name", null }, .{ "sql", null } },
             // These have their types already.
-            .parquet_schema, .parquet_metadata => &.{},
+            .parquet_schema, .parquet_metadata, .glob => &.{},
         };
         const items = try p.arena.alloc(SelectItem, columns.len);
         for (items, columns) |*item, c| {
@@ -1822,6 +1830,12 @@ pub const Parser = struct {
             while (true) {
                 const name = try p.identifier();
                 const columns = try p.columnNames();
+                var key: []const []const u8 = &.{};
+                if (recursive and try p.accept("using")) {
+                    try p.expect("key");
+                    if (!p.at("(")) return p.unexpected("(");
+                    key = try p.columnNames();
+                }
                 try p.expect("as");
                 // What is read once or never costs nothing more either way.
                 if (try p.accept("not")) try p.expect("materialized") else _ = try p.accept("materialized");
@@ -1830,7 +1844,7 @@ pub const Parser = struct {
                 const query = try p.select();
                 try p.expect(")");
                 try p.known.append(p.arena, name);
-                try with.append(p.arena, .{ .name = name, .columns = columns, .select = query, .recursive = recursive });
+                try with.append(p.arena, .{ .name = name, .columns = columns, .select = query, .recursive = recursive, .key = key });
                 if (!try p.accept(",")) break;
             }
         }
@@ -1850,9 +1864,12 @@ pub const Parser = struct {
                     try p.expect("%");
                     if (result.percent.? > 100) return p.diag.failAt(start, "LIMIT goes up to 100 percent", .{});
                     result.limit = std.math.maxInt(usize);
-                } else result.limit = try p.countOfRows();
+                } else {
+                    result.limit = std.math.maxInt(usize);
+                    if (try p.countOrExpr(&result.limit_by)) |n| result.limit = n;
+                }
             } else if (try p.accept("offset")) {
-                result.offset = try p.countOfRows();
+                if (try p.countOrExpr(&result.offset_by)) |n| result.offset = n else if (result.limit == null) result.limit = std.math.maxInt(usize);
                 if (!try p.accept("rows")) _ = try p.accept("row");
             } else if (try p.accept("fetch")) {
                 if (!try p.accept("first")) try p.expect("next");
@@ -1864,6 +1881,15 @@ pub const Parser = struct {
         if (result.distinct_on.len > 0) try p.onlyFirst(result);
         if (try p.accept("using")) {
             try p.expect("sample");
+            // The rows are chosen before WHERE and everything after it.
+            if (result.from.len == 1) if (aliasOf(result.from[0])) |as| if (as.len > 0) {
+                result.from = try p.arena.dupe(*const From, &.{try p.sampleOf(result.from[0])});
+                return result;
+            };
+            if (result.from.len > 0 and result.from[0].* != .set and (result.group_by.len > 0 or result.group_all or result.having != null or for (result.items) |*item| {
+                if (item.has(@import("plan.zig").hasAggregate)) break true;
+            } else false))
+                return p.diag.fail("USING SAMPLE of a join next to aggregates is not supported yet", .{});
             return p.sampled(result);
         }
         return result;
@@ -1879,6 +1905,16 @@ pub const Parser = struct {
     fn follows(p: *const Parser, c: u8) bool {
         const rest = std.mem.trimStart(u8, p.source[p.pos..], " \t\r\n");
         return rest.len > 0 and rest[0] == c;
+    }
+
+    /// The same, or an expression that has to run first.
+    fn countOrExpr(p: *Parser, by: *?*const Expr) Error!?usize {
+        const at_ = p.token.text;
+        const e = try p.sum();
+        by.* = null;
+        if (wholeOf(e)) |v| return std.math.cast(usize, v) orelse p.diag.failAt(at_, "LIMIT and OFFSET cannot be negative", .{});
+        by.* = e;
+        return null;
     }
 
     /// A number of rows, which can be computed from others.
@@ -1956,6 +1992,10 @@ pub const Parser = struct {
             } else try p.expr();
             chance = try p.callOf("repeatable", &.{seed});
         }
+        return p.someOf(q, percent, amount, text, chance);
+    }
+
+    fn someOf(p: *Parser, q: *const Select, percent: bool, amount: f64, text: []const u8, chance: *const Expr) Error!*Select {
         const result = try p.all(.{ .query = .{ .select = q, .alias = "", .columns = &.{} } });
         if (percent) {
             if (amount > 100) return p.diag.failAt(text, "a sample goes up to 100 percent", .{});
@@ -2829,9 +2869,54 @@ pub const Parser = struct {
                 try p.expect(")");
                 const as = try p.alias() orelse "unnest";
                 item.* = .{ .query = .{ .select = q, .alias = as, .columns = try p.columnNames() } };
+                return p.ordinality(item);
+            }
+            if (p.at("(") and (is(name, "range") or is(name, "generate_series"))) return p.ordinality(try p.series(name, item));
+            if (p.at("(") and is(name, "repeat")) {
+                // repeat(value, times)
+                try p.expect("(");
+                const value = try p.expr();
+                try p.expect(",");
+                const times = try p.expr();
+                try p.expect(")");
+                const series_ = try p.arena.create(From);
+                series_.* = .{ .series = .{ .start = try p.new(.{ .number = .{ .value = 0, .scale = 0 } }), .end = times, .step = try p.new(.{ .number = .{ .value = 1, .scale = 0 } }), .last = false, .alias = "", .name = "range", .columns = &.{} } };
+                const q = try p.arena.create(Select);
+                q.* = .{ .items = try p.arena.dupe(SelectItem, &.{.{ .expr = .{ .expr = value, .name = name, .named = false } }}), .from = try p.arena.dupe(*const From, &.{series_}) };
+                item.* = .{ .query = .{ .select = q, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
                 return item;
             }
-            if (p.at("(") and (is(name, "range") or is(name, "generate_series"))) return p.series(name, item);
+            if (p.at("(") and is(name, "glob")) {
+                try p.expect("(");
+                const pattern = try p.string();
+                try p.expect(")");
+                item.* = .{ .query = .{ .select = try p.all(.{ .system = .{ .what = .glob, .name = pattern } }), .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
+                return item;
+            }
+            if (p.at("(") and is(name, "query")) {
+                try p.expect("(");
+                const text = try p.string();
+                try p.expect(")");
+                try p.nest();
+                defer p.depth -= 1;
+                var inner = try p.within(std.mem.trimEnd(u8, text, "; \t\r\n"), &.{});
+                const q = try inner.select();
+                try p.after(&inner);
+                item.* = .{ .query = .{ .select = q, .alias = try p.alias() orelse name, .columns = try p.columnNames() } };
+                return item;
+            }
+            if (p.at("(") and is(name, "query_table")) {
+                try p.expect("(");
+                const at_ = p.token.text;
+                const tables = try p.listOption(try p.optionValue(), name);
+                const by_name = if (try p.accept(",")) try p.truthOption(try p.optionValue(), at_) else false;
+                try p.expect(")");
+                if (tables.len == 0) return p.diag.failAt(at_, "query_table needs at least one table", .{});
+                var q = try p.all(try p.named_(tables[0]));
+                for (tables[1..]) |t| q = try p.all(.{ .set = .{ .op = .@"union", .all = true, .left = q, .right = try p.all(try p.named_(t)), .by_name = by_name } });
+                item.* = .{ .query = .{ .select = q, .alias = try p.alias() orelse if (tables.len == 1) tables[0] else name, .columns = try p.columnNames() } };
+                return item;
+            }
             if (p.at("(") and is(name, "duckdb_tables") or p.at("(") and is(name, "duckdb_views")) {
                 try p.expect("(");
                 try p.expect(")");
@@ -2951,6 +3036,25 @@ pub const Parser = struct {
         return item;
     }
 
+    /// WITH ORDINALITY: another column that counts the rows.
+    fn ordinality(p: *Parser, given: *const From) Error!*const From {
+        if (!p.at("with") or !p.nextIs("ordinality")) return given;
+        try p.advance();
+        try p.advance();
+        const place = try p.new(.{ .window = .{ .func = .row_number, .args = &.{}, .over = try p.arena.create(Over) } });
+        @constCast(place.window.over).* = .{ .frame = .{ .end = .{ .kind = .end } } };
+        const q = try p.all(given.*);
+        q.items = try p.arena.dupe(SelectItem, &.{ .{ .star = null }, .{ .expr = .{ .expr = place, .name = "ordinality", .named = true } } });
+        q.lateral = switch (given.*) {
+            .query => |x| @import("plan.zig").hasColumns(x.select.items[0].expr.expr),
+            .series => |x| @import("plan.zig").hasColumns(x.start) or @import("plan.zig").hasColumns(x.end) or @import("plan.zig").hasColumns(x.step),
+            else => false,
+        };
+        const item = try p.arena.create(From);
+        item.* = .{ .query = .{ .select = q, .alias = try p.alias() orelse aliasOf(given).?, .columns = try p.columnNames() } };
+        return item;
+    }
+
     /// Numbers or times from a function: range(end), or range(start, end, step).
     fn series(p: *Parser, name: []const u8, item: *From) Error!*const From {
         try p.expect("(");
@@ -3052,7 +3156,10 @@ pub const Parser = struct {
 
     fn comparison(p: *Parser) Error!*const Expr {
         var left = try p.others();
+        var compared = false;
         while (true) {
+            // Only IS binds less than a comparison.
+            if (compared and !p.at("is") and !p.at("isnull") and !p.at("notnull")) return left;
             if (try p.accept("is")) {
                 const not = try p.accept("not");
                 if (try p.accept("distinct")) {
@@ -3123,27 +3230,39 @@ pub const Parser = struct {
             } else {
                 if (not) return p.unexpected("BETWEEN, LIKE or IN");
                 const ops = .{ .{ "=", .eq }, .{ "==", .eq }, .{ "<>", .ne }, .{ "!=", .ne }, .{ "<=", .le }, .{ ">=", .ge }, .{ "<", .lt }, .{ ">", .gt } };
-                inline for (ops) |op| if (try p.accept(op[0])) {
+                const found: ?BinaryOp = inline for (ops) |o| {
+                    if (try p.accept(o[0])) break @as(BinaryOp, o[1]);
+                } else null;
+                if (found) |op| {
                     if (p.at("any") or p.at("some") or p.at("all")) {
                         const all_ = p.at("all");
                         try p.advance();
                         try p.expect("(");
                         if (!p.startsSelect()) {
-                            if (all_ or op[1] != .eq) return p.unexpected("a subquery");
+                            if (all_ or op != .eq) return p.unexpected("a subquery");
                             const list = try p.expr();
                             try p.expect(")");
                             return p.callOf("list_contains", &.{ list, left });
                         }
                         const query = try p.asTable(try p.select());
                         try p.expect(")");
-                        return p.quantified(op[1], left, query, all_);
+                        return p.quantified(op, left, query, all_);
                     }
-                    const right = try p.others();
-                    const row = rowOf(left) orelse return p.binary(op[1], left, right);
+                    var right = try p.others();
+                    compared = true;
+                    try p.collateBoth(&left, &right);
+                    const row = rowOf(left) orelse {
+                        left = try p.binary(op, left, right);
+                        continue;
+                    };
                     const other_ = rowOf(right) orelse return p.unexpected("a row of values");
-                    if (op[1] != .eq and op[1] != .ne) return p.diag.fail("only = and <> are supported between rows of values yet", .{});
-                    return p.negateIf(op[1] == .ne, try p.sameRow(row, other_));
-                };
+                    left = switch (op) {
+                        .eq, .ne => try p.negateIf(op == .ne, try p.sameRow(row, other_)),
+                        .lt, .ge => try p.negateIf(op == .ge, try p.rowBefore(row, other_)),
+                        else => try p.negateIf(op == .le, try p.rowBefore(other_, row)),
+                    };
+                    continue;
+                }
                 return left;
             }
             left = try p.negateIf(not, left);
@@ -3152,6 +3271,60 @@ pub const Parser = struct {
 
     fn rowOf(e: *const Expr) ?[]const *const Expr {
         return if (e.* == .call and std.mem.eql(u8, e.call.name, "row")) e.call.args else null;
+    }
+
+    /// Whether one row comes before the other by their first different values. NULL is the largest.
+    fn rowBefore(p: *Parser, a: []const *const Expr, b: []const *const Expr) Error!*const Expr {
+        if (a.len != b.len) return p.diag.fail("both rows need the same number of values", .{});
+        var result: ?*const Expr = null;
+        var i = a.len;
+        while (i > 0) {
+            i -= 1;
+            const last = try p.binary(.@"and", try p.new(.{ .not = try p.new(.{ .is_null = a[i] }) }), try p.new(.{ .is_null = b[i] }));
+            const less = try p.callOf("coalesce", &.{ try p.binary(.lt, a[i], b[i]), last });
+            result = if (result) |rest| try p.binary(.@"or", less, try p.binary(.@"and", try p.same(a[i], b[i]), rest)) else less;
+        }
+        return result.?;
+    }
+
+    /// x COLLATE NOCASE.NOACCENT. Nothing changes until the text is compared or sorted.
+    fn collated(p: *Parser, e: *const Expr) Error!*const Expr {
+        const at_ = p.token.text;
+        var how = e;
+        while (true) {
+            const name = try p.identifier();
+            const f: ?[]const u8 = for ([_]struct { []const u8, ?[]const u8 }{ .{ "nocase", "lower" }, .{ "noaccent", "strip_accents" }, .{ "binary", null }, .{ "c", null }, .{ "posix", null } }) |x| {
+                if (std.ascii.eqlIgnoreCase(name, x[0])) break x[1];
+            } else return p.diag.failAt(at_, "the collation {s} is not supported yet", .{name});
+            if (f) |x| how = try p.callOf(x, &.{how});
+            if (!try p.accept(".")) break;
+        }
+        return p.callOf(collate, &.{ e, how });
+    }
+
+    fn collationOf(e: *const Expr) ?*const Expr {
+        return if (e.* == .call and e.call.name.ptr == collate.ptr) e.call.args[1] else null;
+    }
+
+    /// What is sorted for an expression.
+    fn sortedBy(e: *const Expr) *const Expr {
+        return collationOf(e) orelse e;
+    }
+
+    /// If one side has a collation, both are compared by it.
+    fn collateBoth(p: *Parser, left: **const Expr, right: **const Expr) Error!void {
+        const l = collationOf(left.*);
+        const r = collationOf(right.*);
+        if (l == null and r == null) return;
+        const how = if (l != null) left.*.call.args else right.*.call.args;
+        left.* = l orelse try p.recollate(how[1], how[0], left.*);
+        right.* = r orelse try p.recollate(how[1], how[0], right.*);
+    }
+
+    /// What `how` does with `of`, done with another expression.
+    fn recollate(p: *Parser, how: *const Expr, of: *const Expr, e: *const Expr) Error!*const Expr {
+        if (how == of) return e;
+        return p.callOf(how.call.name, &.{try p.recollate(how.call.args[0], of, e)});
     }
 
     /// Inside of rows, NULL equals NULL.
@@ -3295,6 +3468,9 @@ pub const Parser = struct {
             if (try p.accept("::")) {
                 const t = try p.typeName();
                 e = if (t.kind == .date and e.* == .string) try p.date(e.string) else try p.new(.{ .cast = .{ .value = e, .type = t } });
+            } else if (p.at("collate")) {
+                try p.advance();
+                e = try p.collated(e);
             } else if (try p.accept("!")) {
                 e = try p.callOf("factorial", &.{e});
             } else if (p.at("at") and p.nextIs("time")) {
@@ -3305,9 +3481,26 @@ pub const Parser = struct {
             } else if (p.at("[")) {
                 e = try p.partOf(e);
             } else if (try p.accept(".")) {
+                if (p.follows('(')) {
+                    e = try p.methodOf(e);
+                    continue;
+                }
                 e = try p.callOf("struct_extract", &.{ e, try p.new(.{ .string = try p.identifier() }) });
             } else return e;
         }
+    }
+
+    /// x.f(y) is f(x, y).
+    fn methodOf(p: *Parser, of: *const Expr) Error!*const Expr {
+        try p.nest();
+        defer p.depth -= 1;
+        const name = try p.identifier();
+        try p.expect("(");
+        if (aggregate.find(name) != null or std.meta.stringToEnum(window.Function, name) != null) return p.diag.failAt(name, "{s} is not supported after a point", .{name});
+        p.receiver = of;
+        const e = try p.call(name);
+        try p.expect(")");
+        return e;
     }
 
     /// x[1] or x[1:2].
@@ -3357,6 +3550,22 @@ pub const Parser = struct {
         }
         try p.expect("}");
         return p.callOf("map", &.{ try p.callOf("list_value", keys.items), try p.callOf("list_value", values.items) });
+    }
+
+    /// ARRAY(SELECT x ...) after the parenthesis: a list of all values.
+    fn arrayOf(p: *Parser) Error!*const Expr {
+        const query = try p.asTable(try p.select());
+        try p.expect(")");
+        const name = try p.invent();
+        const from = try p.arena.create(From);
+        from.* = .{ .query = .{ .select = query, .alias = name, .columns = try p.arena.dupe([]const u8, &.{name}) } };
+        const all_ = try p.new(.{ .aggregate = .{ .func = .other, .arg = null, .more = try p.other("list", &.{try p.new(.{ .column = .{ .name = name } })}, false) } });
+        const result = try p.arena.create(Select);
+        result.* = .{
+            .items = try p.arena.dupe(SelectItem, &.{.{ .expr = .{ .expr = try p.callOf("coalesce", &.{ all_, try p.callOf("list_value", &.{}) }), .name = "", .named = false } }}),
+            .from = try p.arena.dupe(*const From, &.{from}),
+        };
+        return p.new(.{ .scalar = result });
     }
 
     /// A query that gives several rows for one of its own can only be read like a table.
@@ -3436,6 +3645,12 @@ pub const Parser = struct {
                 if (try p.accept("false")) return p.new(.{ .boolean = false });
                 const name = try p.identifier();
                 if (p.at("{") and std.ascii.eqlIgnoreCase(name, "map")) return p.mapOf();
+                if (p.at("(") and std.ascii.eqlIgnoreCase(name, "array")) {
+                    const start = p.*;
+                    try p.advance();
+                    if (p.startsSelect()) return p.arrayOf();
+                    p.* = start;
+                }
                 if (!p.at("(") and !p.at(".")) if (try p.paramNamed(name)) |e| return e;
                 if (p.defaults and !p.at("(") and !p.at(".") and std.ascii.eqlIgnoreCase(name, "default")) return p.callOf(default_value, &.{});
                 if (p.at("(") and std.ascii.eqlIgnoreCase(name, "getvariable")) {
@@ -3651,6 +3866,7 @@ pub const Parser = struct {
         while (true) {
             const everything = p.token.tag == .word and try p.accept("all");
             var item: OrderItem = .{ .expr = if (everything) try p.new(.{ .number = .{ .value = 1, .scale = 0 } }) else try p.expr(), .all = everything };
+            item.expr = sortedBy(item.expr);
             if (try p.accept("desc")) item.descending = true else _ = try p.accept("asc");
             if (try p.accept("nulls")) {
                 item.nulls_first = try p.accept("first");
@@ -3662,7 +3878,10 @@ pub const Parser = struct {
     }
 
     fn columnOf(p: *Parser, name: []const u8) Error!*const Expr {
-        if (try p.accept(".")) return p.new(.{ .column = .{ .table = name, .name = try p.identifier() } });
+        if (try p.accept(".")) {
+            if (p.follows('(')) return p.methodOf(try p.new(.{ .column = .{ .name = name } }));
+            return p.new(.{ .column = .{ .table = name, .name = try p.identifier() } });
+        }
         return p.new(.{ .column = .{ .name = name } });
     }
 
@@ -3745,6 +3964,16 @@ pub const Parser = struct {
     /// What stands between the parentheses after a name.
     fn call(p: *Parser, name: []const u8) Error!*const Expr {
         const is = std.ascii.eqlIgnoreCase;
+        if (p.receiver) |of| {
+            p.receiver = null;
+            var args: std.ArrayList(*const Expr) = .empty;
+            try args.append(p.arena, of);
+            while (!p.at(")")) {
+                try args.append(p.arena, try p.expr());
+                if (!try p.accept(",")) break;
+            }
+            return p.new(.{ .call = .{ .name = name, .args = args.items } });
+        }
         if (is(name, "columns")) return p.columnsCall(name);
         if (is(name, "exists")) return p.new(.{ .exists = try p.asTable(try p.select()) });
         const strict = is(name, "cast");
@@ -3807,6 +4036,18 @@ pub const Parser = struct {
             if (is(name, "substring") and (try p.accept("from") or try p.accept("for"))) continue;
             if (!try p.accept(",")) break;
         };
+        // Casts know how to give NULL.
+        if (is(name, "try") and args.items.len == 1 and args.items[0].* == .cast) {
+            var cast = args.items[0].cast;
+            const plain = switch (cast.value.*) {
+                .column, .string, .number, .null, .boolean => true,
+                else => false,
+            };
+            if (plain and cast.strict) {
+                cast.strict = false;
+                return p.new(.{ .cast = cast });
+            }
+        }
         p.inner_order = try p.orderBy();
         p.ignore_nulls = try p.ignores();
         return p.new(.{ .call = .{ .name = name, .args = args.items } });

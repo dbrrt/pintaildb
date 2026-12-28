@@ -441,6 +441,8 @@ const Rewriter = struct {
         if (q.having) |e| try finder.visit(e);
         if (q.qualify) |e| try finder.visit(e);
         for (q.order_by) |o| try finder.visit(o.expr);
+        if (q.limit_by) |e| try finder.visit(e);
+        if (q.offset_by) |e| try finder.visit(e);
     }
 
     /// From `a.k = b.k AND b.x = 1` follows `a.k IN (SELECT k FROM b WHERE x = 1)`.
@@ -1035,6 +1037,8 @@ const Names = struct {
         if (q.having) |e| try n.visit(e);
         if (q.qualify) |e| try n.visit(e);
         for (q.order_by) |o| try n.visit(o.expr);
+        if (q.limit_by) |e| try n.visit(e);
+        if (q.offset_by) |e| try n.visit(e);
     }
 
     fn source(n: *Names, item: *const From) Error!void {

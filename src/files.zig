@@ -111,6 +111,18 @@ pub fn gunzip(gpa: Allocator, data: []const u8) error{ OutOfMemory, Damaged }![]
 }
 
 /// The files that some paths mean, each path in alphabetical order.
+/// The files that a pattern matches, which can be none.
+pub fn matching(e: *Engine, pattern: []const u8) Error![]const []const u8 {
+    if (std.mem.indexOfAny(u8, pattern, "*?[") == null) {
+        Io.Dir.cwd().access(e.io, pattern, .{}) catch return &.{};
+        return e.arena.dupe([]const u8, &.{pattern});
+    }
+    return expand(e.arena, e.io, e.diag, &.{pattern}) catch |err| switch (err) {
+        error.Sql => &.{},
+        else => err,
+    };
+}
+
 pub fn expand(arena: Allocator, io: Io, diag: *sql.Diagnostic, patterns: []const []const u8) Error![]const []const u8 {
     var found: std.ArrayList([]const u8) = .empty;
     for (patterns) |pattern| {

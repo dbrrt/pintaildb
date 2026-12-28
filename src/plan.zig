@@ -273,8 +273,15 @@ pub const Engine = struct {
             .duckdb_tables => &.{ "database_name", "schema_name", "table_name", "temporary", "has_primary_key", "estimated_size", "column_count" },
             .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
             .views => &.{ "view_name", "sql" },
+            .glob => &.{"file"},
             .parquet_schema, .parquet_metadata => &.{},
         };
+        if (what.what == .glob) {
+            const found = try files.matching(e, what.name);
+            const all = try arena.alloc([]const ?[]const u8, found.len);
+            for (all, found) |*to, path| to.* = try arena.dupe(?[]const u8, &.{path});
+            return e.optionalTexts(names, all);
+        }
         if (what.what == .parquet_schema or what.what == .parquet_metadata) return files.describe(e, what.what == .parquet_schema, what.name);
         const only = if (what.what == .table_info) e.catalog.find(what.name) orelse return e.diag.fail("there is no table {s}", .{what.name}) else null;
         for (e.catalog.tables, 0..) |*t, i| {
@@ -300,7 +307,7 @@ pub const Engine = struct {
                     else
                         try arena.dupe([]const u8, &.{ try print(arena, "{d}", .{k}), c.name, kind, if (c.not_null) "true" else "false", default, if (key) "true" else "false" }));
                 },
-                .views, .parquet_schema, .parquet_metadata => {},
+                .views, .parquet_schema, .parquet_metadata, .glob => {},
             }
         }
         if (e.definitions) |d| for (d.list.items) |x| if (x.kind == .view) switch (what.what) {
@@ -783,6 +790,26 @@ pub const Engine = struct {
         return finish(e, b, q);
     }
 
+    /// The same query with what LIMIT and OFFSET turned out to be.
+    fn limited(e: *Engine, q: *const sql.Select, names: ?*const Names) Error!*const sql.Select {
+        if (q.limit_by == null and q.offset_by == null) return q;
+        const result = try e.arena.create(sql.Select);
+        result.* = q.*;
+        result.limit_by = null;
+        result.offset_by = null;
+        for ([_]?*const Expr{ q.limit_by, q.offset_by }, 0..) |by, i| {
+            const count = try e.node_(.{ .cast = .{ .value = by orelse continue, .type = .{ .kind = .bigint } } });
+            const one: sql.Select = .{ .items = try e.arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = count, .name = "", .named = false } }}) };
+            const t = try e.query(&one, names, null);
+            // NULL is no limit.
+            if (t.rows != 1 or allNull(t.columns[0], 1)) continue;
+            const v = boxedCell(&t.columns[0], 0).int;
+            const n = std.math.cast(usize, v) orelse return e.diag.fail("LIMIT and OFFSET cannot be negative", .{});
+            if (i == 0) result.limit = n else result.offset = n;
+        }
+        return result;
+    }
+
     /// Runs what WITH defines.
     fn with(e: *Engine, q: *const sql.Select, names: ?*const Names) Error!?*const Names {
         var scope = names;
@@ -811,6 +838,7 @@ pub const Engine = struct {
         var used = false;
         var self: Names = .{ .name = w.name, .table = null, .outer = scope, .used = &used };
         const q = w.select;
+        if (w.key.len > 0) return e.recursiveByKey(w, &self);
         const both = if (q.with.len == 0 and q.order_by.len == 0 and q.limit == null and q.offset == 0 and q.from.len == 1 and q.from[0].* == .set) q.from[0].set else null;
         // It does not have to be recursive.
         if (both == null or both.?.op != .@"union") return e.rename(try e.query(q, &self, null), w.columns);
@@ -845,6 +873,90 @@ pub const Engine = struct {
             if (!used) break; // more steps would only repeat it
         }
         return found.tableOf(arena, 0);
+    }
+
+    /// USING KEY: a row takes the place of the one with the same key. The next step reads the rows
+    /// that this has changed.
+    fn recursiveByKey(e: *Engine, w: sql.With, self: *Names) Error!*const Table {
+        const arena = e.arena;
+        const q = w.select;
+        if (q.with.len > 0 or q.order_by.len > 0 or q.limit != null or q.offset > 0 or q.from.len != 1 or q.from[0].* != .set or q.from[0].set.op != .@"union")
+            return e.diag.fail("USING KEY needs a UNION without ORDER BY and LIMIT", .{});
+        const both = q.from[0].set;
+        const first = try e.rename(try e.query(both.left, self, null), w.columns);
+        const types = try arena.alloc(Type, first.columns.len);
+        const names = try arena.alloc([]const u8, first.columns.len);
+        for (types, names, first.columns) |*t, *name, c| {
+            t.* = c.type;
+            name.* = c.name;
+        }
+        const keys = try arena.alloc(usize, w.key.len);
+        for (keys, w.key) |*k, name| k.* = first.find(name) orelse return e.diag.failAt(name, "{s} has no column {s}", .{ w.name, name });
+        const rows = try arena.alloc(std.ArrayList(boxed.Cell), types.len);
+        @memset(rows, .empty);
+        var known: std.StringHashMapUnmanaged(u32) = .empty;
+        var text: std.ArrayList(u8) = .empty;
+        var step = first;
+        while (step.rows > 0) {
+            var changed: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+            for (step.columns) |*c| try e.fetch(c, step.rows);
+            for (0..step.rows) |row| {
+                text.clearRetainingCapacity();
+                for (keys) |k| switch (boxedCell(&step.columns[k], row)) {
+                    .null => try text.append(arena, 0),
+                    .int => |v| {
+                        try text.append(arena, 1);
+                        try text.appendSlice(arena, std.mem.asBytes(&v));
+                    },
+                    .bytes => |x| {
+                        try text.append(arena, 2);
+                        try text.appendSlice(arena, std.mem.asBytes(&x.len));
+                        try text.appendSlice(arena, x);
+                    },
+                };
+                const place = try known.getOrPut(arena, text.items);
+                if (!place.found_existing) {
+                    place.key_ptr.* = try arena.dupe(u8, text.items);
+                    place.value_ptr.* = @intCast(rows[0].items.len);
+                    for (rows) |*list| try list.append(arena, .null);
+                }
+                const at = place.value_ptr.*;
+                var other = !place.found_existing;
+                for (rows, step.columns) |*list, *c| {
+                    const new = boxedCell(c, row);
+                    const old = list.items[at];
+                    const same = switch (new) {
+                        .null => old == .null,
+                        .int => |v| old == .int and old.int == v,
+                        .bytes => |x| old == .bytes and std.mem.eql(u8, old.bytes, x),
+                    };
+                    if (same) continue;
+                    other = true;
+                    list.items[at] = if (new == .bytes) .{ .bytes = try arena.dupe(u8, new.bytes) } else new;
+                }
+                if (other) try changed.put(arena, at, {});
+            }
+            if (changed.count() == 0) break;
+            self.table = try tableOfCells(arena, types, names, rows, changed.keys());
+            step = try e.recursiveStep(arena, both.right, self, types, names);
+        }
+        return tableOfCells(arena, types, names, rows, null);
+    }
+
+    /// A table from some of the cells, or all of them.
+    fn tableOfCells(arena: Allocator, types: []const Type, names: []const []const u8, rows: []const std.ArrayList(boxed.Cell), only: ?[]const u32) Error!*const Table {
+        const t = try arena.create(Table);
+        t.* = .{ .name = "", .columns = try arena.alloc(table.Column, types.len), .rows = if (only) |x| x.len else if (rows.len > 0) rows[0].items.len else 0 };
+        for (t.columns, types, names, rows) |*c, type_, name, list| {
+            const cells = if (only) |x| some: {
+                const some = try arena.alloc(boxed.Cell, x.len);
+                for (some, x) |*to, i| to.* = list.items[i];
+                break :some some;
+            } else list.items;
+            c.* = try columnOf(arena, type_, cells);
+            c.name = name;
+        }
+        return t;
     }
 
     fn recursiveStep(e: *Engine, arena: Allocator, q: *const sql.Select, scope: *const Names, types: []const Type, names: []const []const u8) Error!*const Table {
@@ -1363,7 +1475,7 @@ fn perRow(name: []const u8, args: []const *const Expr) bool {
     return false;
 }
 
-fn hasColumns(e: *const Expr) bool {
+pub fn hasColumns(e: *const Expr) bool {
     var finder: struct {
         found: bool = false,
         fn visit(s: *@This(), x: *const Expr) Error!void {
@@ -1594,6 +1706,8 @@ pub const Block = struct {
     busy: bool = false,
     /// Where names are looked up that no relation has.
     outer: ?*Outer = null,
+    /// The block that this one is a copy of.
+    origin: ?*const Block = null,
 
     fn fail(b: *Block, comptime fmt: []const u8, args: anytype) error{Sql} {
         return b.e.diag.fail(fmt, args);
@@ -1860,7 +1974,7 @@ pub const Block = struct {
         b.on = .empty;
         const q = try arena.create(sql.Select);
         q.* = .{ .items = try arena.dupe(sql.SelectItem, &.{.{ .star = null }}), .from = try arena.dupe(*const sql.From, &.{item}), .where = if (keep) on else null };
-        const results = try b.forEachRow(q, &.{});
+        const results = try b.forEachRow(q, &.{}, false);
         const before = b.settled.?;
         var total: usize = 0;
         for (results.of) |i| total += @max(results.count(i), @intFromBool(keep));
@@ -3465,6 +3579,8 @@ pub const Block = struct {
     fn call(b: *Block, name: []const u8, args: []const *const Expr) Error!NodeIndex {
         const is = std.ascii.eqlIgnoreCase;
         if (args.len == 0) if (try b.nowNamed(name)) |node| return node;
+        if (name.ptr == sql.collate.ptr) return b.value(args[0]);
+        if (args.len == 1 and is(name, "try")) return b.tryValue(args[0]);
         if (name.ptr == sql.row_in.ptr) {
             const from = args[0].exists.from[0].query;
             return b.value(try b.e.node_(.{ .call = .{ .name = sql.row_in_any, .args = try b.e.arena.dupe(*const Expr, &.{ try b.e.node_(.{ .scalar = from.select }), args[1] }) } }));
@@ -5384,10 +5500,11 @@ pub const Block = struct {
     }
 
     /// A copy that can change without changing this one.
-    fn clone(b: *const Block) Error!*Block {
+    fn clone(b: *Block) Error!*Block {
         const arena = b.e.arena;
         const block = try arena.create(Block);
         block.* = b.*;
+        block.origin = b;
         block.nodes = try b.nodes.clone(arena);
         block.relations = try b.relations.clone(arena);
         block.conjuncts = try b.conjuncts.clone(arena);
@@ -5497,7 +5614,7 @@ pub const Block = struct {
 
     /// Says that only this way is left for a subquery.
     fn onlyByRow(b: *Block) error{Sql} {
-        if (b.e.outer) |o| if (o.block == b) {
+        if (b.e.outer) |o| if (o.block == b or o.block == b.origin) {
             o.touched = true;
         };
         return b.fail("this kind of correlated subquery is not supported here", .{});
@@ -5519,7 +5636,8 @@ pub const Block = struct {
     }
 
     /// Runs a query for each row outside, but only once for those in which what it reads is equal.
-    fn forEachRow(b: *Block, q: *const sql.Select, given: []const NodeIndex) Error!Results {
+    /// With `forgiving`, a query that fails gives NULL.
+    fn forEachRow(b: *Block, q: *const sql.Select, given: []const NodeIndex, forgiving: bool) Error!Results {
         const e = b.e;
         const arena = e.arena;
         const rows = (try b.fixRows()).rows;
@@ -5549,7 +5667,13 @@ pub const Block = struct {
             e.arena = step.allocator();
             e.twins = .empty;
             e.outer = &o;
-            try results.take(try e.query(q, b.names, null));
+            if (e.query(q, b.names, null)) |t| {
+                try results.take(t);
+            } else |err| {
+                if (!forgiving or err != error.Sql) return err;
+                const nothing: sql.Select = .{ .items = try e.arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = try e.node_(.null), .name = "", .named = false } }}) };
+                try results.take(try e.query(&nothing, null, null));
+            }
             if (rows == 0) break;
             results.of[row] = @intCast(results.starts.items.len - 1);
             // Results from before do not say what they would be for other values of a new name.
@@ -5561,8 +5685,34 @@ pub const Block = struct {
         return results;
     }
 
+    /// TRY(x): NULL for the rows in which x fails.
+    fn tryValue(b: *Block, e: *const Expr) Error!NodeIndex {
+        if (hasAggregate(e)) return b.fail("an aggregate inside of TRY is not supported", .{});
+        const saved = try b.clone();
+        const all = whole: {
+            const node = b.value(e) catch |err| break :whole err;
+            _ = b.fixRows() catch |err| break :whole err;
+            const t = b.evaluate(&.{node}) catch |err| break :whole err;
+            break :whole b.attachColumn(t.columns[0]);
+        };
+        return all catch |err| {
+            // What is not there, or not known, is not a matter of the values.
+            const message = b.e.diag.message;
+            if (err != error.Sql or std.mem.indexOf(u8, message, "not supported") != null or std.mem.startsWith(u8, message, "there is no ")) return err;
+            b.* = saved.*;
+            const q = try b.e.arena.create(sql.Select);
+            q.* = .{ .items = try b.e.arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = e, .name = "", .named = false } }}) };
+            const results = try b.forEachRow(q, &.{}, true);
+            return b.valueOfResults(&results);
+        };
+    }
+
     fn valueByRow(b: *Block, q: *const sql.Select, given: []const NodeIndex) Error!NodeIndex {
-        const results = try b.forEachRow(q, given);
+        const results = try b.forEachRow(q, given, false);
+        return b.valueOfResults(&results);
+    }
+
+    fn valueOfResults(b: *Block, results: *const Results) Error!NodeIndex {
         if (results.types.len != 1) return b.fail("a subquery that is a value needs one column", .{});
         const cells = try b.e.arena.alloc(boxed.Cell, results.of.len);
         for (cells, results.of) |*cell, i| {
@@ -5574,7 +5724,7 @@ pub const Block = struct {
     }
 
     fn existsByRow(b: *Block, q: *const sql.Select) Error!NodeIndex {
-        const results = try b.forEachRow(q, &.{});
+        const results = try b.forEachRow(q, &.{}, false);
         const flags: table.Values = try .alloc(b.e.arena, results.of.len, 0, 1);
         for (flags.w8, results.of) |*to, i| to.* = @intFromBool(results.count(i) > 0);
         const flag = try b.attachColumn(.{ .name = "", .type = .{ .kind = .boolean }, .values = flags, .max = 1 });
@@ -6527,6 +6677,8 @@ const References = struct {
         if (q.having) |e| try f.visit(e);
         if (q.qualify) |e| try f.visit(e);
         for (q.order_by) |o| try f.visit(o.expr);
+        if (q.limit_by) |e| try f.visit(e);
+        if (q.offset_by) |e| try f.visit(e);
     }
 
     fn source(f: *References, from: *const sql.From) Error!void {
@@ -6906,6 +7058,20 @@ fn starItems(block: *Block, only: ?[]const u8, items: *std.ArrayList(sql.SelectI
     }
 }
 
+/// `s.*` for the column `s`, which is a struct.
+fn fieldItems(block: *Block, name: []const u8, items: *std.ArrayList(sql.SelectItem)) Error!void {
+    const e = block.e;
+    const column = try e.node_(.{ .column = .{ .name = name } });
+    const place = try block.resolve(column.column) orelse return;
+    const t = block.relations.items[place.relation].table.columns[place.column].type;
+    if (!t.is(.record)) return;
+    for (t.parts.?.names) |field| try items.append(e.arena, .{ .expr = .{
+        .expr = try e.node_(.{ .call = .{ .name = "struct_extract", .args = try e.arena.dupe(*const Expr, &.{ column, try e.node_(.{ .string = field }) }) } }),
+        .name = field,
+        .named = false,
+    } });
+}
+
 /// An expression for each column that COLUMNS or a changed `*` finds.
 fn eachColumn(block: *Block, x: @FieldType(sql.SelectItem, "each"), items: *std.ArrayList(sql.SelectItem)) Error!void {
     const e = block.e;
@@ -7231,7 +7397,7 @@ fn widthOf(block: *Block, e: *const Expr) Error!u8 {
 
 fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Table {
     const arena = e.arena;
-    var q = given;
+    var q = try e.limited(given, b.names);
     const block = @constCast(b);
     const everything = for (q.items) |item| {
         if (item != .expr) break true;
@@ -7268,6 +7434,7 @@ fn finish(e: *Engine, b: *const Block, given: *const sql.Select) Error!*const Ta
         .star => |only| {
             const before = items.items.len;
             try starItems(block, only, &items);
+            if (items.items.len == before) if (only) |name| try fieldItems(block, name, &items);
             if (items.items.len == before) return e.diag.fail("there are no columns for *", .{});
         },
         .each => |x| try eachColumn(block, x, &items),
