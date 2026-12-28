@@ -23,6 +23,10 @@ pub const Input = struct {
     fraction: f64 = 0.5,
     /// Counts from the largest value.
     descending: bool = false,
+    /// For a list of quantiles.
+    fractions: []const f64 = &.{},
+    /// How many values the list of the result has at most.
+    most: usize = 0,
     separator: []const u8 = ",",
     nulls: bool = false,
 };
@@ -41,6 +45,10 @@ pub const Function = struct {
         wide,
         /// A list of the values.
         list,
+        /// A list with a middle value for each quantile.
+        middles,
+        /// How often there is each value.
+        map,
         /// New bytes of the type that the values have.
         own,
     } = .double,
@@ -51,11 +59,11 @@ pub const Function = struct {
     /// Which arguments are any numbers, or only whole ones.
     needs: enum { any, number, whole } = .number,
     /// A constant after the arguments.
-    constant: enum { none, separator, fraction } = .none,
+    constant: enum { none, separator, fraction, fractions, number } = .none,
     run: *const fn (*Context, *const Input) Error!Value,
 
     pub fn givesText(f: *const Function) bool {
-        return f.gives == .text or f.gives == .wide or f.gives == .list or f.gives == .own;
+        return f.gives == .text or f.gives == .wide or f.gives == .list or f.gives == .middles or f.gives == .map or f.gives == .own;
     }
 };
 
@@ -65,7 +73,7 @@ pub fn find(name: []const u8) ?usize {
         .{ "arbitrary", "first" },               .{ "max_by", "arg_max" },                .{ "min_by", "arg_min" },     .{ "argmax", "arg_max" },         .{ "argmin", "arg_min" },
         .{ "array_agg", "list" },                .{ "group_concat", "string_agg" },       .{ "listagg", "string_agg" }, .{ "quantile", "quantile_disc" }, .{ "geometric_mean", "geomean" },
         .{ "percentile_cont", "quantile_cont" }, .{ "percentile_disc", "quantile_disc" }, .{ "favg", "avg" },           .{ "fsum", "fsum" },              .{ "kahan_sum", "fsum" },
-        .{ "sumkahan", "fsum" },
+        .{ "sumkahan", "fsum" },                 .{ "wavg", "weighted_avg" },             .{ "reservoir_quantile", "quantile_disc" },
     };
     var wanted = name;
     inline for (other) |o| if (std.ascii.eqlIgnoreCase(name, o[0])) {
@@ -85,6 +93,18 @@ pub const list = [_]Function{
     .{ .name = "median", .gives = .middle, .needs = .any, .compares = 0, .run = middle },
     .{ .name = "quantile_cont", .gives = .middle, .needs = .any, .compares = 0, .constant = .fraction, .run = middle },
     .{ .name = "quantile_disc", .gives = .same, .needs = .any, .compares = 0, .constant = .fraction, .run = quantile },
+    .{ .name = "approx_quantile", .gives = .same, .needs = .any, .compares = 0, .constant = .fraction, .run = nearest },
+    .{ .name = "approx_top_k", .gives = .list, .needs = .any, .constant = .number, .run = mostFrequent },
+    .{ .name = "histogram", .gives = .map, .needs = .any, .compares = 0, .run = histogram },
+    .{ .name = "weighted_avg", .args = 2, .run = weighted },
+    // What the names without the zero stand for if they get a list, or a number of values.
+    .{ .name = "\x00quantile_cont", .gives = .middles, .needs = .any, .compares = 0, .constant = .fractions, .run = eachQuantile(middle) },
+    .{ .name = "\x00quantile_disc", .gives = .list, .needs = .any, .compares = 0, .constant = .fractions, .run = eachQuantile(quantile) },
+    .{ .name = "\x00approx_quantile", .gives = .list, .needs = .any, .compares = 0, .constant = .fractions, .run = eachQuantile(nearest) },
+    .{ .name = "\x00max", .gives = .list, .needs = .any, .compares = 0, .constant = .number, .run = several(0, .gt) },
+    .{ .name = "\x00min", .gives = .list, .needs = .any, .compares = 0, .constant = .number, .run = several(0, .lt) },
+    .{ .name = "\x00arg_max", .args = 2, .gives = .list, .needs = .any, .compares = 1, .constant = .number, .run = several(1, .gt) },
+    .{ .name = "\x00arg_min", .args = 2, .gives = .list, .needs = .any, .compares = 1, .constant = .number, .run = several(1, .lt) },
     .{ .name = "string_agg", .gives = .text, .needs = .any, .constant = .separator, .run = join },
     .{ .name = "list", .gives = .list, .needs = .any, .nulls = true, .run = listAll },
     .{ .name = "product", .run = product },
@@ -281,11 +301,141 @@ fn middle(c: *Context, in: *const Input) Error!Value {
     const unit: i64 = if (kind == .date) table.day_micros else 1;
     const step = @as(f64, @floatFromInt(@as(i128, high) - low)) * rest;
     if (kind == .bigint) return .{ .double = @as(f64, @floatFromInt(low)) + step };
-    // The digits that do not fit are dropped.
+    // The digits that do not fit are dropped from the sum, which is a number that is rounded itself.
+    const start: i128 = @as(i128, low) * unit;
+    if (@abs(start) < 1 << 53) return .{ .int = std.math.lossyCast(i64, @trunc(@as(f64, @floatFromInt(start)) + step * @as(f64, @floatFromInt(unit)))) };
     return .{ .int = @intCast(@as(i128, low) * unit + std.math.lossyCast(i64, step * @as(f64, @floatFromInt(unit)))) };
 }
 
 /// The median of how far the values are from the median.
+/// A quantile as a value of the same type.
+fn nearest(c: *Context, in: *const Input) Error!Value {
+    const v = try middle(c, in);
+    return switch (in.args[0].type.kind) {
+        .bigint => if (v == .double) .{ .int = std.math.lossyCast(i64, @round(v.double)) } else v,
+        .date => if (v == .int) .{ .int = @divFloor(v.int + table.day_micros / 2, table.day_micros) } else v,
+        else => v,
+    };
+}
+
+/// A value as it is inside of a list, where codes stand for nothing.
+fn cellOf(x: *const Column, v: Value) boxed.Cell {
+    return switch (v) {
+        .null => .null,
+        .int => |i| if (x.strings) |s| .{ .bytes = s.items[@intCast(i)] } else .{ .int = i },
+        .double => |d| .{ .int = @bitCast(d) },
+        .text => |t| .{ .bytes = t },
+    };
+}
+
+fn eachQuantile(comptime one: fn (*Context, *const Input) Error!Value) *const fn (*Context, *const Input) Error!Value {
+    return struct {
+        fn f(c: *Context, in: *const Input) Error!Value {
+            var out: std.ArrayList(u8) = .empty;
+            const x = in.args[0];
+            var some = in.*;
+            var rows: Rows = .{ .in = in };
+            if (try rows.next(c) == null) return .null;
+            for (in.fractions) |fraction| {
+                some.fraction = @abs(fraction);
+                some.descending = in.descending != (fraction < 0);
+                const v = try one(c, &some);
+                const t: table.Type = if (v == .double) .{ .kind = .double } else x.type;
+                try boxed.append(c.keep, &out, t, cellOf(x, v));
+            }
+            try boxed.finish(c.keep, &out);
+            return .{ .text = out.items };
+        }
+    }.f;
+}
+
+/// The values of the rows where one argument is the largest or smallest, in that order.
+fn several(comptime by: usize, comptime wanted: std.math.Order) *const fn (*Context, *const Input) Error!Value {
+    return struct {
+        const Order = struct { double: bool, column: *const Column };
+
+        fn before(o: Order, a: u32, b: u32) bool {
+            return order(o.double, raw(o.column, a), raw(o.column, b)) == wanted;
+        }
+
+        fn f(c: *Context, in: *const Input) Error!Value {
+            var rows: Rows = .{ .in = in };
+            var ids: std.ArrayList(u32) = .empty;
+            const o: Order = .{ .double = in.args[by].type.kind == .double, .column = in.args[by] };
+            while (try rows.next(c)) |id| {
+                // Only what is among the best so far is kept.
+                if (ids.items.len == in.most) {
+                    if (!before(o, id, ids.items[ids.items.len - 1])) continue;
+                    _ = ids.pop();
+                }
+                var at = ids.items.len;
+                while (at > 0 and before(o, id, ids.items[at - 1])) at -= 1;
+                try ids.insert(c.arena, at, id);
+            }
+            if (ids.items.len == 0) return .null;
+            return listOf(c, in.args[0], ids.items);
+        }
+    }.f;
+}
+
+fn listOf(c: *Context, x: *const Column, ids: []const u32) Error!Value {
+    var out: std.ArrayList(u8) = .empty;
+    for (ids) |id| try boxed.append(c.keep, &out, x.type, cellOf(x, .{ .int = raw(x, id) }));
+    try boxed.finish(c.keep, &out);
+    return .{ .text = out.items };
+}
+
+fn mostFrequent(c: *Context, in: *const Input) Error!Value {
+    const map = try frequencies(c, in);
+    if (map.count() == 0) return .null;
+    const places = try c.arena.alloc(u32, map.count());
+    for (places, 0..) |*to, i| to.* = @intCast(i);
+    std.mem.sort(u32, places, map.values(), struct {
+        fn f(counts: []const u32, a: u32, b: u32) bool {
+            return counts[a] > counts[b];
+        }
+    }.f);
+    var out: std.ArrayList(u8) = .empty;
+    const x = in.args[0];
+    for (places[0..@min(places.len, in.most)]) |i| try boxed.append(c.keep, &out, x.type, cellOf(x, .{ .int = map.keys()[i] }));
+    try boxed.finish(c.keep, &out);
+    return .{ .text = out.items };
+}
+
+fn histogram(c: *Context, in: *const Input) Error!Value {
+    const values = try sortedValues(c, in);
+    if (values.len == 0) return .null;
+    const x = in.args[0];
+    const whole: table.Type = .{ .kind = .bigint };
+    const pair: table.Type = .{ .kind = .varchar, .form = .record, .parts = &.{ .names = &.{ "key", "value" }, .types = &.{ x.type, whole } } };
+    var out: std.ArrayList(u8) = .empty;
+    var at: usize = 0;
+    while (at < values.len) {
+        const end = std.mem.indexOfNonePos(i64, values, at, &.{values[at]}) orelse values.len;
+        var one: std.ArrayList(u8) = .empty;
+        try boxed.append(c.arena, &one, x.type, cellOf(x, .{ .int = values[at] }));
+        try boxed.append(c.arena, &one, whole, .{ .int = @intCast(end - at) });
+        try boxed.append(c.keep, &out, pair, .{ .bytes = one.items });
+        at = end;
+    }
+    try boxed.finish(c.keep, &out);
+    return .{ .text = out.items };
+}
+
+fn weighted(c: *Context, in: *const Input) Error!Value {
+    var rows: Rows = .{ .in = in };
+    var total: f64 = 0;
+    var weights: f64 = 0;
+    var any = false;
+    while (try rows.next(c)) |id| {
+        const w = number(in.args[1], id);
+        total += number(in.args[0], id) * w;
+        weights += w;
+        any = true;
+    }
+    return if (any) .{ .double = total / weights } else .null;
+}
+
 fn mad(c: *Context, in: *const Input) Error!Value {
     const values = try sortedValues(c, in);
     if (values.len == 0) return .null;
@@ -632,12 +782,12 @@ test "any values give a result" {
     const double: Column = .{ .name = "", .type = .{ .kind = .double }, .values = .{ .w64 = &doubles } };
     const ids = [_]u32{ 0, 1, 2, 3, 4, 5 };
     for (list) |f| for ([_]*const Column{ &whole, &double }) |x| for (0..ids.len + 1) |n| for ([_]bool{ false, true }) |distinct| {
-        if (f.gives == .text or f.gives == .list or (f.needs == .whole and x == &double)) continue;
-        const in: Input = .{ .ids = ids[0..n], .args = &.{ x, &whole }, .nulls = f.nulls, .distinct = distinct, .fraction = 0.3 };
+        if (f.gives == .text or (f.needs == .whole and x == &double)) continue;
+        const in: Input = .{ .ids = ids[0..n], .args = &.{ x, &whole }, .nulls = f.nulls, .distinct = distinct, .fraction = 0.3, .fractions = &.{ 0, -0.5, 1 }, .most = 2 };
         const v = f.run(&c, &in) catch |e| {
             try std.testing.expect(e == error.Refused);
             continue;
         };
-        try std.testing.expect(v != .text or f.gives == .wide);
+        try std.testing.expect(v != .text or f.givesText());
     };
 }

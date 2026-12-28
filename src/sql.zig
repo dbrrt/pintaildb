@@ -3945,7 +3945,7 @@ pub const Parser = struct {
 
     /// The arguments of an aggregate that is one of `aggregate.list`.
     fn otherAggregate(p: *Parser, name: []const u8, function: usize) Error!*const Expr {
-        const f = &aggregate.list[function];
+        var f = &aggregate.list[function];
         const more = try p.arena.create(Expr.More);
         more.* = .{ .function = function, .args = &.{}, .distinct = try p.accept("distinct") };
         var args: std.ArrayList(*const Expr) = .empty;
@@ -3954,6 +3954,16 @@ pub const Parser = struct {
             if (!try p.accept(",")) break;
         };
         more.order = try p.orderBy();
+        if (f.constant == .fraction and more.order.len > 0) {
+            more.descending = more.order[0].descending;
+            more.order = &.{};
+        }
+        // The third argument of arg_max says how many.
+        if (args.items.len == 3) for ([_][]const u8{ "arg_max", "arg_min" }) |x| if (std.mem.eql(u8, f.name, x)) {
+            more.function = aggregate.find(if (std.mem.eql(u8, x, "arg_max")) "\x00arg_max" else "\x00arg_min").?;
+            f = &aggregate.list[more.function];
+            break;
+        };
         // Without the constant or without the value if WITHIN GROUP follows.
         const least = if (f.constant == .fraction or std.ascii.eqlIgnoreCase(f.name, "mode")) 0 else f.args;
         const most = f.args + @intFromBool(f.constant != .none);
@@ -4168,12 +4178,18 @@ pub const Parser = struct {
             if (f == .count and (p.at(")") or try p.accept("*"))) return p.new(.{ .aggregate = .{ .func = f, .arg = null } });
             const distinct = try p.accept("distinct");
             const arg = try p.expr();
+            if ((f == .min or f == .max) and try p.accept(",")) {
+                const more = try p.arena.create(Expr.More);
+                more.* = .{ .function = aggregate.find(if (f == .min) "\x00min" else "\x00max").?, .args = try p.arena.dupe(*const Expr, &.{arg}), .constant = try p.expr(), .distinct = distinct };
+                return p.new(.{ .aggregate = .{ .func = .other, .arg = null, .more = more } });
+            }
             // The result does not depend on the order.
             _ = try p.orderBy();
             return p.new(.{ .aggregate = .{ .func = f, .arg = arg, .distinct = distinct } });
         }
         if (is(name, "count_if") or is(name, "countif"))
             return p.new(.{ .aggregate = .{ .func = .count, .arg = try p.when(try p.expr(), try p.new(.{ .number = .{ .value = 1, .scale = 0 } })) } });
+        if (is(name, "approx_count_distinct")) return p.new(.{ .aggregate = .{ .func = .count, .arg = try p.expr(), .distinct = true } });
         if (aggregate.find(name)) |f| return p.otherAggregate(name, f);
         if (is(name, "json_group_array") or is(name, "json_group_structure") or is(name, "json_group_object")) {
             var value = try p.expr();

@@ -4847,6 +4847,22 @@ pub const Block = struct {
         return b.runTo(f, nodes, if (to.isUnknown()) whole else to, true);
     }
 
+    /// Which quantile is meant. It counts from the largest value if it is below zero.
+    fn fractionOf(b: *Block, name: []const u8, e: *const Expr) Error!f64 {
+        const node = try b.toDouble(try b.value(e));
+        const v = vector.asDouble(b.constantOf(node) orelse return b.fail("{s} needs a constant number", .{name}));
+        return if (@abs(v) <= 1) v else b.fail("{s} needs a number between 0 and 1", .{name});
+    }
+
+    /// The type of what lies between two values.
+    fn middleOf(t: Type) Type {
+        return switch (t.kind) {
+            .bigint => .{ .kind = .double },
+            .date => .{ .kind = .timestamp },
+            else => t,
+        };
+    }
+
     fn otherAggregate(b: *Block, m: *const Expr.More) Error!*const Other {
         const arena = b.e.arena;
         var f = &aggregation.list[m.function];
@@ -4854,6 +4870,11 @@ pub const Block = struct {
             const t = b.at(try b.value(m.args[0])).type;
             if (t.is(.bits) or t.is(.wide)) f = &aggregation.list[aggregation.find(try std.fmt.allocPrint(arena, "bytes{s}", .{f.name[3..]})).?];
         }
+        // A list instead of one quantile.
+        if (f.constant == .fraction) if (m.constant) |c| if (c.* == .call and std.ascii.eqlIgnoreCase(c.call.name, "list_value")) {
+            const which = try std.fmt.allocPrint(arena, "\x00{s}", .{f.name});
+            f = &aggregation.list[aggregation.find(which).?];
+        };
         if (m.args.len < f.args and !(m.args.len == 0 and std.mem.eql(u8, f.name, "count"))) return b.fail("{s} needs a value for each row", .{f.name});
         const args = try arena.alloc(NodeIndex, m.args.len);
         for (args, m.args, 0..) |*to, e, i| {
@@ -4884,11 +4905,22 @@ pub const Block = struct {
                 input.separator = b.textOf(node) orelse return b.fail("{s} needs a constant separator", .{f.name});
             },
             .fraction => {
-                const node = try b.toDouble(try b.value(m.constant orelse return b.fail("{s} needs a number between 0 and 1", .{f.name})));
-                const v = vector.asDouble(b.constantOf(node) orelse return b.fail("{s} needs a constant number", .{f.name}));
-                if (!(@abs(v) <= 1)) return b.fail("{s} needs a number between 0 and 1", .{f.name});
-                input.fraction = @abs(v);
-                if (v < 0) input.descending = !input.descending;
+                input.fraction = try b.fractionOf(f.name, m.constant orelse return b.fail("{s} needs a number between 0 and 1", .{f.name}));
+                if (input.fraction < 0) input.descending = !input.descending;
+                input.fraction = @abs(input.fraction);
+            },
+            .fractions => {
+                const given = m.constant.?.call.args;
+                const fractions = try arena.alloc(f64, given.len);
+                for (fractions, given) |*to, x| to.* = try b.fractionOf(f.name[1..], x);
+                input.fractions = fractions;
+            },
+            .number => {
+                const own = std.mem.trimStart(u8, f.name, "\x00");
+                const given = if (m.constant) |x| b.constantOf(try b.value(x)) else null;
+                const n = given orelse return b.fail("{s} needs a constant number of values", .{own});
+                if (n < 1 or n >= 1_000_000) return b.fail("{s} gives 1 to 999999 values", .{own});
+                input.most = @intCast(n);
             },
         }
         const t: Type = if (args.len > 0) b.at(args[0]).type else .{ .kind = .bigint };
@@ -4898,11 +4930,9 @@ pub const Block = struct {
             .int => .{ .kind = .bigint },
             .text => .{ .kind = .varchar },
             .wide => if (Block.isDecimal(t)) .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = t.scale } else .huge,
-            .middle => switch (t.kind) {
-                .bigint => .{ .kind = .double },
-                .date => .{ .kind = .timestamp },
-                else => t,
-            },
+            .middle => middleOf(t),
+            .middles => try nesting.listOf(arena, middleOf(t)),
+            .map => try nesting.mapOf(arena, t, .{ .kind = .bigint }),
             .list => try nesting.listOf(arena, b.typeOrUnknown(args[0])),
         } };
         if (args.len > 0 and !f.givesText()) info.strings = b.at(args[0]).strings;

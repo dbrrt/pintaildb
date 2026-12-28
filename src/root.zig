@@ -892,7 +892,7 @@ test "groups, order and limit" {
 
 test "what is not supported is refused by name" {
     try expectQuery("SELECT k, sum(n) FROM t", "k must be in GROUP BY, or inside of an aggregate");
-    try expectQuery("SELECT histogram(n) FROM t", "the function histogram is not supported");
+    try expectQuery("SELECT bitstring_agg(n) FROM t", "the function bitstring_agg is not supported");
     try expectQuery("SELECT sum(k) FROM t", "sum of varchar is not supported");
     try expectQuery("SELECT sum(x) FROM t", "there is no column x");
     try expectQuery("SELECT count(*) FROM t WHERE n", "a condition is needed, but this is bigint");
