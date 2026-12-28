@@ -42,6 +42,11 @@ pub const Mode = enum { rows, range, groups };
 pub const Bound = struct {
     kind: enum { start, preceding, current, following, end },
     offset: i64 = 0,
+    /// How many rows or groups, where it is not the same for all rows.
+    offsets: ?*const table.Column = null,
+    /// For RANGE: the last value inside for each row, and what to compare with it.
+    limits: ?*const table.Column = null,
+    keys: ?*const table.Column = null,
 };
 pub const Frame = struct { mode: Mode = .range, start: Bound = .{ .kind = .start }, end: Bound = .{ .kind = .current }, exclude: Exclude = .none };
 
@@ -53,11 +58,79 @@ pub const Call = struct {
     default: ?*const table.Column = null,
     /// For ntile, lag, lead and nth_value.
     offset: i64 = 1,
+    /// The same, where it is not the same for all rows.
+    offsets: ?*const table.Column = null,
     frame: Frame = .{},
+    /// The order that the arguments ask for, by the position of the row.
+    places: ?Places = null,
     ignore_nulls: bool = false,
     /// For `other`: how to compute it, and what it reads besides the rows.
     aggregate: ?*const aggregate.Function = null,
     input: aggregate.Input = .{ .ids = &.{}, .args = &.{} },
+};
+
+/// Another order of the rows, in which partitions are at the same places.
+pub const Places = struct {
+    /// The place of each row, and where the rows begin and end that are equal to it.
+    of: []const u32,
+    first: []const u32,
+    end: []const u32,
+};
+
+/// The places of rows in the order `in`.
+pub fn placesOf(arena: Allocator, pool: *Pool, in: Input) Allocator.Error!Places {
+    const flags = try boundaries(arena, pool, in);
+    const n = in.items.len;
+    const all = try arena.alloc(u32, 3 * n);
+    const result: Places = .{ .of = all[0..n], .first = all[n .. 2 * n], .end = all[2 * n ..] };
+    var from: usize = 0;
+    while (from < n) {
+        var to = from + 1;
+        while (to < n and flags[to] == 0) to += 1;
+        for (in.items[from..to], from..) |item, at| {
+            all[item.id] = @intCast(at);
+            all[n + item.id] = @intCast(from);
+            all[2 * n + item.id] = @intCast(to);
+        }
+        from = to;
+    }
+    return result;
+}
+
+/// How many rows are at each place, with quick sums.
+const Counts = struct {
+    /// At `i`, the rows at the places that the lowest bit of `i` spans.
+    sums: []u32,
+    total: u32 = 0,
+
+    fn change(c: *Counts, place: usize, more: bool) void {
+        const by: u32 = if (more) 1 else std.math.maxInt(u32);
+        c.total +%= by;
+        var i = place + 1;
+        while (i < c.sums.len) : (i += i & -%i) c.sums[i] +%= by;
+    }
+
+    /// How many are at places before this one.
+    fn before(c: *const Counts, place: usize) u32 {
+        var i = place;
+        var sum: u32 = 0;
+        while (i > 0) : (i &= i - 1) sum += c.sums[i];
+        return sum;
+    }
+
+    /// The place of the row that has `n` others before it.
+    fn find(c: *const Counts, n: u32) usize {
+        var rest = n;
+        var at: usize = 0;
+        var step = std.math.floorPowerOfTwo(usize, c.sums.len - 1);
+        while (step > 0) : (step /= 2) {
+            if (at + step < c.sums.len and c.sums[at + step] <= rest) {
+                at += step;
+                rest -= c.sums[at];
+            }
+        }
+        return at;
+    }
 };
 
 pub const Input = struct {
@@ -240,9 +313,23 @@ const Worker = struct {
         return k;
     }
 
+    /// The constant after the argument, or its value for this row.
+    fn offsetOf(w: *const Worker, id: usize) ?i64 {
+        const c = w.call.offsets orelse return w.call.offset;
+        return if (isValid(c, id)) valueAt(c, id) else null;
+    }
+
+    /// Which of `parts` parts of `n` rows the row at `at` is in. The first ones get one row more.
+    fn partOf(n: usize, parts: usize, at: usize) i64 {
+        const small = n / parts;
+        const large = n % parts;
+        return @intCast(1 + if (at < large * (small + 1)) at / (small + 1) else large + (at - large * (small + 1)) / small);
+    }
+
     fn partition(w: *Worker, start: usize, end: usize) Allocator.Error!void {
         const n = end - start;
         const items = w.in.items;
+        if (w.call.places != null and w.call.function != .other) return w.placed(start, end);
         switch (w.call.function) {
             .row_number => for (start..end) |i| w.put(i, @intCast(i - start + 1)),
             .rank, .dense_rank, .percent_rank, .cume_dist => {
@@ -263,21 +350,27 @@ const Worker = struct {
                 }
             },
             .ntile => {
-                // The first parts get one row more.
-                const parts = std.math.lossyCast(usize, w.call.offset);
-                const small = n / parts;
-                const large = n % parts;
                 for (start..end) |i| {
-                    const at = i - start;
-                    const part = if (at < large * (small + 1)) at / (small + 1) else large + (at - large * (small + 1)) / small;
-                    w.put(i, @intCast(part + 1));
+                    const parts = w.offsetOf(items[i].id) orelse {
+                        w.put(i, null);
+                        continue;
+                    };
+                    if (parts < 1) {
+                        w.problem = "the number of parts must be above 0";
+                        return;
+                    }
+                    w.put(i, partOf(n, std.math.lossyCast(usize, parts), i - start));
                 }
             },
             .lag, .lead => {
                 const arg = w.call.arg.?;
-                const offset: i128 = if (w.call.function == .lag) -@as(i128, w.call.offset) else w.call.offset;
-                if (w.call.ignore_nulls) return w.skipping(start, end, offset);
+                const sign: i128 = if (w.call.function == .lag) -1 else 1;
+                if (w.call.ignore_nulls) return w.skipping(start, end, sign);
                 for (start..end) |i| {
+                    const offset = sign * (w.offsetOf(items[i].id) orelse {
+                        w.put(i, null);
+                        continue;
+                    });
                     const at = @as(i128, i) + offset;
                     const inside = at >= start and at < end;
                     const c = if (inside) arg else w.call.default orelse {
@@ -306,9 +399,13 @@ const Worker = struct {
     }
 
     /// lag and lead that only count rows with a value.
-    fn skipping(w: *Worker, start: usize, end: usize, offset: i128) Allocator.Error!void {
+    fn skipping(w: *Worker, start: usize, end: usize, sign: i128) Allocator.Error!void {
         const p = try w.present(start, end);
         for (start..end) |i| {
+            const offset = sign * (w.offsetOf(w.in.items[i].id) orelse {
+                w.put(i, null);
+                continue;
+            });
             const before = p.before[i - start];
             const at: i128 = if (offset < 0) before + offset else if (offset > 0) @as(i128, p.before[i - start + 1]) + offset - 1 else {
                 w.put(i, if (isValid(w.call.arg.?, w.in.items[i].id)) valueAt(w.call.arg.?, w.in.items[i].id) else null);
@@ -320,6 +417,114 @@ const Worker = struct {
                 const row = w.in.items[i].id;
                 w.put(i, if (isValid(c, row)) valueAt(c, row) else null);
             } else w.put(i, null);
+        }
+    }
+
+    /// Functions with an order of their own for the rows of the frame, or that leave some of them out.
+    fn placed(w: *Worker, start: usize, end: usize) Allocator.Error!void {
+        const n = end - start;
+        const scratch = w.scratch.allocator();
+        const items = w.in.items[start..end];
+        const frames = try scratch.alloc([2]u32, n);
+        try w.findFrames(start, end, frames);
+        if (w.problem != null) return;
+        // Which row is at each place.
+        const rows = try scratch.alloc(u32, n);
+        const places = try scratch.alloc(u32, n);
+        for (items, places, 0..) |item, *place, i| {
+            place.* = if (w.call.places) |p| p.of[item.id] - @as(u32, @intCast(start)) else @intCast(i);
+            rows[place.*] = item.id;
+        }
+        const sums = try scratch.alloc(u32, n + 1);
+        @memset(sums, 0);
+        var counts: Counts = .{ .sums = sums };
+        const exclude = w.call.frame.exclude;
+        const f = w.call.function;
+        var now: [2]u32 = .{ 0, 0 };
+        var group: usize = 0;
+        var group_end: usize = 0;
+        for (frames, items, places, 0..) |given, item, place, i| {
+            const frame: [2]u32 = .{ given[0], @max(given[0], given[1]) };
+            if (frame[0] >= now[1] or frame[1] <= now[0]) {
+                w.tally(&counts, places, now[0], now[1], start, false);
+                w.tally(&counts, places, frame[0], frame[1], start, true);
+            } else {
+                w.tally(&counts, places, now[0], frame[0], start, false);
+                w.tally(&counts, places, frame[0], now[0], start, true);
+                w.tally(&counts, places, frame[1], now[1], start, false);
+                w.tally(&counts, places, now[1], frame[1], start, true);
+            }
+            now = frame;
+            if (i == group_end) {
+                group = i;
+                group_end = w.peersEnd(start + i, end) - start;
+            }
+            // Rows are left out for a moment only.
+            const out: [2]usize = switch (exclude) {
+                .none => .{ 0, 0 },
+                .current => .{ i, i + 1 },
+                .group, .ties => .{ group, group_end },
+            };
+            const low = @max(out[0], frame[0]);
+            const high = @max(low, @min(out[1], frame[1]));
+            w.tally(&counts, places, low, high, start, false);
+            const back = exclude == .ties and i >= frame[0] and i < frame[1];
+            if (back) w.tally(&counts, places, i, i + 1, start, true);
+            defer {
+                if (back) w.tally(&counts, places, i, i + 1, start, false);
+                w.tally(&counts, places, low, high, start, true);
+            }
+
+            const first = if (w.call.places) |p| p.first[item.id] - start else place;
+            const last = if (w.call.places) |p| p.end[item.id] - start else place + 1;
+            const size = counts.total;
+            switch (f) {
+                .row_number => w.put(start + i, counts.before(place) + 1),
+                .rank => w.put(start + i, counts.before(first) + 1),
+                .percent_rank => w.put(start + i, double(if (size < 2) 0 else @as(f64, @floatFromInt(counts.before(first))) / @as(f64, @floatFromInt(size - 1)))),
+                .cume_dist => w.put(start + i, double(if (size == 0) 0 else @as(f64, @floatFromInt(counts.before(last))) / @as(f64, @floatFromInt(size)))),
+                .ntile => {
+                    const parts = w.offsetOf(item.id) orelse {
+                        w.put(start + i, null);
+                        continue;
+                    };
+                    if (parts < 1) {
+                        w.problem = "the number of parts must be above 0";
+                        return;
+                    }
+                    w.put(start + i, if (size == 0) null else partOf(size, std.math.lossyCast(usize, parts), @min(counts.before(place), size - 1)));
+                },
+                .lag, .lead, .first_value, .last_value, .nth_value => {
+                    const c = w.call.arg.?;
+                    const at: ?i128 = switch (f) {
+                        .first_value => 0,
+                        .last_value => @as(i128, size) - 1,
+                        else => if (w.offsetOf(item.id)) |by| switch (f) {
+                            .nth_value => @as(i128, by) - 1,
+                            .lag => @as(i128, counts.before(place)) - by,
+                            // This row itself may not be one of those that count.
+                            else => @as(i128, counts.before(place)) + by - @intFromBool(counts.before(place + 1) == counts.before(place)),
+                        } else null,
+                    };
+                    if (at == null) {
+                        w.put(start + i, null);
+                    } else if (at.? >= 0 and at.? < size) {
+                        const row = rows[counts.find(@intCast(at.?))];
+                        w.put(start + i, if (isValid(c, row)) valueAt(c, row) else null);
+                    } else if (w.call.default) |d| {
+                        w.put(start + i, if (isValid(d, item.id)) valueAt(d, item.id) else null);
+                    } else w.put(start + i, null);
+                },
+                else => unreachable,
+            }
+        }
+    }
+
+    fn tally(w: *const Worker, counts: *Counts, places: []const u32, from: usize, to: usize, start: usize, more: bool) void {
+        if (from >= to) return;
+        for (places[from..to], w.in.items[start + from .. start + to]) |place, item| {
+            if (w.call.ignore_nulls and !isValid(w.call.arg.?, item.id)) continue;
+            counts.change(place, more);
         }
     }
 
@@ -362,6 +567,16 @@ const Worker = struct {
                     }
                     in.ids = some[0..n];
                 }
+                if (w.call.places) |p| {
+                    const sorted = some[0..in.ids.len];
+                    if (exclude == .none) @memcpy(sorted, in.ids);
+                    std.mem.sortUnstable(u32, sorted, p.of, struct {
+                        fn less(of: []const u32, a: u32, b: u32) bool {
+                            return of[a] < of[b];
+                        }
+                    }.less);
+                    in.ids = sorted;
+                }
                 _ = arena.reset(.retain_capacity);
                 value = f.run(&c, &in) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -391,17 +606,21 @@ const Worker = struct {
         const n = end - start;
         const scratch = w.scratch.allocator();
         const frames = try scratch.alloc([2]u32, n);
+        if (w.call.frame.exclude != .none and w.call.function != .other) return w.placed(start, end);
         try w.findFrames(start, end, frames);
+        if (w.problem != null) return;
         if (w.call.function == .other) return w.aggregated(start, frames);
+        const nth = w.call.function == .nth_value;
         if (w.call.ignore_nulls) {
             const p = try w.present(start, end);
             for (frames, start..) |f, i| {
                 const low = p.before[f[0]];
                 const high = p.before[@max(f[0], f[1])];
+                const by = if (nth) w.offsetOf(items[i].id) orelse 0 else 1;
                 const at: usize = switch (w.call.function) {
                     .first_value => low,
                     .last_value => if (high > low) high - 1 else high,
-                    else => low +| std.math.lossyCast(usize, w.call.offset - 1),
+                    else => if (by < 1) high else low +| std.math.lossyCast(usize, by - 1),
                 };
                 w.put(i, if (at < high) valueAt(arg.?, items[p.places[at]].id) else null);
             }
@@ -409,10 +628,11 @@ const Worker = struct {
         }
         switch (w.call.function) {
             .first_value, .last_value, .nth_value => for (frames, start..) |f, i| {
+                const by = if (nth) w.offsetOf(items[i].id) orelse 0 else 1;
                 const at: usize = switch (w.call.function) {
                     .first_value => f[0],
                     .last_value => f[1] -| 1,
-                    else => f[0] +| std.math.lossyCast(usize, w.call.offset - 1),
+                    else => if (by < 1) f[1] else f[0] +| std.math.lossyCast(usize, by - 1),
                 };
                 if (f[0] >= f[1] or at >= f[1]) {
                     w.put(i, null);
@@ -458,6 +678,7 @@ const Worker = struct {
             .min, .max => {
                 const c = arg.?;
                 const sign_double = c.type.kind == .double;
+                if (w.jumps()) return w.bestOf(c, start, frames);
                 // Rows that can still become the answer, the best one first.
                 const queue = try scratch.alloc(u32, n);
                 var head: usize = 0;
@@ -482,6 +703,52 @@ const Worker = struct {
             },
             else => unreachable,
         }
+    }
+
+    /// Whether a frame can begin or end before the one of the row before.
+    fn jumps(w: *const Worker) bool {
+        const f = w.call.frame;
+        return f.start.offsets != null or f.end.offsets != null or f.start.limits != null or f.end.limits != null;
+    }
+
+    /// min and max of frames anywhere, by a tree of the best rows.
+    fn bestOf(w: *Worker, c: *const table.Column, start: usize, frames: []const [2]u32) Allocator.Error!void {
+        const n = frames.len;
+        const none = std.math.maxInt(u32);
+        const best = try w.scratch.allocator().alloc(u32, 2 * n);
+        for (best[n..], w.in.items[start..][0..n]) |*to, item| to.* = if (isValid(c, item.id)) item.id else none;
+        var k = n;
+        while (k > 1) {
+            k -= 1;
+            best[k] = w.better(c, best[2 * k], best[2 * k + 1]);
+        }
+        for (frames, start..) |f, i| {
+            var found: u32 = none;
+            var low = f[0] + n;
+            var high = @max(f[0], f[1]) + n;
+            while (low < high) : ({
+                low /= 2;
+                high /= 2;
+            }) {
+                if (low & 1 != 0) {
+                    found = w.better(c, found, best[low]);
+                    low += 1;
+                }
+                if (high & 1 != 0) {
+                    high -= 1;
+                    found = w.better(c, found, best[high]);
+                }
+            }
+            w.put(i, if (found == none) null else valueAt(c, found));
+        }
+    }
+
+    fn better(w: *const Worker, c: *const table.Column, a: u32, b: u32) u32 {
+        const none = std.math.maxInt(u32);
+        if (a == none) return b;
+        if (b == none) return a;
+        const order = if (c.type.kind == .double) compareDoubles(valueAt(c, a), valueAt(c, b)) else std.math.order(valueAt(c, a), valueAt(c, b));
+        return if (order == if (w.call.function == .min) std.math.Order.gt else std.math.Order.lt) b else a;
     }
 
     /// NaN is the largest.
@@ -561,21 +828,24 @@ const Worker = struct {
                         .following => bound.offset,
                         else => 0,
                     };
+                    const sign: i128 = if (bound.kind == .preceding) -1 else 1;
                     switch (frame.mode) {
                         .rows => for (frames, 0..) |*f, i| {
-                            f[side] = @intCast(std.math.clamp(@as(i128, i) + offset + add, 0, n));
+                            const by = if (bound.offsets == null) offset else sign * (w.distance(bound, start + i) orelse return);
+                            f[side] = @intCast(std.math.clamp(@as(i128, i) + by + add, 0, n));
                         },
                         .groups => {
                             // Where each group of peers begins.
                             var groups: std.ArrayList(u32) = .empty;
                             const scratch = w.scratch.allocator();
                             for (w.flags[start..end], 0..) |flag, i| if (i == 0 or flag & starts_peers != 0) try groups.append(scratch, @intCast(i));
-                            const count = groups.items.len;
+                            const group_count = groups.items.len;
                             try groups.append(scratch, @intCast(n));
                             var group: usize = 0;
                             for (frames, 0..) |*f, i| {
                                 if (i == groups.items[group + 1]) group += 1;
-                                f[side] = groups.items[@intCast(std.math.clamp(@as(i128, group) + offset + add, 0, count))];
+                                const by = if (bound.offsets != null) sign * (w.distance(bound, start + i) orelse return) else offset;
+                                f[side] = groups.items[@intCast(std.math.clamp(@as(i128, group) + by + add, 0, group_count))];
                             }
                         },
                         .range => if (bound.kind == .current) {
@@ -585,11 +855,67 @@ const Worker = struct {
                                 for (frames[i..next]) |*f| f[side] = @intCast(if (side == 0) i else next);
                                 i = next;
                             }
-                        } else w.findRange(start, end, frames, side, offset),
+                        } else if (bound.limits != null) w.findLimits(start, end, frames, side, bound) else w.findRange(start, end, frames, side, offset),
                     }
                 },
             }
         }
+    }
+
+    /// How many rows or groups a bound is away from a row, unless that is a mistake.
+    fn distance(w: *Worker, bound: Bound, i: usize) ?i64 {
+        const c = bound.offsets.?;
+        const id = w.in.items[i].id;
+        if (!isValid(c, id)) {
+            w.problem = "the distance of a frame cannot be NULL";
+            return null;
+        }
+        const v = valueAt(c, id);
+        if (v < 0) {
+            w.problem = "the distance of a frame cannot be negative";
+            return null;
+        }
+        return v;
+    }
+
+    /// Frames that end at a value that was computed for each row.
+    fn findLimits(w: *Worker, start: usize, end: usize, frames: [][2]u32, comptime side: usize, bound: Bound) void {
+        const limits = bound.limits.?;
+        const keys = bound.keys.?;
+        const items = w.in.items[start..end];
+        var first: usize = 0;
+        var last = items.len;
+        while (first < last and !isValid(keys, items[first].id)) first += 1;
+        while (last > first and !isValid(keys, items[last - 1].id)) last -= 1;
+        var at = first;
+        for (frames, items, 0..) |*f, item, i| {
+            if (i < first or i >= last) {
+                f[side] = @intCast(if (side == 0) (if (i < first) 0 else last) else (if (i < first) first else items.len));
+                continue;
+            }
+            // Without a limit, only equal rows count.
+            const from = if (isValid(limits, item.id)) limits else keys;
+            const limit = valueAt(from, item.id);
+            const wrong: std.math.Order = if ((bound.kind == .preceding) != w.in.descending) .gt else .lt;
+            if (compareAs(keys, limit, valueAt(keys, item.id)) == wrong) {
+                w.problem = "the distance of a frame cannot be negative";
+                return;
+            }
+            // Mostly the limits come in order too.
+            while (at > first and !w.isBefore(keys, items[at - 1].id, limit, side)) at -= 1;
+            while (at < last and w.isBefore(keys, items[at].id, limit, side)) at += 1;
+            f[side] = @intCast(at);
+        }
+    }
+
+    fn compareAs(c: *const table.Column, a: i64, b: i64) std.math.Order {
+        return if (c.type.kind == .double) compareDoubles(a, b) else std.math.order(a, b);
+    }
+
+    /// Whether the frame begins, or for its end stops, after this row.
+    fn isBefore(w: *const Worker, keys: *const table.Column, id: usize, limit: i64, comptime side: usize) bool {
+        const order = compareAs(keys, valueAt(keys, id), limit);
+        return (side == 1 and order == .eq) or order == @as(std.math.Order, if (w.in.descending) .gt else .lt);
     }
 
     /// Frames by the distance of values. NULLs only see each other.

@@ -1318,6 +1318,9 @@ pub fn walk(e: *const Expr, context: anytype, comptime f: fn (@TypeOf(context), 
             for (x.args) |a| try f(context, a);
             for (x.over.partition) |a| try f(context, a);
             for (x.over.order) |o| try f(context, o.expr);
+            for (x.order) |o| try f(context, o.expr);
+            if (x.over.frame.start.offset) |o| try f(context, o);
+            if (x.over.frame.end.offset) |o| try f(context, o);
         },
     }
 }
@@ -4908,6 +4911,7 @@ pub const Block = struct {
         };
         if (args.len < least or args.len > most) return b.fail("{s} does not take {d} arguments", .{ name, args.len });
         var call_: window.Call = .{ .function = func, .ignore_nulls = x.ignore_nulls };
+        var offsets: ?NodeIndex = null;
         const counted: ?usize = switch (func) {
             .ntile => 0,
             .nth_value => 1,
@@ -4916,10 +4920,11 @@ pub const Block = struct {
         };
         if (counted) |i| {
             const node = try b.value(args[i]);
-            const n = b.constantOf(node);
-            if (n == null or b.at(node).type.kind != .bigint) return b.fail("{s} needs a constant whole number", .{name});
-            if (n.? < 1 and func != .lag and func != .lead) return b.fail("{s} needs a number above 0", .{name});
-            call_.offset = n.?;
+            if (b.at(node).op != .null and b.at(node).type.kind != .bigint) return b.fail("{s} needs a whole number", .{name});
+            if (b.constantOf(node)) |n| {
+                if (n < 1 and func == .ntile) return b.fail("{s} needs a number above 0", .{name});
+                call_.offset = n;
+            } else offsets = try b.integerNode(node);
         }
         var result: table.Column = .{ .name = "", .type = .{ .kind = .bigint } };
         if (args.len > 0 and func != .ntile) {
@@ -4952,30 +4957,63 @@ pub const Block = struct {
             else => {},
         }
         call_.frame.mode = over.frame.mode;
-        inline for (.{ "start", "end" }) |side| {
+        const extra = nodes.items.len;
+        if (offsets) |n| try nodes.append(arena, n);
+        // The place of what each bound needs for every row.
+        var bounds: [2]?usize = .{ null, null };
+        const ranked = func.isRank() and x.order.len == 0;
+        inline for (.{ "start", "end" }, 0..) |side, i| {
             const from = @field(over.frame, side);
             const to = &@field(call_.frame, side);
             to.kind = from.kind;
-            if (from.offset) |e| to.offset = try b.frameOffset(e, over, if (over.order.len == 1) b.at(nodes.items[partitions]).type else null);
+            if (from.offset) |e| if (!ranked) {
+                if (try b.frameOffset(e, over, if (over.order.len == 1) b.at(nodes.items[partitions]).type else null)) |n| {
+                    to.offset = n;
+                } else {
+                    bounds[i] = nodes.items.len;
+                    try b.frameLimit(e, over, from.kind == .preceding, &nodes);
+                }
+            };
         }
 
         call_.frame.exclude = over.frame.exclude;
         const other: ?*const Other = if (x.more) |m| try b.otherAggregate(m) else null;
+        var others: usize = 0;
         if (other) |o| {
-            if (o.order.len > 0) return b.fail("ORDER BY in the arguments of window functions is not supported yet", .{});
+            others = nodes.items.len;
             try nodes.appendSlice(arena, o.args);
             if (o.filter) |f| try nodes.append(arena, f);
             result.type = o.info.type;
             result.strings = o.info.strings;
         }
+        // Partitions first, so that they are at the same places as in the order of the window.
+        const inner_order = if (x.more) |m| m.order else x.order;
+        var inner: std.ArrayList(run.OrderKey) = .empty;
+        const inner_from = nodes.items.len;
+        if (inner_order.len > 0) {
+            if (func == .dense_rank) return b.fail("dense_rank does not take ORDER BY in its arguments", .{});
+            try inner.appendSlice(arena, order.items[0..partitions]);
+            for (inner_order) |o| {
+                try inner.append(arena, .{ .column = nodes.items.len, .descending = o.descending, .nulls_first = o.nulls_first });
+                try nodes.append(arena, try b.canonical(try b.value(o.expr)));
+            }
+        }
 
         const t = try b.evaluate(nodes.items);
         if (other) |o| {
             call_.aggregate = o.function;
-            call_.input = try inputOf(arena, o, t, orders);
+            call_.input = try inputOf(arena, o, t, others);
         }
         if (args.len > 0 and func != .ntile) call_.arg = &t.columns[orders];
         if (args.len == 3) call_.default = &t.columns[orders + 1];
+        if (offsets != null) call_.offsets = &t.columns[extra];
+        inline for (.{ "start", "end" }, 0..) |side, i| if (bounds[i]) |at_| {
+            const to = &@field(call_.frame, side);
+            if (over.frame.mode == .range) {
+                to.limits = &t.columns[at_];
+                to.keys = &t.columns[at_ + 1];
+            } else to.offsets = &t.columns[at_];
+        };
         const since = b.e.start();
         const rows = try run.sortedRows(b.e.gpa, arena, t, order.items, t.rows, b.e.pool);
         const in: window.Input = .{
@@ -4986,6 +5024,10 @@ pub const Block = struct {
             .descending = over.order.len > 0 and over.order[0].descending,
         };
         const flags = try window.boundaries(arena, b.e.pool, in);
+        if (inner.items.len > 0) {
+            const own = try run.sortedRows(b.e.gpa, arena, t, inner.items, t.rows, b.e.pool);
+            call_.places = try window.placesOf(arena, b.e.pool, .{ .items = own.items, .shifts = own.shifts, .partition = in.partition, .order = t.columns[inner_from..], .descending = false });
+        }
         const out = try window.compute(b.e.gpa, arena, b.e.pool, in, flags, call_);
         b.e.note(since, "  window function {s} on {d} rows", .{ name, t.rows });
         if (out.overflow) return b.wideWindow(x);
@@ -5008,28 +5050,52 @@ pub const Block = struct {
         return b.windowFunction(x);
     }
 
-    /// How far a frame reaches, in rows, groups, or units of the values.
-    fn frameOffset(b: *Block, e: *const Expr, over: *const sql.Over, key: ?Type) Error!i64 {
+    /// Whole numbers of 64 bits, without a scale.
+    fn integerNode(b: *Block, node: NodeIndex) Error!NodeIndex {
+        return if (b.at(node).op == .null) b.castTo(node, .{ .kind = .bigint }, true) else node;
+    }
+
+    /// How far a frame reaches, in rows, groups, or units of the values. Null if that is not the
+    /// same for all rows, or has no such unit.
+    fn frameOffset(b: *Block, e: *const Expr, over: *const sql.Over, key: ?Type) Error!?i64 {
         if (over.frame.mode != .range) {
             const node = try b.value(e);
-            const n = b.constantOf(node);
-            if (n == null or n.? < 0 or b.at(node).type.kind != .bigint) return b.fail("a frame needs a constant whole number of rows", .{});
-            return n.?;
+            if (b.at(node).op == .null or b.at(node).type.kind != .bigint) return b.fail("a frame needs a whole number of rows", .{});
+            const n = b.constantOf(node) orelse return null;
+            if (n < 0) return b.fail("the distance of a frame cannot be negative", .{});
+            return n;
         }
         const t = key orelse return b.fail("RANGE with a distance needs one ORDER BY expression", .{});
         if (e.* == .interval and (t.kind == .date or t.kind == .timestamp)) {
             const x = e.interval;
             const micros = x.days * table.day_micros + x.micros;
-            if (x.months != 0 or micros < 0) return b.fail("RANGE supports only positive intervals without months yet", .{});
+            if (x.months != 0 or micros < 0) return null;
             // Between two dates there are only whole days.
             return if (t.kind == .date) @divFloor(micros, table.day_micros) else micros;
         }
-        if (!isNumber(t)) return b.fail("RANGE with a distance is not supported for {s} yet", .{t.word()});
+        if (!isNumber(t)) return null;
         const node = try b.value(e);
-        if (!isNumber(b.at(node).type) or b.at(node).type.scale > t.scale) return b.fail("this distance does not fit the values of ORDER BY", .{});
-        const n = b.constantOf(try b.rescale(node, t.scale)) orelse return b.fail("a frame needs a constant distance", .{});
-        if (n < 0) return b.fail("a frame needs a distance that is not negative", .{});
+        if (!isNumber(b.at(node).type) or b.at(node).type.scale > t.scale) return null;
+        const n = b.constantOf(try b.rescale(node, t.scale)) orelse return null;
+        if (n < 0) return b.fail("the distance of a frame cannot be negative", .{});
         return n;
+    }
+
+    /// Adds what a bound needs for each row: how many rows or groups, or for RANGE the last value
+    /// inside and the value of the row to compare it with.
+    fn frameLimit(b: *Block, e: *const Expr, over: *const sql.Over, preceding: bool, nodes: *std.ArrayList(NodeIndex)) Error!void {
+        const arena = b.e.arena;
+        if (over.frame.mode != .range) return nodes.append(arena, try b.value(e));
+        const minus = preceding != over.order[0].descending;
+        var limit = try b.value(try operation(arena, if (minus) .sub else .add, over.order[0].expr, e));
+        var key = try b.value(over.order[0].expr);
+        const t = b.at(key).type;
+        if (t.kind == .varchar or t.kind == .boolean) return b.fail("RANGE with a distance is not supported for {s}", .{t.word()});
+        // As in a comparison of both.
+        try b.settleTypes(&limit, &key);
+        try b.unify(&limit, &key);
+        if (b.at(limit).type.kind == .varchar or !b.at(limit).type.same(b.at(key).type)) return b.fail("this distance does not fit the values of ORDER BY", .{});
+        try nodes.appendSlice(arena, &.{ limit, key });
     }
 
     // --- Subqueries

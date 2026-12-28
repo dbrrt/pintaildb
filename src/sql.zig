@@ -69,7 +69,7 @@ pub const Expr = union(enum) {
     call: struct { name: []const u8, args: []const *const Expr },
     /// Only `count(*)` has no argument.
     aggregate: struct { func: AggregateFn, arg: ?*const Expr, distinct: bool = false, more: ?*const More = null },
-    window: struct { func: window.Function, args: []const *const Expr, over: *const Over, more: ?*const More = null, ignore_nulls: bool = false },
+    window: struct { func: window.Function, args: []const *const Expr, over: *const Over, more: ?*const More = null, ignore_nulls: bool = false, order: []const OrderItem = &.{} },
 
     /// What an aggregate of `aggregate.list` reads.
     pub const More = struct {
@@ -158,6 +158,10 @@ pub const Over = struct {
     partition: []const *const Expr = &.{},
     order: []const OrderItem = &.{},
     frame: Frame = .{},
+    /// The window that this one adds to.
+    base: []const u8 = "",
+    /// Whether the frame was written.
+    framed: bool = false,
 
     pub const Frame = struct { mode: window.Mode = .range, start: Bound = .{ .kind = .start }, end: Bound = .{ .kind = .current }, exclude: window.Exclude = .none };
     pub const Bound = struct { kind: @FieldType(window.Bound, "kind"), offset: ?*const Expr = null };
@@ -708,6 +712,8 @@ pub const Parser = struct {
     invented: usize = 0,
     /// Whether the last call had IGNORE NULLS.
     ignore_nulls: bool = false,
+    /// ORDER BY in the arguments of the last call.
+    inner_order: []const OrderItem = &.{},
     depth: usize = 0,
     operators: usize = 0,
     combined: usize = 0,
@@ -2087,12 +2093,19 @@ pub const Parser = struct {
                     const name = try p.identifier();
                     try p.expect("as");
                     try p.expect("(");
-                    try defined.append(p.arena, .{ .name = name, .over = try p.over() });
+                    const o = try p.over();
+                    if (o.base.len > 0) try p.baseWindow(o, defined.items);
+                    for (defined.items) |d| if (std.ascii.eqlIgnoreCase(d.name, name)) return p.diag.failAt(name, "the window {s} is there already", .{name});
+                    try defined.append(p.arena, .{ .name = name, .over = o });
                     if (!try p.accept(",")) break;
                 }
             } else break;
         }
         for (p.named.items) |use| {
+            if (use.over.base.len > 0) {
+                try p.baseWindow(use.over, defined.items);
+                continue;
+            }
             use.over.* = for (defined.items) |d| {
                 if (std.ascii.eqlIgnoreCase(d.name, use.name)) break d.over.*;
             } else return p.diag.fail("there is no window {s}", .{use.name});
@@ -3495,9 +3508,15 @@ pub const Parser = struct {
         }
         const ignore_nulls = p.ignore_nulls or try p.ignores();
         p.ignore_nulls = false;
-        if (ignore_nulls and !p.at("over")) return p.unexpected("OVER");
+        if ((ignore_nulls or p.inner_order.len > 0) and !p.at("over")) return p.unexpected("OVER");
         if (!try p.accept("over")) return e;
-        const over_ = if (try p.accept("(")) try p.over() else named: {
+        const inner_order = p.inner_order;
+        p.inner_order = &.{};
+        const over_ = if (try p.accept("(")) own: {
+            const o = try p.over();
+            if (o.base.len > 0) try p.named.append(p.arena, .{ .name = o.base, .over = o });
+            break :own o;
+        } else named: {
             const o = try p.arena.create(Over);
             o.* = .{};
             try p.named.append(p.arena, .{ .name = try p.identifier(), .over = o });
@@ -3505,18 +3524,14 @@ pub const Parser = struct {
         };
         switch (e.*) {
             .aggregate => |a| {
-                const func: window.Function = if (a.distinct or over_.frame.exclude != .none) .other else std.meta.stringToEnum(window.Function, @tagName(a.func)) orelse .other;
+                const ordered = if (a.more) |m| m.order.len > 0 else false;
+                const func: window.Function = if (a.distinct or ordered or over_.frame.exclude != .none) .other else std.meta.stringToEnum(window.Function, @tagName(a.func)) orelse .other;
                 if (func != .other) return p.new(.{ .window = .{ .func = func, .args = if (a.arg) |x| try p.arena.dupe(*const Expr, &.{x}) else &.{}, .over = over_ } });
                 const more = a.more orelse try p.other(@tagName(a.func), if (a.arg) |x| &.{x} else &.{}, a.distinct);
                 return p.new(.{ .window = .{ .func = .other, .args = &.{}, .over = over_, .more = more } });
             },
             .call => |c| for (std.enums.values(window.Function)) |f| if (f != .other and std.ascii.eqlIgnoreCase(c.name, @tagName(f))) {
-                if (over_.frame.exclude != .none and !f.isRank()) {
-                    if (f != .first_value and f != .last_value or ignore_nulls) return p.diag.failAt(name, "{s} with EXCLUDE is not supported yet", .{name});
-                    if (c.args.len != 1) return p.diag.failAt(name, "{s} takes one value", .{name});
-                    return p.new(.{ .window = .{ .func = .other, .args = &.{}, .over = over_, .more = try p.other(if (f == .first_value) "first" else "last", c.args, false) } });
-                }
-                return p.new(.{ .window = .{ .func = f, .args = c.args, .over = over_, .ignore_nulls = ignore_nulls } });
+                return p.new(.{ .window = .{ .func = f, .args = c.args, .over = over_, .ignore_nulls = ignore_nulls, .order = inner_order } });
             },
             else => {},
         }
@@ -3561,9 +3576,25 @@ pub const Parser = struct {
         return p.new(.{ .aggregate = .{ .func = .other, .arg = null, .more = more } });
     }
 
+    /// Adds what the window has from the one that it is based on.
+    fn baseWindow(p: *Parser, o: *Over, defined: []const Named) Error!void {
+        const base = for (defined) |d| {
+            if (std.ascii.eqlIgnoreCase(d.name, o.base)) break d.over;
+        } else return p.diag.fail("there is no window {s}", .{o.base});
+        if (base.framed) return p.diag.failAt(o.base, "the window {s} has a frame, so others cannot add to it", .{o.base});
+        if (o.partition.len == 0) o.partition = base.partition;
+        if (o.order.len == 0) o.order = base.order;
+        if (!o.framed) o.frame.end.kind = if (o.order.len == 0) .end else .current;
+        o.base = "";
+    }
+
     /// What stands between the parentheses after OVER, and the closing one.
     fn over(p: *Parser) Error!*Over {
         var result: Over = .{};
+        const starts = for ([_][]const u8{ "partition", "order", "rows", "range", "groups" }) |word| {
+            if (p.at(word)) break true;
+        } else false;
+        if (p.token.tag == .quoted or (p.token.tag == .word and !starts)) result.base = try p.identifier();
         if (try p.accept("partition")) {
             try p.expect("by");
             var keys: std.ArrayList(*const Expr) = .empty;
@@ -3580,6 +3611,7 @@ pub const Parser = struct {
         } else null;
         if (mode) |m| {
             result.frame.mode = m;
+            result.framed = true;
             const both = try p.accept("between");
             result.frame.start = try p.bound();
             if (both) try p.expect("and");
@@ -3768,13 +3800,14 @@ pub const Parser = struct {
             if (try p.accept(",")) continue;
             return p.callOf(name, args.items);
         };
-        if (!p.at(")")) while (true) {
+        if (!p.at(")") and !p.at("order")) while (true) {
             if (p.at("lambda") and !p.follows(',') and !p.follows(')')) return p.diag.failAt(p.token.text, "lambda functions are not supported yet", .{});
             try args.append(p.arena, try p.expr());
             // substring(x FROM 1 FOR 2)
             if (is(name, "substring") and (try p.accept("from") or try p.accept("for"))) continue;
             if (!try p.accept(",")) break;
         };
+        p.inner_order = try p.orderBy();
         p.ignore_nulls = try p.ignores();
         return p.new(.{ .call = .{ .name = name, .args = args.items } });
     }
