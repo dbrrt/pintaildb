@@ -993,6 +993,7 @@ pub const Engine = struct {
         const view = try e.arena.create(Table);
         view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
         for (view.columns, t.columns) |*c, *base| {
+            c.home = base;
             c.declared = if (c.type.kind == .timestamp) 64 else c.type.bits;
             // A FLOAT stays one.
             if (c.type.kind == .bigint) c.type.bits = 64;
@@ -7374,6 +7375,17 @@ pub const Block = struct {
             if (node.op == .column) node.op.column.relation = swapped(node.op.column.relation, root);
             try final.append(arena, node);
         }
+        // A scan can leave out rows whose range has no key of a join.
+        var skips: std.ArrayList(run.Skip) = .empty;
+        if (source == null and rows >= run.least_zoned) for (steps.items) |x| {
+            if (x.what != .probe) continue;
+            const probe = x.what.probe;
+            if (probe.table.bits == null or (probe.kind != .inner and probe.kind != .semi)) continue;
+            const key = final.items[probe.keys[0]];
+            if (key.op != .column or key.op.column.relation != 0) continue;
+            const c = &relations[0].columns[key.op.column.index];
+            if (try c.zonesOf(e.gpa, run.morsel_size)) |zones| try skips.append(arena, .{ .zones = zones, .values = c.values, .table = probe.table });
+        };
         var target = sink;
         if (target == .build) {
             const numbers = try arena.dupe(u32, target.build.relations);
@@ -7381,7 +7393,7 @@ pub const Block = struct {
             target.build.relations = numbers;
         }
         const p = try arena.create(run.Pipeline);
-        p.* = .{ .nodes = final.items, .relations = relations, .rows = rows, .steps = steps.items, .sink = target, .source = source };
+        p.* = .{ .nodes = final.items, .relations = relations, .rows = rows, .steps = steps.items, .sink = target, .source = source, .skips = skips.items };
         // Conditions that this pipeline checks need no other place.
         if (r.kind == .inner) {
             b.conjuncts.clearRetainingCapacity();

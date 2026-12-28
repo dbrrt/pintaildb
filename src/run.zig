@@ -16,7 +16,9 @@ const NodeIndex = vector.NodeIndex;
 const absent = vector.absent;
 const vector_size = vector.vector_size;
 
-const morsel_size = 8 * vector_size;
+pub const morsel_size = 8 * vector_size;
+/// A table with fewer rows is read as fast without its zones.
+pub const least_zoned = 1 << 18;
 
 pub const JoinKind = enum { inner, left, semi, anti };
 
@@ -48,6 +50,24 @@ pub const Sink = union(enum) {
     },
 };
 
+/// Something that rows need a match in.
+pub const Skip = struct {
+    zones: []table.Zone,
+    values: table.Values,
+    table: *const JoinTable,
+
+    /// Whether none of the rows of a morsel can have one. If its range is not known yet, it is now.
+    fn applies(s: *const Skip, start: usize, end: usize) bool {
+        const zone = &s.zones[start / morsel_size];
+        if (zone.min > zone.max) switch (s.values) {
+            inline else => |all| {
+                zone.min, zone.max = std.mem.minMax(std.meta.Elem(@TypeOf(all)), all[start..end]);
+            },
+        };
+        return !s.table.hasBetween(zone.min, zone.max);
+    }
+};
+
 pub const Pipeline = struct {
     nodes: []const Node,
     relations: []const vector.Relation,
@@ -57,6 +77,7 @@ pub const Pipeline = struct {
     sink: Sink,
     /// If set, the rows are these tuples of positions instead of all rows of relation 0.
     source: ?*const JoinTable = null,
+    skips: []const Skip = &.{},
     next_row: std.atomic.Value(usize) = .init(0),
 };
 
@@ -88,6 +109,25 @@ pub const JoinTable = struct {
 
     inline fn has(bits: []const u64, slot: u64) bool {
         return slot / 64 < bits.len and bits[@intCast(slot / 64)] >> @truncate(slot) & 1 != 0;
+    }
+
+    /// False only if no key is in the range. It does not look at very many.
+    fn hasBetween(t: *const JoinTable, min: i64, max: i64) bool {
+        const bits = t.bits.?;
+        if (max < t.min) return false;
+        const from: u64 = @intCast(@max(@as(i128, min) - t.min, 0));
+        const to: u64 = @intCast(@as(i128, max) - t.min);
+        const first = from / 64;
+        const last = @min(to / 64, bits.len -| 1);
+        if (first >= bits.len) return false;
+        if (last - first > 1024) return true;
+        for (bits[@intCast(first)..@intCast(last + 1)], first..) |word, i| {
+            var x = word;
+            if (i == first) x &= @as(u64, std.math.maxInt(u64)) << @truncate(from);
+            if (i == to / 64) x &= @as(u64, std.math.maxInt(u64)) >> @truncate(63 - to % 64);
+            if (x != 0) return true;
+        }
+        return false;
     }
 
     /// How many keys come before this one.
@@ -213,8 +253,11 @@ pub const Worker = struct {
         while (true) {
             const start = p.next_row.fetchAdd(morsel_size, .monotonic);
             if (start >= p.rows) break;
-            if (!w.prepared) try w.prepare();
             const end = @min(start + morsel_size, p.rows);
+            if (for (p.skips) |*s| {
+                if (s.applies(start, end)) break true;
+            } else false) continue;
+            if (!w.prepared) try w.prepare();
             w.base = start;
             if (p.source) |source| {
                 const ids = try arena.alloc([vector_size]u32, p.relations.len);
@@ -2291,4 +2334,13 @@ fn pick(arena: Allocator, t: *const table.Table, items: []const sorting.Item, po
     }
     pool.parallel(Job, jobs.items, Job.work);
     return result;
+}
+
+test "whether a join table has a key in a range" {
+    const t: JoinTable = .{ .relations = &.{}, .min = -10, .bits = &.{ 1 << 3, 0, 1 << 63 } };
+    for ([_]struct { i64, i64, bool }{
+        .{ -7, -7, true },                                     .{ -10, -8, false },  .{ -6, 180, false },  .{ -6, 181, true },
+        .{ 181, 181, true },                                   .{ 182, 500, false }, .{ -50, -11, false }, .{ -50, -7, true },
+        .{ std.math.minInt(i64), std.math.maxInt(i64), true },
+    }) |x| try std.testing.expectEqual(x[2], t.hasBetween(x[0], x[1]));
 }

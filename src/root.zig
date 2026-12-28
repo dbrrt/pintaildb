@@ -1855,3 +1855,47 @@ test {
     _ = @import("parquet.zig");
     _ = sql;
 }
+
+test "joins that skip rows by their range find the same, also after changes" {
+    const gpa = testing.allocator;
+    var db: Database = .{ .gpa = gpa, .io = testing.io, .threads = 3 };
+    defer db.deinit();
+    const script = "CREATE TABLE t AS SELECT range // 1000 AS k, CASE WHEN range % 5 > 0 THEN range // 900 END AS n, range AS v FROM range(400000);" ++
+        "CREATE TABLE d AS SELECT range AS k, range % 90 AS g FROM range(400);";
+    const query = "SELECT count(*), sum(v), min(v), max(v) FROM t, d WHERE t.{0s} = d.k AND {1s}; SELECT count(*), sum(v) FROM t WHERE {0s} IN (SELECT k FROM d WHERE {1s}); SELECT count(*), sum(v) FROM t LEFT JOIN d ON t.{0s} = d.k AND {1s} WHERE v % 3 = 0;";
+    const changes = [_][]const u8{
+        "",
+        "UPDATE t SET k = 7, n = 8 WHERE v = 350000;",
+        "INSERT INTO t VALUES (7, 7, 1), (900, NULL, 2);",
+        "DELETE FROM t WHERE v BETWEEN 5000 AND 60000;",
+        "BEGIN; UPDATE t SET k = 7 WHERE k = 300; ROLLBACK;",
+        "ALTER TABLE t ALTER k TYPE INTEGER;",
+    };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectQuiet(&db, a, script);
+    for (changes) |edit| {
+        try expectQuiet(&db, a, edit);
+        for ([_][]const u8{ "g = 7", "d.k BETWEEN 7 AND 9", "d.k > 1000" }) |condition| {
+            var texts: [3][]const u8 = undefined;
+            // The first time finds the ranges. `+ 0` means that there are none.
+            for (&texts, [_][]const u8{ "k", "k", "k + 0" }) |*text, key| {
+                var out: std.Io.Writer.Allocating = .init(a);
+                for ([_][]const u8{ key, if (key.len > 1) "n + 0" else "n" }) |column| {
+                    const q = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, query, "{0s}", column), "{1s}", condition);
+                    var parser = try db.parser(a, q);
+                    while (try parser.next()) |statement| try (try db.execute(a, statement)).?.writeCsv(&out.writer);
+                }
+                text.* = out.written();
+            }
+            try testing.expectEqualStrings(texts[2], texts[0]);
+            try testing.expectEqualStrings(texts[2], texts[1]);
+        }
+    }
+}
+
+fn expectQuiet(db: *Database, arena: Allocator, script: []const u8) !void {
+    var parser = try db.parser(arena, script);
+    while (try parser.next()) |statement| _ = try db.execute(arena, statement);
+}

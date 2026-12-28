@@ -206,6 +206,12 @@ pub const Values = union(enum) {
 
     pub const empty: Values = .{ .w8 = &.{} };
 
+    pub fn len(v: Values) usize {
+        return switch (v) {
+            inline else => |items| items.len,
+        };
+    }
+
     /// Memory for `n` integers between `min` and `max`.
     pub fn alloc(gpa: Allocator, n: usize, min: i64, max: i64) Allocator.Error!Values {
         inline for (.{ .{ "w8", i8 }, .{ "w16", i16 }, .{ "w32", i32 } }) |w| {
@@ -243,6 +249,9 @@ pub const Values = union(enum) {
     }
 };
 
+/// Between which values some rows are. Not known if `min` is above `max`.
+pub const Zone = struct { min: i64 = std.math.maxInt(i64), max: i64 = std.math.minInt(i64) };
+
 /// Every type is stored as integers: decimals scaled, dates as days since 1970-01-01, doubles by
 /// their bits, and strings as positions in `dictionary`.
 pub const Column = struct {
@@ -273,6 +282,10 @@ pub const Column = struct {
     parquet: ?parquet.Lazy = null,
     /// In queries, the column of the table, if its values were not read from the file yet.
     base: ?*Column = null,
+    /// In queries, the column of the table, also after that.
+    home: ?*Column = null,
+    /// The ranges of the pieces of `values`, as far as scans have found them.
+    zones: []Zone = &.{},
     /// Set if this is only a part of `base`.
     window: ?Window = null,
 
@@ -316,6 +329,29 @@ pub const Column = struct {
         return c.texts orelse c.dictionary.keys();
     }
 
+    /// The zones of these values, if they are all of a table. There is one for each `size` rows.
+    pub fn zonesOf(c: *const Column, gpa: Allocator, size: usize) Allocator.Error!?[]Zone {
+        const home = c.home orelse return null;
+        const same = switch (c.values) {
+            inline else => |items, tag| std.meta.activeTag(home.values) == tag and items.ptr == @field(home.values, @tagName(tag)).ptr and items.len == @field(home.values, @tagName(tag)).len,
+        };
+        if (!same) return null;
+        const count = std.math.divCeil(usize, c.values.len(), size) catch unreachable;
+        if (home.zones.len != count) {
+            const zones = try gpa.alloc(Zone, count);
+            @memset(zones, .{});
+            gpa.free(home.zones);
+            home.zones = zones;
+        }
+        return home.zones;
+    }
+
+    /// The values are others now.
+    pub fn dropZones(c: *Column, gpa: Allocator) void {
+        gpa.free(c.zones);
+        c.zones = &.{};
+    }
+
     pub fn forget(c: *Column, gpa: Allocator) void {
         if (c.equal == .codes) gpa.free(c.equal.codes);
         c.equal = .unknown;
@@ -327,6 +363,7 @@ pub const Column = struct {
         if (c.texts) |t| gpa.free(t);
         c.heap.deinit(gpa);
         c.forget(gpa);
+        c.dropZones(gpa);
         c.values.free(gpa);
         c.saved.deinit(gpa);
         gpa.free(c.name);
@@ -495,6 +532,7 @@ pub fn change(gpa: Allocator, t: *Table, targets: []const usize, from: *const Ta
         to.valid = c.valid;
         to.values.free(gpa);
         to.values = c.values;
+        to.dropZones(gpa);
         to.min = c.min;
         to.max = c.max;
         if (places) |ids| for (ids[0..from.rows]) |id| to.saved.touch(id);
@@ -556,6 +594,7 @@ pub fn remove(gpa: Allocator, t: *Table, ids: []const u32) Allocator.Error!void 
         to.valid = c.valid;
         to.values.free(gpa);
         to.values = c.values;
+        to.dropZones(gpa);
         to.min = c.min;
         to.max = c.max;
     }

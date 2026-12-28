@@ -9,6 +9,11 @@
 //! after the other. So if it is interrupted, the file still has all of the old or all of the new
 //! content. What is free is not written down: it is what the catalog does not use.
 //!
+//! A small change does not wait for the disk twice. Only one header is written, together with all
+//! that it leads to, and it has a list of these pieces with their checksums. If one of them did not
+//! get to the disk, the other header still leads to the content before. When the file is closed, the
+//! other header is written too.
+//!
 //! Whatever leads to a piece of the file also has its checksum. Even so, nothing here trusts what
 //! it reads, since a file can come from anywhere.
 const std = @import("std");
@@ -40,6 +45,8 @@ const text_bytes = 1 << 20;
 /// Less text than this stays as it is.
 const least_compressed = 4096;
 const max_rows = std.math.maxInt(u32) - 1;
+/// A change with more bytes than this waits until they are on the disk before it writes a header.
+const small_change = 1 << 20;
 
 /// The values of a group of rows.
 pub const Segment = struct {
@@ -123,12 +130,21 @@ const Extent = struct {
     }
 };
 
+/// Something that was written with a header, and that may not have got to the disk with it.
+const Piece = struct { block: u64, size: u64, hash: u64 };
+
 const Header = struct {
     generation: u64,
     block: u64,
     size: u64,
     hash: u64,
     version: u32 = version,
+    pieces: Pieces = .{},
+
+    const Pieces = struct {
+        items: [(block_size - 8 - 64) / 24]Piece = undefined,
+        count: usize = 0,
+    };
 
     fn write(h: Header, to: *[block_size]u8) void {
         @memset(to, 0);
@@ -137,6 +153,12 @@ const Header = struct {
         std.mem.writeInt(u32, to[12..16], block_size, .little);
         inline for (.{ h.generation, h.block, h.size, h.hash }, 0..) |v, i| std.mem.writeInt(u64, to[16 + i * 8 ..][0..8], v, .little);
         std.mem.writeInt(u64, to[48..56], std.hash.Wyhash.hash(0, to[0..48]), .little);
+        if (h.pieces.count == 0) return;
+        std.mem.writeInt(u64, to[56..64], h.pieces.count, .little);
+        for (h.pieces.items[0..h.pieces.count], 0..) |p, i| {
+            inline for (.{ p.block, p.size, p.hash }, 0..) |v, k| std.mem.writeInt(u64, to[64 + i * 24 + k * 8 ..][0..8], v, .little);
+        }
+        std.mem.writeInt(u64, to[block_size - 8 ..], std.hash.Wyhash.hash(h.generation, to[0 .. block_size - 8]), .little);
     }
 
     fn read(from: *const [block_size]u8) error{ Damaged, Version }!Header {
@@ -146,7 +168,15 @@ const Header = struct {
         if (own < oldest or own > version or std.mem.readInt(u32, from[12..16], .little) != block_size) return error.Version;
         var h: Header = undefined;
         h.version = own;
+        h.pieces = .{};
         inline for (.{ "generation", "block", "size", "hash" }, 0..) |name, i| @field(h, name) = std.mem.readInt(u64, from[16 + i * 8 ..][0..8], .little);
+        if (std.mem.allEqual(u8, from[56..], 0)) return h;
+        const count = std.mem.readInt(u64, from[56..64], .little);
+        if (count > h.pieces.items.len or std.mem.readInt(u64, from[block_size - 8 ..], .little) != std.hash.Wyhash.hash(h.generation, from[0 .. block_size - 8])) return error.Damaged;
+        h.pieces.count = @intCast(count);
+        for (h.pieces.items[0..h.pieces.count], 0..) |*p, i| {
+            inline for (.{ "block", "size", "hash" }, 0..) |name, k| @field(p, name) = std.mem.readInt(u64, from[64 + i * 24 + k * 8 ..][0..8], .little);
+        }
         return h;
     }
 };
@@ -171,6 +201,12 @@ pub const Store = struct {
     version: u32 = version,
     /// The parts of the types of its columns.
     types: std.heap.ArenaAllocator.State = .{},
+    /// Which header has the current content for sure, and whether the other one does not.
+    slot: usize = 0,
+    stale: bool = false,
+    /// What was written since the last header. Its count goes on if there is no more room.
+    fresh: Header.Pieces = .{},
+    fresh_bytes: u64 = 0,
     /// Set if nobody knows which content the file has now.
     broken: bool = false,
     /// For tests: writing fails after this many times.
@@ -199,23 +235,22 @@ pub const Store = struct {
             gpa.free(s.catalog);
         }
         const size = file.length(io) catch |e| return diag.fail("cannot read {s}: {s}", .{ path, @errorName(e) });
-        var newest: ?Header = null;
+        var headers: [2]?Header = @splat(null);
         var other_version = false;
         var blank = true;
-        for (0..2) |i| {
+        for (&headers, 0..) |*to, i| {
             var block: [block_size]u8 = undefined;
             const n = file.readPositionalAll(io, &block, i * block_size) catch |e| return diag.fail("cannot read {s}: {s}", .{ path, @errorName(e) });
             if (n < block_size) {
                 blank = blank and std.mem.allEqual(u8, block[0..n], 0);
                 continue;
             }
-            const h = Header.read(&block) catch |e| {
+            to.* = Header.read(&block) catch |e| {
                 blank = blank and std.mem.allEqual(u8, &block, 0);
                 other_version = other_version or e == error.Version;
                 continue;
             };
             blank = false;
-            if (newest == null or h.generation > newest.?.generation) newest = h;
         }
         // Also if the file was left while it was made.
         if (blank and size <= 3 * block_size and !read_only) {
@@ -225,23 +260,67 @@ pub const Store = struct {
             };
             return s;
         }
-        const h = newest orelse return if (other_version)
+        if (headers[0] == null and headers[1] == null) return if (other_version)
             diag.fail("{s} was written by another version of scaupdb, with a format that this one does not know", .{path})
         else
             diag.fail("{s} is not a scaupdb database, or its beginning is damaged", .{path});
+        // The newest one. If both are, that without a list, since all of it is on the disk.
+        s.slot = if (headers[0] == null) 1 else if (headers[1] == null) 0 else newest: {
+            const a, const b = .{ &headers[0].?, &headers[1].? };
+            if (a.generation != b.generation) break :newest @intFromBool(b.generation > a.generation);
+            break :newest @intFromBool(b.pieces.count < a.pieces.count);
+        };
+        const other = &headers[s.slot ^ 1];
+        s.stale = other.* == null or other.*.?.generation != headers[s.slot].?.generation;
+        if (!try s.take(&headers[s.slot].?, size)) {
+            // The change was interrupted, so it did not happen.
+            if (headers[s.slot].?.pieces.count == 0 or other.* == null or !s.stale) return s.damaged(diag);
+            s.slot ^= 1;
+            if (!try s.take(&headers[s.slot].?, size)) return s.damaged(diag);
+        }
+        if (!read_only and s.version == version and (s.stale or headers[s.slot].?.pieces.count > 0 and other.*.?.pieces.count > 0)) s.settle() catch |e| return diag.fail("cannot write {s}: {s}", .{ path, @errorName(e) });
+        return s;
+    }
+
+    /// Reads the catalog that a header leads to. Whether that and what came with it is all there.
+    fn take(s: *Store, h: *const Header, size: u64) Allocator.Error!bool {
         const blocks = size / block_size;
-        if (h.block < 2 or h.block > blocks or h.size > size - h.block * block_size) return s.damaged(diag);
+        if (h.block < 2 or h.block > blocks or h.size > size - h.block * block_size) return false;
+        const gpa = s.gpa;
+        const catalog = try gpa.alloc(u8, @intCast(h.size));
+        gpa.free(s.catalog);
+        s.catalog = catalog;
+        s.catalog_block = h.block;
         s.generation = h.generation;
         s.version = h.version;
-        s.catalog = try gpa.alloc(u8, @intCast(h.size));
-        s.catalog_block = h.block;
-        s.read(h.block * block_size, s.catalog) catch return s.damaged(diag);
-        if (hashOf(h.block, s.catalog) != h.hash) return s.damaged(diag);
-        return s;
+        s.read(h.block * block_size, catalog) catch return false;
+        if (hashOf(h.block, catalog) != h.hash) return false;
+        for (h.pieces.items[0..h.pieces.count]) |p| {
+            if (p.size > small_change or p.block > blocks or p.size > size - p.block * block_size) return false;
+            const bytes = try gpa.alloc(u8, @intCast(p.size));
+            defer gpa.free(bytes);
+            s.read(p.block * block_size, bytes) catch return false;
+            if (hashOf(p.block, bytes) != p.hash) return false;
+        }
+        return true;
+    }
+
+    /// Lets both headers lead to the current content, after a program was interrupted.
+    fn settle(s: *Store) !void {
+        try s.sync();
+        try s.writeHeader(s.slot ^ 1, s.generation, .{});
+        try s.sync();
+        s.slot ^= 1;
+        s.stale = false;
     }
 
     pub fn close(s: *Store) void {
         const gpa = s.gpa;
+        if (!s.read_only and !s.broken and s.version == version) {
+            // All that this header leads to is on the disk already, so nothing has to wait.
+            if (s.stale) s.writeHeader(s.slot ^ 1, s.generation, .{}) catch {};
+            s.shorten();
+        }
         s.file.close(s.io);
         gpa.free(s.catalog);
         gpa.free(s.free);
@@ -263,7 +342,8 @@ pub const Store = struct {
         s.end = 3;
         try s.write(2 * block_size, s.catalog);
         try s.sync();
-        try s.writeHeaders();
+        s.slot = 1;
+        try s.writeHeaders(false);
         // The name of the file has to last too. Not every system can do this, and some only for a
         // folder that was opened to be listed.
         const dir = std.Io.Dir.cwd().openDir(s.io, std.fs.path.dirname(s.path) orelse ".", .{ .iterate = true }) catch return;
@@ -272,16 +352,43 @@ pub const Store = struct {
         file.sync(s.io) catch {};
     }
 
-    /// Makes the new content count. The second header is there in case that the first one is lost.
-    fn writeHeaders(s: *Store) !void {
-        var block: [block_size]u8 align(8) = undefined;
-        const h: Header = .{ .generation = s.generation + 1, .block = s.catalog_block, .size = s.catalog.len, .hash = hashOf(s.catalog_block, s.catalog) };
-        h.write(&block);
-        for (0..2) |i| {
-            try s.write(i * block_size, &block);
-            try s.sync();
-        }
+    /// Makes the new content count. A small change writes one header, and waits once for the disk.
+    /// Otherwise all else has to be there already, and the second header is there in case that the
+    /// first one is lost.
+    fn writeHeaders(s: *Store, small: bool) !void {
+        const first = s.slot ^ 1;
+        try s.writeHeader(first, s.generation + 1, if (small) s.fresh else .{});
+        try s.sync();
+        s.slot = first;
+        s.stale = true;
         s.generation += 1;
+        if (small) return;
+        // The next change waits for this one too.
+        s.writeHeader(first ^ 1, s.generation, .{}) catch return;
+        s.stale = false;
+    }
+
+    fn writeHeader(s: *Store, slot: usize, generation: u64, pieces: Header.Pieces) !void {
+        var block: [block_size]u8 align(8) = undefined;
+        const h: Header = .{ .generation = generation, .block = s.catalog_block, .size = s.catalog.len, .hash = hashOf(s.catalog_block, s.catalog), .pieces = pieces };
+        h.write(&block);
+        try s.write(slot * block_size, &block);
+    }
+
+    /// Notes something that was written, for the header of a small change.
+    fn note(s: *Store, piece: Piece) void {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        if (s.fresh.count < s.fresh.items.len) s.fresh.items[s.fresh.count] = piece;
+        s.fresh.count += 1;
+        s.fresh_bytes += piece.size;
+    }
+
+    /// Gives the space behind the last block back, if it is known which one that is.
+    fn shorten(s: *Store) void {
+        if (s.end <= 2) return;
+        const size = s.file.length(s.io) catch return;
+        if (size > s.end * block_size) s.file.setLength(s.io, s.end * block_size) catch {};
     }
 
     fn write(s: *Store, offset: u64, bytes: []const u8) !void {
@@ -291,6 +398,12 @@ pub const Store = struct {
 
     fn sync(s: *Store) !void {
         if (builtin.is_test) try s.countWrite();
+        // Without the time of the last change, which costs more than the data here.
+        if (builtin.os.tag == .linux) while (true) switch (std.os.linux.errno(std.os.linux.fdatasync(s.file.handle))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.InputOutput,
+        };
         try s.file.sync(s.io);
     }
 
@@ -381,6 +494,8 @@ pub const Store = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var jobs: std.ArrayList(Saver.Job) = .empty;
+        s.fresh.count = 0;
+        s.fresh_bytes = 0;
         for (all) |*t| if (t.store == s) for (t.columns) |*c| {
             if (c.saved.from == null) try findChanges(gpa, arena, t, c, &jobs);
         };
@@ -395,16 +510,19 @@ pub const Store = struct {
 
         const bytes = try s.encode(all, definitions);
         const block = s.allocate(bytes.len);
+        // It is in the list too, which so always has something.
+        s.note(.{ .block = block, .size = bytes.len, .hash = hashOf(block, bytes) });
+        const small = s.fresh.count <= s.fresh.items.len and s.fresh_bytes <= small_change;
         {
             errdefer gpa.free(bytes);
             s.write(block * block_size, bytes) catch |e| return s.failed(diag, e);
-            s.sync() catch |e| return s.failed(diag, e);
+            if (!small) s.sync() catch |e| return s.failed(diag, e);
         }
         const old = s.catalog;
         const old_block = s.catalog_block;
         s.catalog = bytes;
         s.catalog_block = block;
-        s.writeHeaders() catch |e| {
+        s.writeHeaders(small) catch |e| {
             // One header can be there already, or not.
             s.broken = true;
             s.catalog = old;
@@ -419,8 +537,8 @@ pub const Store = struct {
             gpa.free(s.free);
             s.free = &.{};
         };
-        const size = s.file.length(s.io) catch return;
-        if (size > s.end * block_size) s.file.setLength(s.io, s.end * block_size) catch {};
+        // The next small change is faster in a file that stays as long as it is.
+        if (!small) s.shorten();
     }
 
     fn failed(s: *Store, diag: *Diagnostic, e: anyerror) Error {
@@ -749,7 +867,9 @@ const Saver = struct {
     fn put(w: *Saver, bytes: []const u8) !struct { u64, u64 } {
         const block = w.store.allocate(bytes.len);
         try w.store.write(block * block_size, bytes);
-        return .{ block, hashOf(block, bytes) };
+        const hash = hashOf(block, bytes);
+        w.store.note(.{ .block = block, .size = bytes.len, .hash = hash });
+        return .{ block, hash };
     }
 
     fn saveValues(w: *Saver, c: *Column, index: usize, rows: u32) !void {
@@ -1554,8 +1674,84 @@ test "a statement that is interrupted at any write has done all or nothing" {
             defer testing.allocator.free(wanted);
             try testing.expectEqualStrings(wanted, after);
         }
-        try testing.expect(writes > 6);
+        try testing.expect(writes > 2);
     }
+}
+
+test "a small change of which not everything got to the disk did not happen" {
+    const query = "SELECT * FROM t ORDER BY a; SHOW TABLES";
+    const changes = [_][]const u8{
+        "INSERT INTO t VALUES (3, 'three'), (4, NULL)",
+        "UPDATE t SET s = 'x' WHERE a = 1; DELETE FROM t WHERE a = 2",
+        "CREATE TABLE u (a BIGINT); INSERT INTO t SELECT range + 5, 'text' || range FROM range(3000)",
+        "BEGIN; CREATE VIEW v AS FROM t; INSERT INTO t VALUES (9, 'z'); DELETE FROM t WHERE a = 1; COMMIT",
+    };
+    const gpa = testing.allocator;
+    for (changes) |change| {
+        var p: Place = .{ .dir = testing.tmpDir(.{}) };
+        defer p.dir.cleanup();
+        gpa.free(try p.run(gpa, 1, "CREATE TABLE t (a BIGINT, s VARCHAR); INSERT INTO t VALUES (1, 'one'), (2, 'two')"));
+        var contents: std.ArrayList([]u8) = .empty;
+        var files: std.ArrayList([]u8) = .empty;
+        defer for ([_]*std.ArrayList([]u8){ &contents, &files }) |list| {
+            for (list.items) |x| gpa.free(x);
+            list.deinit(gpa);
+        };
+        {
+            var db: Database = .{ .gpa = gpa, .io = testing.io };
+            defer db.deinit();
+            try db.attach(p.path(), null, false);
+            try db.use("x");
+            var parts = std.mem.splitSequence(u8, change, "; ");
+            const whole = std.mem.startsWith(u8, change, "BEGIN");
+            var first = true;
+            while (first or (!whole and parts.peek() != null)) : (first = false) {
+                if (!first or whole) {
+                    var none: std.Io.Writer.Discarding = .init(&.{});
+                    if (first) try contents.append(gpa, try contentOf(&db, query));
+                    if (first) try files.append(gpa, try p.dir.dir.readFileAlloc(testing.io, "x.db", gpa, .unlimited));
+                    try runAll(&db, if (whole) change else parts.next().?, &none.writer);
+                }
+                try contents.append(gpa, try contentOf(&db, query));
+                try files.append(gpa, try p.dir.dir.readFileAlloc(testing.io, "x.db", gpa, .unlimited));
+            }
+        }
+        for (files.items[1..], files.items[0 .. files.items.len - 1], contents.items[1..], contents.items[0 .. contents.items.len - 1]) |new, old, wanted, before| {
+            const image = try gpa.dupe(u8, new);
+            defer gpa.free(image);
+            var lost: usize = 0;
+            for (0..blocksFor(new.len)) |i| {
+                const at = i * block_size;
+                const size = @min(block_size, new.len - at);
+                const there = @min(size, old.len -| at);
+                @memset(image[at..][0..size], 0);
+                @memcpy(image[at..][0..there], old[@min(at, old.len)..][0..there]);
+                defer @memcpy(image[at..][0..size], new[at..][0..size]);
+                if (std.mem.eql(u8, image, new)) continue;
+                lost += 1;
+                try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = image });
+                // Twice, since the first time puts things in order.
+                for (0..2) |_| {
+                    const got = try p.run(gpa, 1, query);
+                    defer gpa.free(got);
+                    try testing.expectEqualStrings(before, got);
+                }
+            }
+            try testing.expect(lost > 1);
+            // With everything, it did happen, also without closing the file.
+            try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = new });
+            const got = try p.run(gpa, 1, query);
+            defer gpa.free(got);
+            try testing.expectEqualStrings(wanted, got);
+        }
+    }
+}
+
+fn contentOf(db: *Database, query: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try runAll(db, query, &out.writer);
+    return out.toOwnedSlice();
 }
 
 const small_tables = "CREATE TABLE t AS SELECT range AS a, 'text ' || CAST(range AS VARCHAR) AS s, CASE WHEN range % 3 > 0 THEN DATE '2020-01-01' + CAST(range AS INTEGER) END AS d FROM range(50);" ++

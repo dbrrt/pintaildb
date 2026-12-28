@@ -1141,6 +1141,7 @@ pub fn append(gpa: Allocator, t: *Table, whole: Source, options: Options, bad: *
         c.valid = v;
         c.values.free(gpa);
         c.values = m.values;
+        c.dropZones(gpa);
         c.min = m.min;
         c.max = m.max;
     }
