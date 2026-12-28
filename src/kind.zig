@@ -73,7 +73,7 @@ fn bigFrom(arena: Allocator, v: Big, t: Type) Allocator.Error!?[]const u8 {
     return if (fitsBig(&v, t)) try putBig(arena, &v) else null;
 }
 
-fn doubleOf(arena: Allocator, v: *const Big) Allocator.Error!f64 {
+pub fn doubleOf(arena: Allocator, v: *const Big) Allocator.Error!f64 {
     const text = v.toString(arena, 10, .lower) catch return error.OutOfMemory;
     return std.fmt.parseFloat(f64, text) catch 0;
 }

@@ -10,6 +10,7 @@ const define = @import("define.zig");
 const output = @import("export.zig");
 const aggregation = @import("aggregate.zig");
 const nesting = @import("list.zig");
+const memory_ = @import("parts.zig");
 const Allocator = std.mem.Allocator;
 const Table = table.Table;
 const Engine = plan.Engine;
@@ -207,6 +208,8 @@ pub fn read(e: *Engine, what: sql.System) Error!*const Table {
             };
         },
         .duckdb_settings => {
+            const memory = try memory_.sizeText(arena, e.memory_limit);
+            for ([_][]const u8{ "max_memory", "memory_limit" }) |name| try rows.add(.{ name, memory, "How much of the columns of database files may be in memory at once", "VARCHAR", "GLOBAL" });
             try rows.add(.{ "schema", schemaNow(e), "The schema of names without one", "VARCHAR", "LOCAL" });
             try rows.add(.{ "search_path", schemaNow(e), "Where names without a schema are looked for", "VARCHAR", "LOCAL" });
             try rows.add(.{ "threads", e.pool.wanted, "The number of threads that a query uses", "BIGINT", "GLOBAL" });

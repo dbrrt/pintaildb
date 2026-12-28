@@ -522,6 +522,8 @@ SELECT TRY_CAST('2026-01-31 12:00:00 Asia/Tokyo' AS TIMESTAMPTZ) IS NOT NULL
 -- 250 generate_series and time_bucket of times with a zone
 SELECT generate_series(TIMESTAMPTZ '2024-01-01 00:00:00+00', TIMESTAMPTZ '2024-01-01 02:00:00+00', INTERVAL 1 HOUR)
 SELECT time_bucket(INTERVAL 1 MONTH, TIMESTAMPTZ '2024-01-15 00:00:00+00')
+SELECT count(*), min(x) = TIMESTAMPTZ '2024-03-30 23:00:00+00', max(x) = TIMESTAMPTZ '2024-04-01 22:00:00+00' FROM generate_series(TIMESTAMPTZ '2024-03-30 23:00:00+00', TIMESTAMPTZ '2024-04-01 22:00:00+00', INTERVAL 1 HOUR) t(x)
+SELECT count(*) FROM range(TIMESTAMPTZ '2024-03-30 23:00:00+00', TIMESTAMPTZ '2024-03-31 23:00:00+00', INTERVAL 1 HOUR)
 -- 251 Arrays of a fixed length
 SELECT [1, 2, 3]::INTEGER[3]
 -- # Lists
@@ -564,6 +566,8 @@ COPY (SELECT 1 AS a, 2 AS n) TO '{dir}/p' (FORMAT csv, PARTITION_BY (a)); COPY (
 -- 267 TPC-DS Q4 and Q21. Exit: both clearly won
 -- 268 Database file: one of 50 small commits. Exit: below DuckDB
 -- 269 Queries whose columns do not fit in memory. Exit: a scan and a group of such a table finish, with the same result as when they fit
+$ {bin} -c "ATTACH '{dir}/big.db' AS d; USE d; CREATE TABLE t AS SELECT range % 5 AS k, range AS n, 'x' || range AS x FROM range(400000)" && {bin} --database {dir}/big.db -c "SET memory_limit = '100KB'; SELECT count(*) AS c, sum(n) AS s FROM t WHERE x LIKE '%7'; SELECT k, count(*) AS c, avg(n) AS a FROM t GROUP BY k ORDER BY k LIMIT 2"
+c,s|40000,8000080000|k,c,a|0,80000,199997.5|1,80000,199998.5
 -- 270 A gate. Exit: all suites on a quiet machine, and the results in the README
 -- # Correlated subqueries
 -- 271 A correlated value with another comparison than =
@@ -767,6 +771,8 @@ SELECT max(x, 2), min(x, 2), arg_max(x, -x, 2), arg_min(x, -x, 2) FROM range(5) 
 -- 360 Approximate aggregates
 SELECT approx_count_distinct(x) > 0, approx_quantile(x, 0.5) BETWEEN 1 AND 3 FROM range(5) t(x)
 -- 361 Several quantiles, and WITHIN GROUP
+SELECT median(h), quantile_cont(h, 0.33), typeof(median(h)), median(d), quantile_cont(d, 0.33), quantile_cont(-d, [0.33, 0.5]) FROM (VALUES (1::HUGEINT, 1.11::DECIMAL(20,2)), (2, 2.22), (4, 3.33)) t(h, d)
+SELECT median(i), median(n)::VARCHAR FROM (VALUES (INTERVAL 1 DAY, TIMESTAMP_NS '2024-01-01 00:00:00.1'), (INTERVAL 2 DAY, TIMESTAMP_NS '2024-01-01 00:00:00.2')) t(i, n)
 SELECT quantile_cont(x, [0.25, 0.5]), quantile_disc(x, [0.25, 0.5]), percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM range(5) t(x)
 -- 362 histogram
 SELECT histogram(x % 2) FROM range(5) t(x)

@@ -98,6 +98,11 @@ pub const list = [_]Function{
     .{ .name = "histogram", .gives = .map, .needs = .any, .compares = 0, .run = histogram },
     .{ .name = "weighted_avg", .args = 2, .run = weighted },
     // What the names without the zero stand for if they get a list, or a number of values.
+    // The same for values of more than 64 bits.
+    .{ .name = "\x00median_double", .gives = .double, .needs = .any, .compares = 0, .run = middle },
+    .{ .name = "\x00median_own", .gives = .own, .needs = .any, .compares = 0, .run = middle },
+    .{ .name = "\x00quantile_cont_double", .gives = .double, .needs = .any, .compares = 0, .constant = .fraction, .run = middle },
+    .{ .name = "\x00quantile_cont_own", .gives = .own, .needs = .any, .compares = 0, .constant = .fraction, .run = middle },
     .{ .name = "\x00quantile_cont", .gives = .middles, .needs = .any, .compares = 0, .constant = .fractions, .run = eachQuantile(middle) },
     .{ .name = "\x00quantile_disc", .gives = .list, .needs = .any, .compares = 0, .constant = .fractions, .run = eachQuantile(quantile) },
     .{ .name = "\x00approx_quantile", .gives = .list, .needs = .any, .compares = 0, .constant = .fractions, .run = eachQuantile(nearest) },
@@ -290,6 +295,7 @@ fn between(values: []const f64, fraction: f64) f64 {
 
 fn middle(c: *Context, in: *const Input) Error!Value {
     const kind = in.args[0].type.kind;
+    if (kind == .varchar) if (liesBetween(in.args[0].type)) return middleOfBytes(c, in);
     if (kind == .varchar or kind == .boolean) return quantile(c, in);
     const values = try sortedValues(c, in);
     if (values.len == 0) return .null;
@@ -307,9 +313,31 @@ fn middle(c: *Context, in: *const Input) Error!Value {
     return .{ .int = @intCast(@as(i128, low) * unit + std.math.lossyCast(i64, step * @as(f64, @floatFromInt(unit)))) };
 }
 
-/// The median of how far the values are from the median.
+/// Whether there are values between two of this type, which are bytes.
+pub fn liesBetween(t: table.Type) bool {
+    return t.is(.wide) or t.is(.big) or t.is(.interval) or t.is(.nanos);
+}
+
+fn middleOfBytes(c: *Context, in: *const Input) Error!Value {
+    const values = try sortedValues(c, in);
+    if (values.len == 0) return .null;
+    const x = in.args[0];
+    const at = @as(f64, @floatFromInt(values.len - 1)) * if (in.descending) 1 - in.fraction else in.fraction;
+    const a = x.strings.?.items[@intCast(values[@intFromFloat(@floor(at))])];
+    const b = x.strings.?.items[@intCast(values[@intFromFloat(@ceil(at))])];
+    const rest = at - @floor(at);
+    if (boxed.middleOf(x.type) == null) {
+        const low, const high = if (x.type.is(.big)) .{ try kinds.doubleOf(c.arena, &try kinds.bigOf(c.arena, a)), try kinds.doubleOf(c.arena, &try kinds.bigOf(c.arena, b)) } else .{ boxed.doubleOf(boxed.wideOf(a), 0), boxed.doubleOf(boxed.wideOf(b), 0) };
+        return .{ .double = low + (high - low) * rest };
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try boxed.between(c.keep, &out, x.type, a, b, rest);
+    return .{ .text = out.items };
+}
+
 /// A quantile as a value of the same type.
 fn nearest(c: *Context, in: *const Input) Error!Value {
+    if (in.args[0].type.kind == .varchar) return quantile(c, in);
     const v = try middle(c, in);
     return switch (in.args[0].type.kind) {
         .bigint => if (v == .double) .{ .int = std.math.lossyCast(i64, @round(v.double)) } else v,
@@ -436,6 +464,7 @@ fn weighted(c: *Context, in: *const Input) Error!Value {
     return if (any) .{ .double = total / weights } else .null;
 }
 
+/// The median of how far the values are from the median.
 fn mad(c: *Context, in: *const Input) Error!Value {
     const values = try sortedValues(c, in);
     if (values.len == 0) return .null;

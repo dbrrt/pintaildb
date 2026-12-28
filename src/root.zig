@@ -15,6 +15,8 @@ const change = @import("change.zig");
 const files = @import("files.zig");
 const output = @import("export.zig");
 const explaining = @import("explain.zig");
+const parts = @import("parts.zig");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 pub const Diagnostic = sql.Diagnostic;
@@ -45,6 +47,9 @@ pub const Database = struct {
     io: std.Io,
     /// Threads for a statement. May change between statements.
     threads: usize = 1,
+    /// How many bytes the columns of database files may take before queries read them in parts. 0
+    /// for no limit, and null for most of the memory of the computer.
+    memory_limit: ?u64 = null,
     pool: ?*Pool = null,
     /// Memory of queries that is used again.
     recycler: Recycler = .{ .backing = undefined },
@@ -609,6 +614,10 @@ pub const Database = struct {
                 return .{ .table = try e.describe(t.columns) };
             },
             .set_threads => |n| db.threads = n,
+            .set_memory => |given| db.memory_limit = if (given) |text| (parts.parseSize(text, memoryOfComputer()) catch |e| return switch (e) {
+                error.NoNumber => db.diag.fail("the memory must have a number, such as 1GB", .{}),
+                error.NoUnit => db.diag.fail("the memory needs a unit: KB, MB, GB, TB, KiB, MiB, GiB, TiB or %", .{}),
+            }) orelse 0 else null,
             .set_zone => |name| db.zones.session = try db.zones.find(db.allocator(), db.io, name) orelse return db.diag.fail("the time zone {s} is not known", .{name}),
             .select => |q| {
                 var e = try db.engine(arena);
@@ -621,7 +630,15 @@ pub const Database = struct {
     pub fn engine(db: *Database, arena: Allocator) !plan.Engine {
         const pool = try db.workers();
         db.link();
-        return .{ .gpa = db.allocator(), .io = db.io, .files = &db.files, .arena = arena, .pool = pool, .diag = &db.diag, .catalog = db.catalog(), .definitions = &db.definitions, .zones = &db.zones, .profile = if (db.profile) db.io else null };
+        return .{ .gpa = db.allocator(), .io = db.io, .files = &db.files, .arena = arena, .pool = pool, .diag = &db.diag, .catalog = db.catalog(), .definitions = &db.definitions, .zones = &db.zones, .memory_limit = db.memory_limit orelse memoryOfComputer() / 5 * 4, .profile = if (db.profile) db.io else null };
+    }
+
+    /// 0 if nobody knows.
+    fn memoryOfComputer() u64 {
+        return switch (builtin.os.tag) {
+            .linux, .macos, .windows => std.process.totalSystemMemory() catch 0,
+            else => 0,
+        };
     }
 
     fn catalog(db: *const Database) table.Catalog {
@@ -1844,6 +1861,7 @@ test {
     _ = @import("json.zig");
     _ = @import("shape.zig");
     _ = @import("system.zig");
+    _ = @import("parts.zig");
     _ = files;
     _ = output;
     _ = @import("unicode.zig");

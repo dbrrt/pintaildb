@@ -308,7 +308,7 @@ pub fn read(e: *Engine, item: *const sql.From, where: ?*const Expr) Error!*const
     return e.viewOf(&e.files.items[e.files.items.len - 1].table);
 }
 
-fn emptyTable(gpa: Allocator, names: []const []const u8, types: []const Type) Allocator.Error!Table {
+pub fn emptyTable(gpa: Allocator, names: []const []const u8, types: []const Type) Allocator.Error!Table {
     const columns = try gpa.alloc(table.Column, names.len);
     errdefer gpa.free(columns);
     var done: usize = 0;
@@ -895,7 +895,7 @@ const Groups = struct {
 /// The part of a stored table, as `viewOf` gives it, outside of which a condition is never true.
 pub fn narrow(e: *Engine, view: *const table.Table, alias: []const u8, where: *const Expr) Error!*const table.Table {
     const size = storage.group_rows;
-    if (view.rows <= size) return view;
+    if (view.rows <= size or e.window != null) return view;
     // What a query has made knows nothing of its groups.
     for (view.columns) |c| {
         if (c.saved.segments.items.len > 0) break;
@@ -905,7 +905,11 @@ pub fn narrow(e: *Engine, view: *const table.Table, alias: []const u8, where: *c
     try leaveOut(e, &groups, alias, where);
     if (groups.end - groups.first == all) return view;
     const first = groups.first * size;
-    const rows = @min(groups.end * size, view.rows) -| first;
+    return partOf(e, view, first, @min(groups.end * size, view.rows) -| first);
+}
+
+/// Some rows of a view, from the beginning of a group on.
+pub fn partOf(e: *Engine, view: *const table.Table, first: usize, rows: usize) Error!*const table.Table {
     const part = try e.arena.create(table.Table);
     part.* = view.*;
     part.rows = rows;

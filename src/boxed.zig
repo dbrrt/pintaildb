@@ -193,6 +193,32 @@ pub fn make(months: i128, days: i128, micros: i128) ?Interval {
     };
 }
 
+/// The type of what lies between two values of a type with bytes. Null for a double.
+pub fn middleOf(t: Type) ?Type {
+    return if (t.is(.big) or (t.is(.wide) and t.precision > 38)) null else t;
+}
+
+/// What lies at a part of the way between two wide decimals, intervals, or times in nanoseconds.
+pub fn between(gpa: Allocator, out: *std.ArrayList(u8), t: Type, a: []const u8, b: []const u8, rest: f64) Allocator.Error!void {
+    const way = struct {
+        fn f(low: i128, high: i128, part: f64) i128 {
+            const all = std.math.sub(i128, high, low) catch return low;
+            return low + std.math.lossyCast(i128, @as(f64, @floatFromInt(all)) * part);
+        }
+    }.f;
+    if (rest == 0) return out.appendSlice(gpa, a);
+    if (t.is(.nanos)) return out.appendSlice(gpa, &kinds.putNanos(std.math.lossyCast(i64, way(kinds.nanosOf(a), kinds.nanosOf(b), rest))));
+    if (t.is(.wide)) return out.appendSlice(gpa, &putWide(way(wideOf(a), wideOf(b), rest)));
+    // What is left of a month is in days, and what is left of a day in microseconds.
+    const x = intervalOf(a);
+    const y = intervalOf(b);
+    const months = @as(f64, @floatFromInt(@as(i64, y.months) - x.months)) * rest;
+    const days = @as(f64, @floatFromInt(@as(i64, y.days) - x.days)) * rest + (months - @trunc(months)) * 30;
+    const micros = @as(f64, @floatFromInt(@as(i128, y.micros) - x.micros)) * rest + (days - @trunc(days)) * table.day_micros;
+    const result = make(@as(i128, x.months) + std.math.lossyCast(i64, months), @as(i128, x.days) + std.math.lossyCast(i64, days), @as(i128, x.micros) + std.math.lossyCast(i64, @round(micros))) orelse x;
+    return out.appendSlice(gpa, &putInterval(result));
+}
+
 /// The type that has the values of both without a loss, or with the loss that DuckDB accepts too.
 pub fn common(arena: Allocator, x: Type, y: Type) Allocator.Error!?Type {
     if (x.same(y)) return x;

@@ -29,6 +29,7 @@ const regex = @import("regex.zig");
 const files = @import("files.zig");
 const define = @import("define.zig");
 const system = @import("system.zig");
+const parts_ = @import("parts.zig");
 const Error = sql.Error;
 const Expr = sql.Expr;
 const Node = vector.Node;
@@ -85,6 +86,10 @@ pub const Engine = struct {
     shared: std.ArrayList(Shared) = .empty,
     /// What a subquery that is read at the moment can see around it.
     outer: ?*Outer = null,
+    /// How many bytes the columns of database files may take. 0 if that does not matter.
+    memory_limit: u64 = 0,
+    /// Set while a query sees only some rows of a table.
+    window: ?parts_.Window = null,
     /// Where the times go instead of stderr.
     notes: ?*std.ArrayList([]const u8) = null,
 
@@ -340,7 +345,13 @@ pub const Engine = struct {
 
     /// Times with an interval between them.
     fn timeSeries(e: *Engine, x: @FieldType(sql.From, "series"), b: *Block, start_node: NodeIndex, end_node: NodeIndex) Error!*const Table {
-        if (b.at(start_node).type.isZoned() or b.at(end_node).type.isZoned()) return e.diag.failAt(x.name, "{s} of times with a zone is not supported yet", .{x.name});
+        if (b.at(start_node).type.isZoned() or b.at(end_node).type.isZoned()) {
+            // The clocks there can change in between, which the function for lists knows.
+            const list = try e.node_(.{ .call = .{ .name = if (x.last) "generate_series" else "range", .args = try e.arena.dupe(*const Expr, &.{ x.start, x.end, x.step }) } });
+            const rows = try e.node_(.{ .call = .{ .name = "unnest", .args = try e.arena.dupe(*const Expr, &.{list}) } });
+            const q: sql.Select = .{ .items = try e.arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = rows, .name = x.name, .named = true } }}) };
+            return e.query(&q, null, null);
+        }
         const from = b.constantOf(try b.castTo(start_node, .{ .kind = .timestamp }, true));
         const to = b.constantOf(try b.castTo(end_node, .{ .kind = .timestamp }, true));
         if (from == null or to == null) return e.diag.failAt(x.name, "{s} needs constant times", .{x.name});
@@ -535,7 +546,7 @@ pub const Engine = struct {
         return e.node_(.{ .aggregate = .{ .func = .other, .arg = null, .more = more } });
     }
 
-    fn node_(e: *Engine, x: Expr) Error!*const Expr {
+    pub fn node_(e: *Engine, x: Expr) Error!*const Expr {
         const node = try e.arena.create(Expr);
         node.* = x;
         return node;
@@ -729,8 +740,9 @@ pub const Engine = struct {
     }
 
     /// `from` is what the FROM clause means, if somebody has worked that out already.
-    fn query(e: *Engine, q: *const sql.Select, names: ?*const Names, from: ?*const Block) Error!*const Table {
+    pub fn query(e: *Engine, q: *const sql.Select, names: ?*const Names, from: ?*const Block) Error!*const Table {
         const scope = try e.with(q, names);
+        if (from == null) if (try parts_.run(e, q, scope)) |t| return t;
         const b = from orelse try e.open(q, scope);
         return finish(e, b, q);
     }
@@ -1000,6 +1012,7 @@ pub const Engine = struct {
             c.type = try zoning.within(e.zone(), e.arena, c.type);
             if (base.saved.from != null or base.parquet != null) c.base = base else if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
         }
+        if (e.window) |w| if (w.table == t) return files.partOf(e, view, w.first, w.rows);
         return view;
     }
 
@@ -1014,7 +1027,7 @@ pub const Engine = struct {
     }
 
     /// Reads a column of a view from its file, unless that was done before.
-    fn fetch(e: *Engine, c: *table.Column, rows: usize) Error!void {
+    pub fn fetch(e: *Engine, c: *table.Column, rows: usize) Error!void {
         const base = c.base orelse return;
         if (c.window != null and rows == 0) {
             if (c.type.kind == .varchar) c.strings = &Block.no_strings;
@@ -1026,14 +1039,15 @@ pub const Engine = struct {
             if (c.window) |w| {
                 const count = (rows + storage.group_rows - 1) / storage.group_rows;
                 // Before this has read as much as the whole column, that is read, and stays.
-                if (c.type.kind != .varchar and base.saved.partly + count <= base.saved.segments.items.len) {
+                if (e.window != null or (c.type.kind != .varchar and base.saved.partly + count <= base.saved.segments.items.len)) {
                     const part = try store.loadPart(e.arena, base, w.first, rows, e.pool, e.diag);
-                    base.saved.partly += count;
+                    if (e.window == null) base.saved.partly += count;
                     e.note(since, "read {d} of {d} rows of the column {s} from {s}", .{ rows, w.all, base.name, store.path });
                     c.values = part.values;
                     c.valid = part.valid;
                     c.min = part.min;
                     c.max = part.max;
+                    if (part.texts) |all| c.strings = try newStrings(e.arena, all);
                     c.base = null;
                     return;
                 }
@@ -1058,7 +1072,7 @@ pub const Engine = struct {
 };
 
 /// Tables that WITH gives a name.
-const Names = struct {
+pub const Names = struct {
     name: []const u8,
     /// Null while the first part of a recursive query runs, which cannot read it yet.
     table: ?*const Table,
@@ -4014,6 +4028,7 @@ pub const Block = struct {
         if (args.len == 1 and is(name, "current_setting")) {
             const of = b.textOf(try b.value(args[0])) orelse return b.fail("current_setting needs a constant name", .{});
             if (is(of, "timezone")) return b.textNode(b.e.zone().name);
+            if (is(of, "memory_limit") or is(of, "max_memory")) return b.textNode(try parts_.sizeText(b.e.arena, b.e.memory_limit));
             if (is(of, "threads")) return b.constantNode(.{ .kind = .bigint }, @intCast(b.e.pool.wanted));
             if (is(of, "schema") or is(of, "search_path")) return b.textNode(system.schemaNow(b.e));
             return b.fail("the setting {s} is not supported", .{of});
@@ -4807,6 +4822,7 @@ pub const Block = struct {
         return switch (t.kind) {
             .bigint => .{ .kind = .double },
             .date => .{ .kind = .timestamp },
+            .varchar => if (boxed.isNumeric(t)) boxed.middleOf(t) orelse .{ .kind = .double } else t,
             else => t,
         };
     }
@@ -4814,15 +4830,23 @@ pub const Block = struct {
     fn otherAggregate(b: *Block, m: *const Expr.More) Error!*const Other {
         const arena = b.e.arena;
         var f = &aggregation.list[m.function];
-        if (f.needs == .whole and m.args.len == 1 and std.mem.startsWith(u8, f.name, "bit_")) {
-            const t = b.at(try b.value(m.args[0])).type;
-            if (t.is(.bits) or t.is(.wide)) f = &aggregation.list[aggregation.find(try std.fmt.allocPrint(arena, "bytes{s}", .{f.name[3..]})).?];
-        }
         // A list instead of one quantile.
         if (f.constant == .fraction) if (m.constant) |c| if (c.* == .call and std.ascii.eqlIgnoreCase(c.call.name, "list_value")) {
             const which = try std.fmt.allocPrint(arena, "\x00{s}", .{f.name});
             f = &aggregation.list[aggregation.find(which).?];
         };
+        const has_middle = f.gives == .middle and f.needs == .any and m.args.len == 1;
+        if (has_middle or (f.gives == .middles and m.args.len == 1)) {
+            const t = b.at(try b.value(m.args[0])).type;
+            const continuous = std.mem.endsWith(u8, f.name, "quantile_cont");
+            if (continuous and t.kind == .varchar and !t.isUnknown() and !aggregation.liesBetween(t)) return b.fail("quantile_cont does not take the type {s}; quantile_disc does", .{t.word()});
+            if (continuous and t.kind == .boolean) return b.fail("quantile_cont does not take the type boolean; quantile_disc does", .{});
+            if (has_middle and aggregation.liesBetween(t)) f = &aggregation.list[aggregation.find(try std.fmt.allocPrint(arena, "\x00{s}{s}", .{ f.name, if (middleOf(t).kind == .double) "_double" else "_own" })).?];
+        }
+        if (f.needs == .whole and m.args.len == 1 and std.mem.startsWith(u8, f.name, "bit_")) {
+            const t = b.at(try b.value(m.args[0])).type;
+            if (t.is(.bits) or t.is(.wide)) f = &aggregation.list[aggregation.find(try std.fmt.allocPrint(arena, "bytes{s}", .{f.name[3..]})).?];
+        }
         if (m.args.len < f.args and !(m.args.len == 0 and std.mem.eql(u8, f.name, "count"))) return b.fail("{s} needs a value for each row", .{f.name});
         const args = try arena.alloc(NodeIndex, m.args.len);
         for (args, m.args, 0..) |*to, e, i| {
@@ -8679,7 +8703,7 @@ fn itemOf(arena: Allocator, items: *std.ArrayList(Grouping.Item), item: Grouping
 
 /// Puts tables below each other, and may add a column with the number of the table. `columns` has for
 /// each column its values in every table, or null if all of them are NULL.
-fn stack(e: *Engine, parts: []const *const Table, columns: []const []const ?table.Column, numbered: bool) Error!*Table {
+pub fn stack(e: *Engine, parts: []const *const Table, columns: []const []const ?table.Column, numbered: bool) Error!*Table {
     const arena = e.arena;
     const result = try arena.create(Table);
     var rows: usize = 0;
@@ -8873,7 +8897,7 @@ fn inputOf(arena: Allocator, o: *const Other, t: *const Table, first: usize) All
     return input;
 }
 
-fn newStrings(arena: Allocator, items: []const []const u8) Allocator.Error!*const Strings {
+pub fn newStrings(arena: Allocator, items: []const []const u8) Allocator.Error!*const Strings {
     const equal = try arena.create(table.Equal);
     equal.* = .unknown;
     const strings = try arena.create(Strings);

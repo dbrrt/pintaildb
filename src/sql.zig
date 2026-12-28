@@ -487,6 +487,8 @@ pub const Statement = union(enum) {
     /// Without names, the columns are those of the table, in order.
     insert: Insert,
     set_threads: usize,
+    /// Null for what it was at the start.
+    set_memory: ?[]const u8,
     set_zone: []const u8,
     select: *const Select,
 };
@@ -1837,7 +1839,11 @@ pub const Parser = struct {
             if (!words) if (!try p.accept("=")) try p.expect("to");
             return .{ .set_zone = try p.string() };
         }
-        if (!try p.accept("threads")) return p.unexpected("THREADS, TIMEZONE or SCHEMA, the only settings that are supported");
+        if (try p.accept("memory_limit") or try p.accept("max_memory")) {
+            if (!try p.accept("=")) try p.expect("to");
+            return .{ .set_memory = if (p.token.tag == .number) try p.arena.dupe(u8, try std.fmt.allocPrint(p.arena, "{d}", .{try p.unsigned()})) else try p.string() };
+        }
+        if (!try p.accept("threads")) return p.unexpected("THREADS, MEMORY_LIMIT, TIMEZONE or SCHEMA, the only settings that are supported");
         if (!try p.accept("=")) try p.expect("to");
         const n = try p.unsigned();
         if (n == 0 or n > 1024) return p.diag.fail("the number of threads must be between 1 and 1024", .{});

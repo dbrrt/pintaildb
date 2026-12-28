@@ -42,6 +42,8 @@ pub const group_rows = 1 << 17;
 /// A segment of strings ends when it has this many strings, or bytes.
 const text_count = 1 << 16;
 const text_bytes = 1 << 20;
+/// With more strings than this, a column no longer notes that they all differ.
+const many_texts = if (builtin.is_test) 1 << 12 else 1 << 18;
 /// Less text than this stays as it is.
 const least_compressed = 4096;
 const max_rows = std.math.maxInt(u32) - 1;
@@ -693,23 +695,54 @@ pub const Store = struct {
         } else if (strings > std.math.maxInt(i32) or (rows > 0 and (c.min < 0 or c.max >= @max(strings, 1)))) return error.Damaged;
     }
 
-    /// Reads the values of some rows, which begin and end with a group. Not for strings.
-    pub fn loadPart(s: *Store, arena: Allocator, c: *const Column, first: usize, rows: usize, pool: *Pool, diag: *Diagnostic) Error!struct { values: table.Values, valid: ?[]u64, min: i64, max: i64 } {
+    /// Reads the values of some rows, which begin and end with a group. If they are strings, only
+    /// those near them are read, and the values are positions in `texts`.
+    pub fn loadPart(s: *Store, arena: Allocator, c: *const Column, first: usize, rows: usize, pool: *Pool, diag: *Diagnostic) Error!struct { values: table.Values, valid: ?[]u64, min: i64, max: i64, texts: ?[]const []const u8 = null } {
         const segments = c.saved.segments.items[first / group_rows ..][0..groupsOf(rows)];
         var min: i64 = std.math.maxInt(i64);
         var max: i64 = std.math.minInt(i64);
         var nulls = false;
-        const jobs = try arena.alloc(Loader.Job, segments.len);
-        for (jobs, segments, 0..) |*j, x, i| {
-            j.* = .{ .values = .{ .segment = x, .first = i * group_rows } };
+        var jobs: std.ArrayList(Loader.Job) = .empty;
+        for (segments, 0..) |x, i| {
+            try jobs.append(arena, .{ .values = .{ .segment = x, .first = i * group_rows } });
             min = @min(min, x.min);
             max = @max(max, x.max);
             nulls = nulls or x.nulls;
         }
         const values: table.Values = try .alloc(arena, rows, min, max);
         const valid: ?[]u64 = if (nulls) try arena.alloc(u64, table.bitWords(rows)) else null;
-        try s.runLoaders(arena, c, jobs, values, valid, pool, diag);
-        return .{ .values = values, .valid = valid, .min = min, .max = max };
+        if (c.type.kind != .varchar) {
+            try s.runLoaders(arena, c, jobs.items, values, valid, pool, diag);
+            return .{ .values = values, .valid = valid, .min = min, .max = max };
+        }
+        var start: usize = 0;
+        var at: usize = 0;
+        var near: std.ArrayList(TextSegment) = .empty;
+        for (c.saved.texts.items) |x| {
+            defer at += x.count;
+            if (at + x.count <= min or at > max) continue;
+            if (near.items.len == 0) start = at;
+            try near.append(arena, x);
+        }
+        var count: usize = 0;
+        for (near.items) |x| count += x.count;
+        const texts = try arena.alloc([]const u8, @max(count, 1));
+        texts[0] = "";
+        at = 0;
+        for (near.items) |x| {
+            try jobs.append(arena, .{ .texts = .{ .segment = x, .piece = try arena.alloc(u8, x.bytes), .to = texts[at..][0..x.count] } });
+            at += x.count;
+        }
+        try s.runLoaders(arena, c, jobs.items, values, valid, pool, diag);
+        // Without any strings, no row can have one.
+        if (count == 0) for (0..rows) |i| if (valid == null or table.getBit(valid.?, i))
+            return diag.fail("the database {s} is damaged: the column {s} has no strings", .{ s.path, c.name });
+        if (start > 0) switch (values) {
+            inline else => |items| for (items) |*v| {
+                v.* = @intCast(v.* - @as(i64, @intCast(start)));
+            },
+        };
+        return .{ .values = values, .valid = valid, .min = min - @as(i64, @intCast(start)), .max = max - @as(i64, @intCast(start)), .texts = texts };
     }
 
     fn runLoaders(s: *Store, arena: Allocator, c: *const Column, jobs: []const Loader.Job, values: table.Values, valid: ?[]u64, pool: *Pool, diag: *Diagnostic) Error!void {
@@ -765,7 +798,8 @@ pub const Store = struct {
         // Without any strings, no row can have one.
         if (c.type.kind == .varchar and count == 0) for (0..rows) |i| if (valid == null or table.getBit(valid.?, i))
             return diag.fail("the database {s} is damaged: the column {s} has no strings", .{ s.path, c.name });
-        if (c.type.kind == .varchar and !c.saved.plain) {
+        // Many are not worth a hash table: if a query needs to know which are equal, it finds out.
+        if (c.type.kind == .varchar and !c.saved.plain and count <= many_texts) {
             var dictionary: table.Dictionary = .empty;
             errdefer table.freeDictionary(&dictionary, gpa);
             try dictionary.ensureTotalCapacity(gpa, count);
@@ -1752,6 +1786,60 @@ fn contentOf(db: *Database, query: []const u8) ![]u8 {
     errdefer out.deinit();
     try runAll(db, query, &out.writer);
     return out.toOwnedSlice();
+}
+
+test "queries on a table in parts find the same" {
+    const gpa = testing.allocator;
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    gpa.free(try p.run(gpa, 3, large_tables));
+    const queries = [_][]const u8{
+        "SELECT * FROM t WHERE id % 40000 = 7",
+        "SELECT count(*), sum(id), count(s), min(s), max(f), avg(m), sum(x), min(d), avg(id), max(w), avg(small) FROM t",
+        "SELECT small, count(*) AS c, sum(m), avg(m), min(s) FROM t GROUP BY small HAVING count(*) > 5 ORDER BY c DESC, small LIMIT 9",
+        "SELECT id % 9000 AS k, count(b), max(s), avg(d - DATE '2000-01-01') FROM t GROUP BY k ORDER BY sum(id), k LIMIT 5",
+        "SELECT s, count(*) FROM t GROUP BY ALL ORDER BY s DESC NULLS LAST LIMIT 5",
+        "SELECT DISTINCT f, b FROM t ORDER BY ALL",
+        "SELECT f, count(DISTINCT small), median(id) FROM t WHERE b GROUP BY 1 ORDER BY 1",
+        "SELECT id AS z, s FROM t WHERE x > 100 ORDER BY small DESC, z LIMIT 4 OFFSET 2",
+        "SELECT id, f FROM t LIMIT 3 OFFSET 200000",
+        "SELECT sum(id), count(*) FROM t WHERE id < 0",
+        "SELECT count(*) FROM t WHERE s LIKE '%99'",
+        "SELECT sum(c) FROM (SELECT f, count(*) AS c FROM t GROUP BY f)",
+        "SELECT id, sum(small) OVER (ORDER BY id) AS r FROM t ORDER BY id DESC LIMIT 2",
+    };
+    for (queries) |query| {
+        var texts: [3][]u8 = undefined;
+        for (&texts, [_][]const u8{ "none", "1kb", "2mb" }) |*text, limit| {
+            const script = try std.fmt.allocPrint(gpa, "SET memory_limit = '{s}'; {s}", .{ limit, query });
+            defer gpa.free(script);
+            text.* = try p.run(gpa, 3, script);
+        }
+        defer for (texts) |text| gpa.free(text);
+        try testing.expectEqualStrings(texts[0], texts[1]);
+        try testing.expectEqualStrings(texts[0], texts[2]);
+    }
+    try p.expectScript("SET memory_limit = '1kb'; SELECT CAST(s AS INTEGER) FROM t", "a value cannot be cast to bigint, or does not fit in it");
+}
+
+test "running out of memory in a query in parts" {
+    const gpa = testing.allocator;
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    gpa.free(try p.run(gpa, 1, "CREATE TABLE t AS SELECT range AS i, 'text ' || range % 5000 AS s FROM range(140000)"));
+    for ([_][]const u8{
+        "SET memory_limit = '1kb'; SELECT s, avg(i), count(*) FROM t GROUP BY s ORDER BY s LIMIT 3",
+        "SET memory_limit = '1kb'; SELECT s, i FROM t WHERE i > 131000 ORDER BY i LIMIT 3",
+    }) |script| {
+        // Each of the first ones, and then some of the others.
+        var index: usize = 0;
+        while (true) : (index += 1 + index / 8) {
+            var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = index });
+            if (p.run(failing.allocator(), 1, script)) |got| gpa.free(got) else |e| try testing.expectEqual(error.OutOfMemory, e);
+            if (!failing.has_induced_failure) break;
+        }
+        try testing.expect(index > 30);
+    }
 }
 
 const small_tables = "CREATE TABLE t AS SELECT range AS a, 'text ' || CAST(range AS VARCHAR) AS s, CASE WHEN range % 3 > 0 THEN DATE '2020-01-01' + CAST(range AS INTEGER) END AS d FROM range(50);" ++
