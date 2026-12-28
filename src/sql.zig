@@ -150,7 +150,7 @@ pub const Write = struct {
     overwrite: bool = false,
     group_rows: usize = 122_880,
 
-    pub const Compression = enum { uncompressed, none, snappy, gzip, zstd, lz4, lz4_raw };
+    pub const Compression = enum { uncompressed, none, snappy, gzip, zstd, lz4, lz4_raw, brotli };
 };
 
 /// The rows that a window function sees.

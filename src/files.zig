@@ -7,6 +7,7 @@ const json = @import("json.zig");
 const plan = @import("plan.zig");
 const table = @import("table.zig");
 const storage = @import("store.zig");
+const boxed = @import("boxed.zig");
 const parquet = @import("parquet.zig");
 const arrow = @import("arrow.zig");
 const functions = @import("function.zig");
@@ -646,15 +647,17 @@ fn openParquet(e: *Engine, item: *const sql.From, paths: []const []const u8, ext
 
     const keep = files[0].arena.allocator();
     for (files, 0..) |f, i| {
-        for (f.columns) |leaf| {
-            const l = &f.leaves[leaf];
-            const at = schema.find(l.name) orelse {
-                if (i == 0 or wanted.by_name) try schema.add(arena, l.name, l.type);
+        for (f.columns) |*c| {
+            const own = c.node.type;
+            const at = schema.find(c.name) orelse {
+                if (i == 0 or wanted.by_name) try schema.add(arena, c.name, own);
                 continue;
             };
             const known = &schema.types.items[at];
             // The first file says what the types are, unless all count the same.
-            if (wanted.by_name and !known.same(l.type)) known.* = wider(known.*, l.type);
+            if (!wanted.by_name or known.same(own)) continue;
+            const both = if (known.isBoxed() or own.isBoxed()) try boxed.common(arena, known.*, own) else null;
+            known.* = both orelse wider(known.*, own);
         }
         if (!wanted.by_name) for (schema.names.items) |name| {
             _ = f.find(name) orelse return e.diag.fail("{s} has no column {s}, which {s} has. union_by_name = true gives NULL for it", .{ paths[i], name, paths[0] });
@@ -883,7 +886,7 @@ pub fn loadColumn(e: *Engine, c: *table.Column) Error!void {
             try table.append(e.gpa, &whole, try arrange(e, &.{ .name = "", .columns = &.{}, .rows = f.rows }, &names, &types, &.{}, 0));
             continue;
         };
-        var one = try emptyTable(e.gpa, &names, &.{f.leaves[i].type});
+        var one = try emptyTable(e.gpa, &names, &.{f.typeOf(i)});
         defer one.deinit(e.gpa);
         try f.load(&one.columns[0], i, e.pool, e.diag);
         one.rows = f.rows;

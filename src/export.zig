@@ -41,6 +41,10 @@ fn fitting(e: *plan.Engine, t: *const Table, format: sql.Format, back: bool) !*c
             continue;
         }
         if (!c.type.isBoxed()) continue;
+        if (format == .parquet) {
+            to.* = if (back and !staysInParquet(c.type)) .{ .kind = .varchar } else try inParquet(e.arena, c.type);
+            continue;
+        }
         switch (c.type.form) {
             .text, .blob => {},
             else => if (back) {
@@ -58,6 +62,37 @@ fn fitting(e: *plan.Engine, t: *const Table, format: sql.Format, back: bool) !*c
     return e.convert(t, types, names);
 }
 
+/// Whether a value comes back from a Parquet file as it was.
+fn staysInParquet(t: table.Type) bool {
+    if (t.isUnknown()) return false;
+    if (t.kind != .varchar) return true;
+    switch (t.form) {
+        .member, .interval => return false,
+        .wide => return t.precision <= 38,
+        .list, .record, .map => {},
+        else => return true,
+    }
+    const parts = t.parts orelse return false;
+    if (t.form == .record and parts.names.len == 0) return false;
+    for (parts.types) |x| if (!staysInParquet(x)) return false;
+    return true;
+}
+
+/// The type that a Parquet file has for another, as in DuckDB: ENUM is text, and HUGEINT is DOUBLE.
+fn inParquet(arena: Allocator, t: table.Type) Allocator.Error!table.Type {
+    if (t.is(.member)) return .{ .kind = .varchar };
+    if (t.is(.wide) and t.precision > 38) return .{ .kind = .double };
+    if (!t.is(.list) and !t.is(.record) and !t.is(.map)) return t;
+    const own = t.parts orelse return t;
+    const types = try arena.alloc(table.Type, own.types.len);
+    for (types, own.types) |*to, x| to.* = try inParquet(arena, x);
+    const parts = try arena.create(table.Parts);
+    parts.* = .{ .names = own.names, .types = types };
+    var result = t;
+    result.parts = parts;
+    return result;
+}
+
 fn hasMap(t: table.Type) bool {
     if (t.is(.map)) return true;
     const parts = t.parts orelse return false;
@@ -68,6 +103,10 @@ fn hasMap(t: table.Type) bool {
 fn toFile(db: *Database, t: *const Table, how: *const sql.Write, path: []const u8) !void {
     write.file(db.allocator(), db.io, try db.workers(), t, how, path) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.NegativeInterval => return db.diag.fail("cannot write {s}: Parquet files have no negative intervals. A cast to VARCHAR helps", .{path}),
+        error.NullInMapKey => return db.diag.fail("cannot write {s}: Parquet files have no maps with NULL as a key", .{path}),
+        error.ValueOutOfRange => return db.diag.fail("cannot write {s}: it has a value that is too large for the type that its column has in Parquet files", .{path}),
+        error.PageAbove2GB => return db.diag.fail("cannot write {s}: a column has more than 2 GB in one group. A smaller ROW_GROUP_SIZE helps", .{path}),
         else => return db.diag.fail("cannot write {s}: {s}", .{ path, @errorName(e) }),
     };
 }

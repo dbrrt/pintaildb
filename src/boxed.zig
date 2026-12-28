@@ -256,10 +256,13 @@ pub fn append(gpa: Allocator, out: *std.ArrayList(u8), t: Type, cell: Cell) Allo
                 std.debug.assert(bytes.len == n);
                 return out.appendSlice(gpa, bytes);
             }
-            for (bytes) |c| {
-                try out.append(gpa, c);
-                if (c == 0) try out.append(gpa, 255);
+            var rest = bytes;
+            while (std.mem.indexOfScalar(u8, rest, 0)) |zero| {
+                try out.appendSlice(gpa, rest[0 .. zero + 1]);
+                try out.append(gpa, 255);
+                rest = rest[zero + 1 ..];
             }
+            try out.appendSlice(gpa, rest);
             try out.appendSlice(gpa, &.{ 0, 1 });
         },
     }
