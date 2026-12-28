@@ -28,6 +28,7 @@ const json = @import("json.zig");
 const regex = @import("regex.zig");
 const files = @import("files.zig");
 const define = @import("define.zig");
+const system = @import("system.zig");
 const Error = sql.Error;
 const Expr = sql.Expr;
 const Node = vector.Node;
@@ -267,70 +268,6 @@ pub const Engine = struct {
         return e.lookup(name, null);
     }
 
-    fn system(e: *Engine, what: sql.System) Error!*const Table {
-        const arena = e.arena;
-        var rows: std.ArrayList([]const []const u8) = .empty;
-        const print = std.fmt.allocPrint;
-        // NULL is written as this, which no name can be.
-        const missing: []const u8 = "\x00";
-        const names: []const []const u8 = switch (what.what) {
-            .tables => &.{ "table_catalog", "table_schema", "table_name", "table_type" },
-            .columns => &.{ "table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type" },
-            .duckdb_tables => &.{ "database_name", "schema_name", "table_name", "temporary", "has_primary_key", "estimated_size", "column_count" },
-            .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
-            .views => &.{ "view_name", "sql" },
-            .glob => &.{"file"},
-            .parquet_schema, .parquet_metadata, .read_text, .read_blob, .sniff_csv => &.{},
-        };
-        if (what.what == .glob) {
-            const found = try files.matching(e, what.name);
-            const all = try arena.alloc([]const ?[]const u8, found.len);
-            for (all, found) |*to, path| to.* = try arena.dupe(?[]const u8, &.{path});
-            return e.optionalTexts(names, all);
-        }
-        if (what.file) |f| return if (what.what == .sniff_csv) files.sniff(e, f) else files.contents(e, f, what.what == .read_text);
-        if (what.what == .parquet_schema or what.what == .parquet_metadata) return files.describe(e, what.what == .parquet_schema, what.name);
-        const only = if (what.what == .table_info) e.catalog.find(what.name) orelse return e.diag.fail("there is no table {s}", .{what.name}) else null;
-        for (e.catalog.tables, 0..) |*t, i| {
-            if (only != null and only.? != i) continue;
-            const point = std.mem.indexOfScalar(u8, t.name, '.');
-            const database = if (t.temporary) "temp" else table.databaseName(t.store);
-            const schema = if (point) |x| t.name[0..x] else "main";
-            const name = if (point) |x| t.name[x + 1 ..] else t.name;
-            const primary: ?table.Rules.Key = for (t.rules.keys) |k| {
-                if (k.primary) break k;
-            } else null;
-            switch (what.what) {
-                .tables => try rows.append(arena, try arena.dupe([]const u8, &.{ database, schema, name, if (t.temporary) "LOCAL TEMPORARY" else "BASE TABLE" })),
-                .duckdb_tables => try rows.append(arena, try arena.dupe([]const u8, &.{ database, schema, name, if (t.temporary) "true" else "false", if (primary != null) "true" else "false", try print(arena, "{d}", .{t.rows}), try print(arena, "{d}", .{t.columns.len}) })),
-                .columns, .table_info => for (t.columns, 0..) |c, k| {
-                    const default = t.rules.defaultOf(c.name) orelse missing;
-                    const kind = try c.type.name(arena);
-                    const key = if (primary) |p| for (p.columns) |x| {
-                        if (std.ascii.eqlIgnoreCase(x, c.name)) break true;
-                    } else false else false;
-                    try rows.append(arena, if (what.what == .columns)
-                        try arena.dupe([]const u8, &.{ database, schema, name, c.name, try print(arena, "{d}", .{k + 1}), default, if (c.not_null) "NO" else "YES", kind })
-                    else
-                        try arena.dupe([]const u8, &.{ try print(arena, "{d}", .{k}), c.name, kind, if (c.not_null) "true" else "false", default, if (key) "true" else "false" }));
-                },
-                .views, .parquet_schema, .parquet_metadata, .read_text, .read_blob, .sniff_csv, .glob => {},
-            }
-        }
-        if (e.definitions) |d| for (d.list.items) |x| if (x.kind == .view) switch (what.what) {
-            .tables => try rows.append(arena, try arena.dupe([]const u8, &.{ if (x.temporary) "temp" else table.databaseName(x.store), if (x.schema().len > 0) x.schema() else "main", define.lastPart(x.name), "VIEW" })),
-            .views => try rows.append(arena, try arena.dupe([]const u8, &.{ x.name, x.text })),
-            else => {},
-        };
-        const optional = try arena.alloc([]const ?[]const u8, rows.items.len);
-        for (optional, rows.items) |*to, row| {
-            const own = try arena.alloc(?[]const u8, row.len);
-            for (own, row) |*x, text| x.* = if (text.ptr == missing.ptr) null else text;
-            to.* = own;
-        }
-        return e.optionalTexts(names, optional);
-    }
-
     /// Like `texts`, but some can be NULL.
     pub fn optionalTexts(e: *Engine, names: []const []const u8, rows: []const []const ?[]const u8) Error!*const Table {
         const arena = e.arena;
@@ -359,7 +296,8 @@ pub const Engine = struct {
             v.* = s.next orelse return e.diag.fail("the sequence {s} has no more values", .{name});
             s.last = v.*;
             const next = std.math.add(i64, v.*, s.step) catch null;
-            s.next = if (next) |n| (if (if (s.step > 0) n <= s.end else n >= s.end) n else null) else null;
+            const after: ?i64 = if (next) |n| (if (if (s.step > 0) n <= s.end else n >= s.end) n else null) else null;
+            s.next = after orelse if (s.cycle) s.low else null;
         }
     }
 
@@ -1906,7 +1844,7 @@ pub const Block = struct {
                 const t = try e.subquery(x.select, b.names);
                 _ = try b.addRelation(.{ .name = "", .table = if (x.what == .describe) try e.describe(t.columns) else try e.summarize(t), .kind = .inner });
             },
-            .system => |x| _ = try b.addRelation(.{ .name = "", .table = try e.system(x), .kind = .inner }),
+            .system => |x| _ = try b.addRelation(.{ .name = "", .table = try system.read(e, x), .kind = .inner }),
             .pivot => |x| _ = try b.addRelation(.{ .name = "", .table = try e.pivot(x, b.names), .kind = .inner }),
             .join => |j| {
                 const first = b.relations.items.len;
@@ -3639,7 +3577,7 @@ pub const Block = struct {
         const text: Type = .{ .kind = .varchar };
         const whole: Type = .{ .kind = .bigint };
         if (args.len == 0) {
-            for ([_][2][]const u8{ .{ "current_schema", "main" }, .{ "current_database", "memory" }, .{ "current_catalog", "memory" }, .{ "current_user", "duckdb" }, .{ "session_user", "duckdb" }, .{ "user", "duckdb" }, .{ "current_role", "duckdb" }, .{ "version", "scaupdb" } }) |x| if (is(name, x[0])) return try b.textNode(x[1]);
+            for ([_][2][]const u8{ .{ "current_schema", system.schemaNow(e) }, .{ "current_database", table.databaseName(e.catalog.current) }, .{ "current_catalog", table.databaseName(e.catalog.current) }, .{ "current_user", "duckdb" }, .{ "session_user", "duckdb" }, .{ "user", "duckdb" }, .{ "current_role", "duckdb" }, .{ "version", "scaupdb" } }) |x| if (is(name, x[0])) return try b.textNode(x[1]);
             if (is(name, "uuidv4")) return try b.runFunction(&functions.random_uuid, &.{ try b.randomNumbers(), try b.randomNumbers() });
             if (is(name, "uuidv7")) return try b.runFunction(&formats.uuid_7, &.{ try b.withType((try b.nowNamed("now")).?, whole), try b.randomNumbers(), try b.randomNumbers() });
             return null;
@@ -4076,6 +4014,7 @@ pub const Block = struct {
             const of = b.textOf(try b.value(args[0])) orelse return b.fail("current_setting needs a constant name", .{});
             if (is(of, "timezone")) return b.textNode(b.e.zone().name);
             if (is(of, "threads")) return b.constantNode(.{ .kind = .bigint }, @intCast(b.e.pool.wanted));
+            if (is(of, "schema") or is(of, "search_path")) return b.textNode(system.schemaNow(b.e));
             return b.fail("the setting {s} is not supported", .{of});
         }
         if ((args.len == 2 or args.len == 3) and is(name, "time_bucket")) {
@@ -9245,7 +9184,7 @@ fn isClustered(c: table.Column, rows: usize) bool {
 /// The name of columns that `*` leaves out.
 const hidden_name = "\x00row";
 
-const known_functions = names: {
+pub const known_functions = names: {
     var names: [functions.list.len + aggregation.list.len][]const u8 = undefined;
     for (functions.list, 0..) |f, i| names[i] = f.name;
     for (aggregation.list, functions.list.len..) |f, i| names[i] = f.name;

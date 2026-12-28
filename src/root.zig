@@ -59,6 +59,8 @@ pub const Database = struct {
     current: ?*Store = null,
     /// The databases that the statement has changed, and that must be written at its end.
     changed: std.ArrayList(*Store) = .empty,
+    /// The schema of names without one, in the current database. Nothing for main.
+    schema: []const u8 = "",
     /// Views, macros, sequences, variables and prepared statements.
     definitions: define.Definitions = .{},
     /// Types of columns that have parts, which live as long as the database.
@@ -194,6 +196,7 @@ pub const Database = struct {
             if (db.current == s) db.current = t.current;
             db.close(s);
         }
+        db.leaveSchema();
         t.deinit(gpa);
         db.transaction = null;
         db.changed.clearRetainingCapacity();
@@ -237,6 +240,7 @@ pub const Database = struct {
         if (db.transaction) |*t| t.deinit(db.allocator());
         db.definitions.deinit(db.allocator());
         db.changed.deinit(db.allocator());
+        db.allocator().free(db.schema);
         for (db.stores.items) |s| s.close();
         db.stores.deinit(db.allocator());
         db.types.deinit(db.allocator());
@@ -360,7 +364,33 @@ pub const Database = struct {
 
     /// Names without a database mean this one from now on.
     pub fn use(db: *Database, name: []const u8) !void {
-        db.current = try db.database(name) orelse return db.diag.fail("there is no database {s}", .{name});
+        const first = define.schemaOf(name);
+        const schema = if (first.len > 0) name[first.len + 1 ..] else name;
+        const is_main = std.ascii.eqlIgnoreCase(schema, "main");
+        var store = db.current;
+        if (first.len > 0) {
+            store = try db.database(first) orelse return db.diag.fail("there is no database {s}", .{first});
+        } else if (!is_main and db.definitions.at(.schema, store, name) == null) {
+            store = try db.database(name) orelse return db.diag.fail("there is no database or schema {s}", .{name});
+            return db.enter(store, "");
+        }
+        if (is_main) return db.enter(store, "");
+        const found = db.definitions.at(.schema, store, schema) orelse return db.diag.fail("there is no schema {s} in {s}", .{ schema, table.databaseName(store) });
+        return db.enter(store, found.name);
+    }
+
+    fn enter(db: *Database, store: ?*Store, schema: []const u8) !void {
+        const own = try db.allocator().dupe(u8, schema);
+        db.allocator().free(db.schema);
+        db.schema = own;
+        db.current = store;
+    }
+
+    /// Goes back to main if the current schema is gone.
+    fn leaveSchema(db: *Database) void {
+        if (db.schema.len == 0 or db.definitions.at(.schema, db.current, db.schema) != null) return;
+        db.allocator().free(db.schema);
+        db.schema = "";
     }
 
     /// The outer null means that there is none, and the inner one the database in memory.
@@ -373,9 +403,9 @@ pub const Database = struct {
     }
 
     /// The database for something new, and its name there.
-    pub fn target(db: *Database, name: []const u8) !struct { ?*Store, []const u8 } {
+    pub fn target(db: *Database, arena: Allocator, name: []const u8) !struct { ?*Store, []const u8 } {
         db.link();
-        const store, const rest = db.definitions.split(name) orelse {
+        const store, const rest = try db.definitions.split(arena, name) orelse {
             const first = define.schemaOf(name);
             if (try db.database(first) == null) return db.diag.fail("there is no database {s}", .{first});
             return db.diag.fail("there is no schema {s} in {s}", .{ define.schemaOf(name[first.len + 1 ..]), first });
@@ -419,7 +449,7 @@ pub const Database = struct {
     /// A statement without the end of its transaction.
     pub fn run(db: *Database, arena: Allocator, statement: sql.Statement) !?Result {
         switch (statement) {
-            .create_table => |c| if (try db.makeRoom(c.name, c.exists, c.temporary)) try db.createTable(arena, c.name, c.columns, c.rules, c.temporary),
+            .create_table => |c| if (try db.makeRoom(arena, c.name, c.exists, c.temporary)) try db.createTable(arena, c.name, c.columns, c.rules, c.temporary),
             .begin => try db.begin(),
             .commit => try db.commit(),
             .rollback => try db.rollback(),
@@ -463,7 +493,10 @@ pub const Database = struct {
             },
             .use => |name| try db.use(name),
             // Every statement writes all that it changes.
-            .checkpoint => {},
+            .checkpoint => |of| {
+                if (of.table) |name| if (db.position(name) == null) return db.noTable(name);
+                if (of.database) |name| _ = try db.database(name) orelse return db.diag.fail("there is no database {s}", .{name});
+            },
             .show_databases => {
                 var e = try db.engine(arena);
                 const rows = try arena.alloc([]const []const u8, db.stores.items.len + 1);
@@ -513,13 +546,13 @@ pub const Database = struct {
                 }, "", c.read.skip);
             },
             .create_table_as => |c| {
-                if (c.exists == .keep and db.position(c.name) != null) return null;
+                if (c.exists == .keep and try db.placeOf(arena, c.name, c.temporary) != null) return null;
                 var e = try db.engine(arena);
                 const result = try e.select(c.select);
                 const defs = try arena.alloc(sql.ColumnDef, result.columns.len);
                 for (defs, result.columns) |*to, from| to.* = .{ .name = from.name, .type = from.declaredType(), .not_null = false };
                 // The query may have read the table that is replaced, so that one goes last.
-                const before = db.position(c.name);
+                const before = try db.placeOf(arena, c.name, c.temporary);
                 if (before != null and c.exists != .replace) return db.diag.fail("the table {s} exists already", .{c.name});
                 if (before) |at| try db.checkFree(at, null);
                 if (c.columns.len > defs.len) return db.diag.fail("there are more names than columns", .{});
@@ -592,14 +625,14 @@ pub const Database = struct {
     }
 
     fn catalog(db: *const Database) table.Catalog {
-        return .{ .tables = db.tables.items, .current = db.current };
+        return .{ .tables = db.tables.items, .current = db.current, .schema = db.schema };
     }
 
     fn makeDefinition(db: *Database, arena: Allocator, given: define.Definition, exists: sql.IfExists) !void {
         db.link();
         var d = given;
         d.fresh = true;
-        if (d.kind != .prepared and !d.temporary) d.store, d.name = try db.target(d.name);
+        if (d.kind == .schema and define.schemaOf(d.name).len == 0) d.store = db.current else if (d.kind != .prepared and !d.temporary) d.store, d.name = try db.target(arena, d.name);
         if (d.kind == .schema) {
             if (std.mem.indexOfScalar(u8, d.name, '.') != null) return db.diag.fail("a schema cannot be in another one", .{});
             for ([_][]const u8{ "main", "memory", "temp", "information_schema" }) |name| if (std.ascii.eqlIgnoreCase(name, d.name)) return db.diag.fail("the schema {s} exists already", .{d.name});
@@ -728,14 +761,21 @@ pub const Database = struct {
             }
         }
         db.definitions.remove(db.allocator(), kind, store, own);
+        db.leaveSchema();
     }
 
-    /// The tables and views of the current database.
+    /// The tables and views that can be named without a schema.
     pub fn tableNames(db: *const Database, arena: Allocator) Allocator.Error![]const []const u8 {
         var names: std.ArrayList([]const u8) = .empty;
-        for (db.tables.items) |t| if (t.store == db.current or t.temporary) try names.append(arena, t.name);
-        for (db.definitions.list.items) |d| if (d.kind == .view and (d.store == db.current or d.temporary)) try names.append(arena, d.name);
+        for (db.tables.items) |t| if (db.isNear(t.store, t.temporary, t.name)) try names.append(arena, define.lastPart(t.name));
+        for (db.definitions.list.items) |d| if (d.kind == .view and db.isNear(d.store, d.temporary, d.name)) try names.append(arena, define.lastPart(d.name));
         return names.items;
+    }
+
+    fn isNear(db: *const Database, store: ?*const Store, temporary: bool, name: []const u8) bool {
+        if (temporary) return true;
+        const schema = define.schemaOf(name);
+        return store == db.current and (schema.len == 0 or std.ascii.eqlIgnoreCase(schema, db.schema));
     }
 
     /// Statements that make the current database again, without its rows.
@@ -813,11 +853,18 @@ pub const Database = struct {
         for (0..rows) |i| if (!table.getBit(v, i)) return db.diag.fail("{s} must not be NULL", .{name});
     }
 
+    /// The table that a new one with this name would replace.
+    fn placeOf(db: *Database, arena: Allocator, name: []const u8, temporary: bool) !?usize {
+        if (temporary) return db.position(name);
+        const store, const own = try db.target(arena, name);
+        return db.tableAt(store, own);
+    }
+
     /// Whether a new table should be created. Drops the one that it replaces.
-    fn makeRoom(db: *Database, name: []const u8, exists: sql.IfExists, temporary: bool) !bool {
-        const store, const own = if (temporary) .{ null, name } else try db.target(name);
+    fn makeRoom(db: *Database, arena: Allocator, name: []const u8, exists: sql.IfExists, temporary: bool) !bool {
+        const store, const own = if (temporary) .{ null, name } else try db.target(arena, name);
         if (db.definitions.at(.view, store, own) != null) return db.diag.fail("there is a view {s} already", .{own});
-        const at = (if (temporary) db.position(name) else db.tableAt(store, own)) orelse return true;
+        const at = try db.placeOf(arena, name, temporary) orelse return true;
         switch (exists) {
             .fail => return db.diag.fail("the table {s} exists already", .{name}),
             .keep => return false,
@@ -835,7 +882,7 @@ pub const Database = struct {
         var rules = given_rules;
         for (defs, 0..) |a, i| for (defs[0..i]) |b| if (std.ascii.eqlIgnoreCase(a.name, b.name))
             return db.diag.fail("the column {s} is there twice", .{a.name});
-        const store, const name = if (temporary) .{ null, full_name } else try db.target(full_name);
+        const store, const name = if (temporary) .{ null, full_name } else try db.target(arena, full_name);
         if (db.definitions.at(.view, store, name) != null) return db.diag.fail("there is a view {s} already", .{name});
         rules.generated = try change.settleGenerated(db, arena, name, store, defs, rules.generated);
         rules.foreign = try change.settleForeign(db, arena, name, store, temporary, defs, rules);
@@ -1454,6 +1501,35 @@ test "views, macros, sequences and prepared statements" {
     }) |c| try expectScript(c[0], c[1]);
 }
 
+test "macros with several forms, sequences that start again, and USE of a schema" {
+    const start = "CREATE MACRO f(a) AS a + 1, (a, b, c := 1) AS a * b * c; CREATE SEQUENCE q MAXVALUE 2 CYCLE; CREATE SCHEMA s; CREATE TABLE k AS SELECT 7 AS x; USE s; ";
+    inline for (.{
+        .{ "SELECT f(1) AS a, f(2, 3) AS b, f(2, 3, 4) AS c", "a,b,c\n2,6,24\n" },
+        .{ "SELECT f(1, 2, 3, 4)", "no form of the macro f takes these values" },
+        .{ "CREATE MACRO g(a) AS a, (b) AS b", "two forms of the macro g have 1 parameters" },
+        .{ "CREATE MACRO g(a) AS a, (a, b := 1) AS b; SELECT g(1)", "several forms of the macro s.g take these values" },
+        .{ "SELECT nextval('q') AS a FROM range(3)", "a\n1\n2\n1\n" },
+        .{ "SELECT current_schema() AS s, x FROM k", "s,x\ns,7\n" },
+        .{ "CREATE TABLE k AS SELECT 1 AS x; SELECT k.x, m.x AS y FROM k, main.k AS m", "x,y\n1,7\n" },
+        .{ "CREATE VIEW v AS SELECT x + 1 AS y FROM k; USE main; SELECT * FROM s.v", "y\n8\n" },
+        .{ "CREATE TABLE j (i INTEGER); SHOW TABLES", "name\nk\nj\n" },
+        .{ "CREATE TABLE j (i INTEGER); USE main; SHOW TABLES", "name\nk\n" },
+        .{ "DROP SCHEMA s; SELECT current_schema() AS s", "s\nmain\n" },
+        .{ "USE nothing", "there is no database or schema nothing" },
+        .{ "USE memory.nothing", "there is no schema nothing in memory" },
+        .{ "CREATE TEMP TABLE temp.j (i INTEGER); INSERT INTO temp.j VALUES (4); FROM temp.j", "i\n4\n" },
+        .{ "VACUUM nothing", "there is no table nothing" },
+        .{ "CHECKPOINT nothing", "there is no database nothing" },
+        .{ "CALL range(2)", "range\n0\n1\n" },
+        .{ "CREATE VIEW v AS FROM k; COMMENT ON VIEW v IS 'x'; SELECT schema_name, view_name, comment FROM duckdb_views()", "schema_name,view_name,comment\ns,v,x\n" },
+        .{ "SELECT value FROM duckdb_settings() WHERE name = 'schema'", "value\ns\n" },
+        .{ "SELECT function_type AS t, count(*) AS n, max(len(parameters)) AS p FROM duckdb_functions() WHERE NOT internal GROUP BY 1", "t,n,p\nmacro,2,3\n" },
+        .{ "SELECT DISTINCT function_type AS t FROM duckdb_functions() WHERE function_name IN ('sum', 'upper', 'rank') ORDER BY t", "t\naggregate\nscalar\nwindow\n" },
+        .{ "CREATE TABLE j (\"it's\" DECIMAL(9,3) CHECK (\"it's\" > 0)); SELECT constraint_column_names[1] AS c FROM duckdb_constraints()", "c\nit's\n" },
+        .{ "CREATE TABLE j (d DECIMAL(9,3)); SELECT numeric_precision AS p, numeric_scale AS s FROM duckdb_columns() WHERE table_name = 'j'", "p,s\n9,3\n" },
+    }) |c| try expectScript(start ++ c[0], c[1]);
+}
+
 test "damaged statements do not crash" {
     const statements = [_][]const u8{
         "MERGE INTO k USING (VALUES (1), (5)) z(a) ON k.i = z.a WHEN MATCHED AND j > 1 THEN DELETE WHEN NOT MATCHED THEN INSERT (i) VALUES (a)",
@@ -1465,6 +1541,8 @@ test "damaged statements do not crash" {
         "PREPARE f AS SELECT * FROM k WHERE i = $1 AND s < ? LIMIT $2",
         "CREATE SEQUENCE s START 5 INCREMENT BY -2 MINVALUE 1 MAXVALUE 9",
         "CREATE TABLE n (i INTEGER REFERENCES k(i), g AS (i * 2 + h), h INTEGER GENERATED ALWAYS AS (i) VIRTUAL, FOREIGN KEY (h) REFERENCES k)",
+        "CREATE MACRO g(a) AS a, (a, b := 2) AS a + b, (a, b, c) AS c; SELECT g(1), g(1, b := 3), g(1, 2, 3)",
+        "CREATE SEQUENCE s NO MINVALUE MAXVALUE 3 CYCLE; CREATE SCHEMA z; USE z; CREATE TABLE k AS SELECT nextval('s') AS i FROM main.k",
         "CREATE UNIQUE INDEX u ON k (i, s); COMMENT ON COLUMN k.i IS 'x'; DROP INDEX IF EXISTS u; ALTER TABLE k RENAME j TO i2",
         "WITH z AS (SELECT 1 AS i, 5 AS j) MERGE INTO k USING z USING (i) WHEN MATCHED THEN UPDATE BY NAME WHEN NOT MATCHED BY SOURCE THEN UPDATE SET (j, s) = (1, 'a') WHEN NOT MATCHED BY TARGET THEN INSERT BY NAME RETURNING merge_action, *",
     };
@@ -1508,13 +1586,14 @@ test "running out of memory leaves tables and transactions whole" {
             defer arena.deinit();
             const a = arena.allocator();
             var p = try db.parser(a, related ++
-                "BEGIN; CREATE INDEX x ON c (i); COMMENT ON TABLE c IS 'x'; ALTER TABLE c RENAME e TO f; DROP INDEX u; " ++
+                "BEGIN; CREATE SCHEMA z; USE z; CREATE MACRO g(a) AS a, (a, b := 2) AS a + b; CREATE VIEW w AS FROM c; COMMENT ON VIEW w IS 'x'; CREATE INDEX x ON c (i); COMMENT ON TABLE c IS 'x'; ALTER TABLE c RENAME e TO f; DROP INDEX u; " ++
                 "MERGE INTO p USING (SELECT 2 AS i, 'c' AS n) z USING (i) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET n = 'q' RETURNING *; UPDATE c SET i = 2");
             while (p.next() catch |e| return if (e == error.OutOfMemory) e else {}) |s| _ = db.execute(a, s) catch |e| if (e == error.OutOfMemory) return e else break;
             try db.rollback();
             try testing.expectEqual(1, db.tables.items[1].rules.keys.len);
             try testing.expectEqual(0, db.tables.items[1].rules.indexes.len);
             try testing.expectEqualStrings("e", db.tables.items[1].columns[2].name);
+            try testing.expectEqualStrings("", db.schema);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{});
@@ -1764,6 +1843,7 @@ test {
     _ = @import("parquet_write.zig");
     _ = @import("json.zig");
     _ = @import("shape.zig");
+    _ = @import("system.zig");
     _ = files;
     _ = output;
     _ = @import("unicode.zig");

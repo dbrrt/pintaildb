@@ -810,12 +810,20 @@ pub const Catalog = struct {
     tables: []Table,
     /// The database of names without one.
     current: ?*storage.Store = null,
+    /// The schema that is looked at before main, or nothing.
+    schema: []const u8 = "",
 
     /// `t` is in the current database, and `x.t` in the database x.
     pub fn find(c: Catalog, name: []const u8) ?usize {
+        if (c.schema.len > 0) for (c.tables, 0..) |t, i| {
+            const size = c.schema.len;
+            if (t.store != c.current or t.name.len != size + 1 + name.len or t.name[size] != '.') continue;
+            if (std.ascii.eqlIgnoreCase(t.name[0..size], c.schema) and std.ascii.eqlIgnoreCase(t.name[size + 1 ..], name)) return i;
+        };
         for (c.tables, 0..) |t, i| if (t.store == c.current and std.ascii.eqlIgnoreCase(t.name, name)) return i;
         for (c.tables, 0..) |t, i| if (t.temporary and std.ascii.eqlIgnoreCase(t.name, name)) return i;
         const point = std.mem.indexOfScalar(u8, name, '.') orelse return null;
+        if (std.ascii.eqlIgnoreCase(name[0..point], "temp")) for (c.tables, 0..) |t, i| if (t.temporary and std.ascii.eqlIgnoreCase(t.name, name[point + 1 ..])) return i;
         for (c.tables, 0..) |t, i| if (std.ascii.eqlIgnoreCase(databaseName(t.store), name[0..point]) and std.ascii.eqlIgnoreCase(t.name, name[point + 1 ..])) return i;
         return null;
     }

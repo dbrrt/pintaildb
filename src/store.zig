@@ -1036,7 +1036,7 @@ const ColumnProperty = enum(u8) { default = 1, generated = 2, comment = 3 };
 const TableProperty = enum(u8) { check = 1, primary_key = 2, unique = 3, foreign_key = 4, index = 5, unique_index = 6, generated_order = 7, comment = 8 };
 
 /// The same for views, macros and so on.
-const DefinitionProperty = enum(u8) { text = 1, names = 2, defaults = 3, sequence = 4 };
+const DefinitionProperty = enum(u8) { text = 1, names = 2, defaults = 3, sequence = 4, form = 5, comment = 6 };
 
 fn encodeColumnProperties(out: *Out, t: *const Table, column: []const u8) Allocator.Error!void {
     for ([_]ColumnProperty{ .default, .generated, .comment }, [_]?[]const u8{ t.rules.defaultOf(column), t.rules.generatedOf(column), t.rules.commentOf(column) }) |tag, given| if (given) |text| {
@@ -1104,8 +1104,20 @@ fn encodeDefinition(out: *Out, d: *const define.Definition) Allocator.Error!void
             try out.int(u8, @intFromBool(v != null));
             try out.int(i64, v orelse 0);
         }
-        try out.int(i64, d.step);
-        try out.int(i64, d.end);
+        for ([_]i64{ d.step, d.end, d.low, d.start }) |v| try out.int(i64, v);
+        try out.int(u8, @intFromBool(d.cycle));
+        out.end(at);
+    }
+    for (d.more) |form| {
+        const at = try out.begin(DefinitionProperty.form);
+        try out.texts(form.names);
+        try out.texts(form.defaults);
+        try out.text(form.text);
+        out.end(at);
+    }
+    if (d.comment.len > 0) {
+        const at = try out.begin(DefinitionProperty.comment);
+        try out.text(d.comment);
         out.end(at);
     }
     try out.int(u8, 0);
@@ -1208,6 +1220,7 @@ fn decodeDefinition(in: *In, arena: Allocator, s: *Store) error{ OutOfMemory, Da
     var d: define.Definition = .{ .kind = kind, .name = try in.text(), .store = s };
     if (d.name.len == 0) return error.Damaged;
     var has_values = false;
+    var more: std.ArrayList(define.Definition.Form) = .empty;
     while (try in.property(DefinitionProperty)) |given| {
         var p = given;
         switch (p.tag) {
@@ -1224,12 +1237,30 @@ fn decodeDefinition(in: *In, arena: Allocator, s: *Store) error{ OutOfMemory, Da
                 d.step = try p.content.int(i64);
                 d.end = try p.content.int(i64);
                 if (d.step == 0) return error.Damaged;
-                if (d.next) |n| if (if (d.step > 0) n > d.end else n < d.end) return error.Damaged;
+                const first = d.next orelse d.end;
+                d.low = if (d.step > 0) @min(1, first) else @max(-1, first);
+                d.start = first;
+                // The version before did not have these.
+                if (p.content.bytes.len > 0) {
+                    d.low = try p.content.int(i64);
+                    d.start = try p.content.int(i64);
+                    d.cycle = try p.content.flag();
+                }
+                if (d.next) |n| if (if (d.step > 0) n > d.end or n < d.low else n < d.end or n > d.low) return error.Damaged;
+                if (if (d.step > 0) d.low > d.end else d.low < d.end) return error.Damaged;
             },
+            .form => {
+                const form: define.Definition.Form = .{ .names = try p.content.texts(arena), .defaults = try p.content.texts(arena), .text = try p.content.text() };
+                if (form.names.len != form.defaults.len) return error.Damaged;
+                try more.append(arena, form);
+            },
+            .comment => d.comment = try p.content.text(),
         }
         if (p.content.bytes.len > 0) return error.Damaged;
     }
     if (has_values != (kind == .sequence)) return error.Damaged;
+    if (more.items.len > 0 and kind != .macro and kind != .table_macro) return error.Damaged;
+    d.more = more.items;
     // Each parameter has a default, which is nothing if there is none.
     if (d.defaults.len != if (kind == .macro or kind == .table_macro) d.names.len else 0) return error.Damaged;
     d.kept = .{ d.next, d.last };
@@ -1532,12 +1563,12 @@ const small_tables = "CREATE TABLE t AS SELECT range AS a, 'text ' || CAST(range
     "CREATE TABLE v (h HUGEINT, d DECIMAL(30,2), i INTERVAL, b BLOB, g UUID, f FLOAT, t TIME, n UINTEGER, m ENUM('x', 'y'), l INTEGER[], r STRUCT(p INTEGER, q VARCHAR));" ++
     "INSERT INTO v VALUES (1, 2.5, '1 day', 'ab', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 0.1, '10:00', 4000000000, 'y', '[1, 2]', '{''p'': 1, ''q'': z}'), (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);";
 const small_definitions = "CREATE TABLE w (i INTEGER PRIMARY KEY, j INTEGER DEFAULT f(3) CHECK (j <> 13), n INTEGER DEFAULT nextval('q'), UNIQUE (j, n), CHECK (n < i + 1000));";
-const before_definitions = "CREATE SEQUENCE q START 5 INCREMENT 2 MAXVALUE 900; CREATE SEQUENCE shop.q; CREATE MACRO f(a, b := 4) AS a * b; CREATE MACRO g(n) AS TABLE SELECT * FROM range(n) r(v); CREATE TYPE mood AS ENUM ('sad', 'ok');";
+const before_definitions = "CREATE SEQUENCE q START 5 INCREMENT 2 MAXVALUE 900; CREATE SEQUENCE shop.q; CREATE MACRO f(a, b := 4) AS a * b; CREATE MACRO g(n) AS TABLE SELECT * FROM range(n) r(v); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE MACRO h(a) AS a, (a, b) AS a - b; CREATE SEQUENCE c MAXVALUE 2 CYCLE;";
 const all_definitions = "CREATE SCHEMA shop;" ++ before_definitions ++ small_definitions ++ "CREATE TABLE shop.k (m mood DEFAULT 'ok', i INTEGER); CREATE VIEW o AS SELECT i, n FROM w; CREATE VIEW shop.o(a, b) AS FROM k;" ++
     "INSERT INTO w (i) VALUES (1), (2); INSERT INTO shop.k (i) VALUES (7);" ++
     "CREATE TABLE shop.p (i INTEGER PRIMARY KEY); CREATE TABLE shop.c (i INTEGER REFERENCES shop.p(i), g INTEGER AS (h + 1), h INTEGER AS (i * 2), e VARCHAR); INSERT INTO shop.p VALUES (1); INSERT INTO shop.c VALUES (1, 'x');" ++
-    "CREATE UNIQUE INDEX u ON shop.c (e); CREATE INDEX x ON shop.c (i, (i + 1)); COMMENT ON TABLE shop.c IS 'about c'; COMMENT ON COLUMN shop.c.e IS 'about e';";
-const definitions_query = "FROM w ORDER BY i; FROM o ORDER BY i; FROM shop.o; SELECT f(2), 'sad'::mood; FROM g(2); SELECT currval('q'); SHOW TABLES; FROM shop.c; SELECT * FROM information_schema.columns";
+    "CREATE UNIQUE INDEX u ON shop.c (e); CREATE INDEX x ON shop.c (i, (i + 1)); COMMENT ON TABLE shop.c IS 'about c'; COMMENT ON COLUMN shop.c.e IS 'about e'; COMMENT ON VIEW o IS 'about o';";
+const definitions_query = "SELECT h(1), h(1, b := 5); SELECT comment FROM duckdb_views(); FROM duckdb_sequences(); FROM duckdb_functions() WHERE NOT internal; FROM duckdb_constraints(); FROM duckdb_indexes(); FROM w ORDER BY i; FROM o ORDER BY i; FROM shop.o; SELECT f(2), 'sad'::mood; FROM g(2); SELECT currval('q'); SHOW TABLES; FROM shop.c; SELECT * FROM information_schema.columns";
 const definitions_change = "INSERT INTO w (i) VALUES (3) RETURNING *; SELECT currval('q'), nextval('shop.q'); INSERT INTO shop.c VALUES (NULL, 'y'); UPDATE shop.c SET i = NULL RETURNING *; DELETE FROM shop.p; ALTER TABLE shop.c RENAME e TO f";
 const small_query = "SELECT * FROM v; SELECT h + 1, d * 2, i + i, f * 2, t + INTERVAL 1 HOUR, m > 'x' FROM v; SELECT * FROM t; SELECT * FROM u; SELECT k, count(*), min(i), sum(m) FROM u GROUP BY k ORDER BY k; SELECT year(d), max(s) FROM t WHERE d > DATE '2020-01-05' GROUP BY ALL";
 
@@ -1560,6 +1591,8 @@ test "definitions and rules stay in the file" {
         .{ "FROM o ORDER BY i DESC LIMIT 1", "i,n\n3,11\n" },
         .{ "INSERT INTO shop.k (i) VALUES (8); FROM shop.o ORDER BY b", "a,b\nok,7\nok,8\n" },
         .{ "SELECT f(2) AS x, f(2, b := 1) AS y, 'sad'::mood AS z", "x,y,z\n8,2,sad\n" },
+        .{ "SELECT h(4) AS a, h(4, 1) AS b, nextval('c') AS c, nextval('c') AS d, nextval('c') AS e", "a,b,c,d,e\n4,3,1,2,1\n" },
+        .{ "SELECT nextval('c') AS c, (SELECT max(comment) FROM duckdb_views()) AS o", "c,o\n2,about o\n" },
         .{ "FROM shop.c", "i,g,h,e\n1,3,2,x\n" },
         .{ "INSERT INTO shop.c VALUES (2, 'y')", "a row of shop.c refers to a i that is not in shop.p" },
         .{ "INSERT INTO shop.c VALUES (1, 'x')", "two rows of shop.c would have the same e" },

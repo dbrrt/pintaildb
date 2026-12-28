@@ -204,10 +204,13 @@ const Extra = struct {
     type: Type,
     /// For each file, or null for NULL.
     values: []const ?[]const u8,
+    /// The number of each row in its file, instead of values.
+    numbers: bool = false,
 
     fn find(e: *Engine, paths: []const []const u8, how: *const sql.Read) Error![]const Extra {
         const arena = e.arena;
         var result: std.ArrayList(Extra) = .empty;
+        if (how.row_number) try result.append(arena, .{ .name = "file_row_number", .type = .{ .kind = .bigint }, .values = &.{}, .numbers = true });
         if (how.filename) |name| {
             const values = try arena.alloc(?[]const u8, paths.len);
             for (values, paths) |*v, path| v.* = path;
@@ -791,7 +794,8 @@ fn openParquet(e: *Engine, item: *const sql.From, paths: []const []const u8, ext
         to.* = try parquet.File.open(e.gpa, opened.source, path, e.diag);
         done += 1;
         const all = to.*.rows;
-        if (where) |w| if (item.file.columns.len == 0) try leaveOut(e, to.*, item.file.alias, w);
+        // Rows are only counted right if all are there.
+        if (where) |w| if (item.file.columns.len == 0 and !wanted.row_number) try leaveOut(e, to.*, item.file.alias, w);
         if (to.*.rows < all) e.note(since, "{d} of the {d} rows of {s} are in groups that cannot match", .{ all - to.*.rows, all, path });
         rows += to.*.rows;
         if (rows > std.math.maxInt(u32) - 1) return e.diag.fail("the files have more than 4 billion rows, which is not supported yet", .{});
@@ -833,10 +837,28 @@ fn openParquet(e: *Engine, item: *const sql.From, paths: []const []const u8, ext
         }
         var whole = try emptyTable(e.gpa, &.{c.name}, &.{c.type});
         defer whole.deinit(e.gpa);
-        for (files, 0..) |f, i| try table.append(e.gpa, &whole, try arrange(e, &.{ .name = "", .columns = &.{}, .rows = f.rows }, &.{c.name}, &.{c.type}, extra.?[0..1], i));
+        for (files, 0..) |f, i| try table.append(e.gpa, &whole, if (extra.?.numbers) try numbersOf(arena, c.name, f.rows) else try arrange(e, &.{ .name = "", .columns = &.{}, .rows = f.rows }, &.{c.name}, &.{c.type}, extra.?[0..1], i));
         std.mem.swap(table.Column, c, &whole.columns[0]);
     }
     return .{ .item = item, .where = where, .table = result, .parquet = files };
+}
+
+/// 0, 1, 2 and so on.
+fn numbersOf(arena: Allocator, name: []const u8, rows: usize) Allocator.Error!*const Table {
+    const t = try arena.create(Table);
+    t.* = .{ .name = "", .columns = try arena.alloc(table.Column, 1), .rows = rows };
+    const c = &t.columns[0];
+    c.* = .{ .name = name, .type = .{ .kind = .bigint } };
+    if (rows == 0) return t;
+    c.min = 0;
+    c.max = @intCast(rows - 1);
+    c.values = try .alloc(arena, rows, c.min, c.max);
+    switch (c.values) {
+        inline else => |items| for (items, 0..) |*v, i| {
+            v.* = @intCast(i);
+        },
+    }
+    return t;
 }
 
 /// The groups of a stored table that a query needs.
@@ -1230,6 +1252,7 @@ fn copyBothWays(gpa: Allocator, folder: []const u8) !void {
         \\SELECT k, s, filename FROM read_arrow(['@/t.arrow', '@/t.arrow'], filename = true);
         \\COPY t TO '@/t.json';
         \\SELECT k, s, '{"a": [1, 2]}' ->> '$.a[0]' FROM '@/t.json';
+        \\SELECT * EXCLUDE (s) FROM read_parquet(['@/t.parquet', '@/t.parquet'], file_row_number = true) WHERE file_row_number > 0;
         \\SELECT s FROM read_json('@/t.json', columns = {'s': 'VARCHAR', 'x': 'DATE'}, filename = true);
         \\COPY (SELECT k, {'a': [k, NULL], 'b': MAP {'x': s}} AS o FROM t) TO '@/n.arrow';
         \\SELECT o.a[1], o.b FROM '@/n.arrow';

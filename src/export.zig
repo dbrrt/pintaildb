@@ -315,8 +315,25 @@ fn writeNames(w: *Io.Writer, names: []const []const u8) Io.Writer.Error!void {
     try w.writeByte(')');
 }
 
-/// CREATE TABLE for a table that is there.
+/// What makes a table that is there again, with its indexes and comments.
 pub fn writeTable(w: *Io.Writer, arena: Allocator, t: *const Table) !void {
+    try writeTableAlone(w, arena, t);
+    for (t.rules.keys) |k| if (k.name.len > 0) try writeIndex(w, t, k.name, k.columns, true);
+    for (t.rules.indexes) |i| try writeIndex(w, t, i.name, i.parts, false);
+    for (t.rules.comments) |c| {
+        try w.writeAll(if (c.column.len == 0) "COMMENT ON TABLE " else "COMMENT ON COLUMN ");
+        try writeTableName(w, t.name);
+        if (c.column.len > 0) {
+            try w.writeByte('.');
+            try writeName(w, c.column);
+        }
+        try w.writeAll(" IS ");
+        try quoted(w, c.text, '\'');
+        try w.writeAll(";\n");
+    }
+}
+
+pub fn writeTableAlone(w: *Io.Writer, arena: Allocator, t: *const Table) !void {
     try w.writeAll("CREATE TABLE ");
     try writeTableName(w, t.name);
     try w.writeAll(" (");
@@ -341,23 +358,10 @@ pub fn writeTable(w: *Io.Writer, arena: Allocator, t: *const Table) !void {
         try writeNames(w, k.columns);
     };
     try w.writeAll(");\n");
-    for (t.rules.keys) |k| if (k.name.len > 0) try writeIndex(w, t, k.name, k.columns, true);
-    for (t.rules.indexes) |i| try writeIndex(w, t, i.name, i.parts, false);
-    for (t.rules.comments) |c| {
-        try w.writeAll(if (c.column.len == 0) "COMMENT ON TABLE " else "COMMENT ON COLUMN ");
-        try writeTableName(w, t.name);
-        if (c.column.len > 0) {
-            try w.writeByte('.');
-            try writeName(w, c.column);
-        }
-        try w.writeAll(" IS ");
-        try quoted(w, c.text, '\'');
-        try w.writeAll(";\n");
-    }
 }
 
 /// The parts are names of columns, or expressions.
-fn writeIndex(w: *Io.Writer, t: *const Table, name: []const u8, parts: []const []const u8, unique: bool) Io.Writer.Error!void {
+pub fn writeIndex(w: *Io.Writer, t: *const Table, name: []const u8, parts: []const []const u8, unique: bool) Io.Writer.Error!void {
     try w.writeAll(if (unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
     try writeName(w, name);
     try w.writeAll(" ON ");
@@ -371,6 +375,16 @@ fn writeIndex(w: *Io.Writer, t: *const Table, name: []const u8, parts: []const [
 }
 
 fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!void {
+    try writeDefinitionAlone(w, d);
+    if (d.comment.len == 0) return;
+    try w.writeAll("COMMENT ON VIEW ");
+    try writeTableName(w, d.name);
+    try w.writeAll(" IS ");
+    try quoted(w, d.comment, '\'');
+    try w.writeAll(";\n");
+}
+
+pub fn writeDefinitionAlone(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!void {
     switch (d.kind) {
         .schema => {
             try w.writeAll("CREATE SCHEMA ");
@@ -378,27 +392,29 @@ fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!v
         },
         .sequence => {
             const next = d.next orelse d.end;
-            const other = if (d.step > 0) @min(1, next) else @max(-1, next);
             try w.writeAll("CREATE SEQUENCE ");
             try writeTableName(w, d.name);
-            try w.print(" INCREMENT BY {d} MINVALUE {d} MAXVALUE {d} START {d}", .{ d.step, if (d.step > 0) other else d.end, if (d.step > 0) d.end else other, next });
+            try w.print(" INCREMENT BY {d} MINVALUE {d} MAXVALUE {d} START {d}{s}", .{ d.step, if (d.step > 0) d.low else d.end, if (d.step > 0) d.end else d.low, next, if (d.cycle) " CYCLE" else " NO CYCLE" });
         },
         .view => {
             try w.writeAll("CREATE VIEW ");
             try writeTableName(w, d.name);
-            if (d.names.len > 0) try writeNames(w, d.names);
+            if (d.names.len > 0) {
+                try w.writeByte(' ');
+                try writeNames(w, d.names);
+            }
             try w.print(" AS {s}", .{d.text});
         },
         .macro, .table_macro => {
             try w.writeAll("CREATE MACRO ");
             try writeTableName(w, d.name);
-            try w.writeByte('(');
-            for (d.names, 0..) |name, i| {
-                if (i > 0) try w.writeAll(", ");
-                try writeName(w, name);
-                if (d.defaults[i].len > 0) try w.print(" := {s}", .{d.defaults[i]});
+            // The words of a table macro can go on after a comma, unless they are in parentheses.
+            const apart = d.kind == .table_macro and d.more.len > 0;
+            try writeForm(w, .{ .names = d.names, .defaults = d.defaults, .text = d.text }, d.kind, apart);
+            for (d.more) |form| {
+                try w.writeAll(", ");
+                try writeForm(w, form, d.kind, apart);
             }
-            try w.print(") AS {s}{s}", .{ if (d.kind == .table_macro) "TABLE " else "", d.text });
         },
         .type => {
             try w.writeAll("CREATE TYPE ");
@@ -408,6 +424,16 @@ fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!v
         .prepared, .variable => return,
     }
     try w.writeAll(";\n");
+}
+
+fn writeForm(w: *Io.Writer, form: define.Definition.Form, kind: define.Kind, apart: bool) Io.Writer.Error!void {
+    try w.writeByte('(');
+    for (form.names, form.defaults, 0..) |name, default, i| {
+        if (i > 0) try w.writeAll(", ");
+        try writeName(w, name);
+        if (default.len > 0) try w.print(" := {s}", .{default});
+    }
+    try w.print(") AS {s}{s}{s}{s}", .{ if (kind == .table_macro) "TABLE " else "", if (apart) "(" else "", form.text, if (apart) ")" else "" });
 }
 
 /// What makes the current database again, without its rows.
@@ -483,6 +509,10 @@ pub fn importAll(db: *Database, arena: Allocator, path: []const u8) sql.Error!vo
 }
 
 fn run(db: *Database, arena: Allocator, path: []const u8) !void {
+    // Names without a schema are in main there.
+    const schema = db.schema;
+    db.schema = "";
+    defer db.schema = schema;
     for ([_][]const u8{ "schema.sql", "load.sql" }) |name| {
         const file = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, path, "/"), name });
         const text = Io.Dir.cwd().readFileAlloc(db.io, file, arena, .limited(1 << 28)) catch |e|

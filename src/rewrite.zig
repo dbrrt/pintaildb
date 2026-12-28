@@ -471,7 +471,7 @@ const Rewriter = struct {
                 const keys = try arena.create(Select);
                 const table_ = try arena.create(From);
                 const base = small.what.base;
-                const name = if (base.store == r.catalog.current) base.name else try std.fmt.allocPrint(arena, "{s}.{s}", .{ table.databaseName(base.store), base.name });
+                const name = if (base.store == r.catalog.current and r.catalog.schema.len == 0) base.name else try std.fmt.allocPrint(arena, "{s}.{s}", .{ table.databaseName(base.store), base.name });
                 table_.* = .{ .table = .{ .name = name, .alias = small.alias, .columns = &.{} } };
                 keys.* = .{
                     .items = try arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = way[1], .name = "", .named = false } }}),

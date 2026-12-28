@@ -3,6 +3,7 @@ const std = @import("std");
 const boxed = @import("boxed.zig");
 const table = @import("table.zig");
 const define = @import("define.zig");
+const system = @import("system.zig");
 const Definitions = define.Definitions;
 const window = @import("window.zig");
 const unicode = @import("unicode.zig");
@@ -134,6 +135,8 @@ pub const Read = struct {
     by_name: bool = false,
     /// A column for the path of the file.
     filename: ?[]const u8 = null,
+    /// Whether there is a column with the number of each row in its file.
+    row_number: bool = false,
     /// Whether folders such as year=2024 are columns.
     hive: ?bool = null,
     json: @import("shape.zig").Options = .{},
@@ -385,7 +388,7 @@ pub const System = struct {
     /// What the last three read.
     file: ?*const From = null,
 
-    pub const What = enum { tables, columns, duckdb_tables, table_info, views, parquet_schema, parquet_metadata, glob, read_text, read_blob, sniff_csv };
+    pub const What = enum { tables, columns, table_info, duckdb_tables, duckdb_columns, duckdb_views, duckdb_indexes, duckdb_sequences, duckdb_schemas, duckdb_databases, duckdb_constraints, duckdb_types, duckdb_functions, duckdb_settings, parquet_schema, parquet_metadata, glob, read_text, read_blob, sniff_csv };
 };
 
 pub const Insert = struct {
@@ -466,7 +469,7 @@ pub const Statement = union(enum) {
     change: struct { name: []const u8, where: ?*const Expr, columns: []const []const u8 = &.{}, values: []const *const Expr = &.{}, alias: ?[]const u8 = null, from: []const *const From = &.{}, returning: []const SelectItem = &.{}, with: []const With = &.{} },
     create_index: struct { name: []const u8, table: []const u8, parts: []const []const u8, plain: bool, unique: bool, if_missing: bool },
     drop_index: struct { name: []const u8, if_exists: bool },
-    comment: struct { table: []const u8, column: ?[]const u8, text: ?[]const u8 },
+    comment: struct { table: []const u8, view: bool = false, column: ?[]const u8, text: ?[]const u8 },
     /// `run` tells whether to run it and measure.
     explain: struct { select: *const Select, run: bool },
     show_tables,
@@ -476,7 +479,8 @@ pub const Statement = union(enum) {
     detach: struct { name: []const u8, if_exists: bool },
     /// Names without a database mean this one from now on.
     use: []const u8,
-    checkpoint,
+    /// CHECKPOINT, VACUUM and ANALYZE, which only look whether the names are there.
+    checkpoint: struct { table: ?[]const u8 = null, database: ?[]const u8 = null },
     describe: []const u8,
     copy: struct { name: []const u8, columns: []const []const u8, path: []const u8, read: Read },
     create_table_as: struct { name: []const u8, select: *const Select, exists: IfExists, columns: []const []const u8 = &.{}, temporary: bool = false },
@@ -900,10 +904,23 @@ pub const Parser = struct {
             if (if_exists) try p.expect("exists");
             break :detach .{ .detach = .{ .name = try p.identifier(), .if_exists = if_exists } };
         } else if (try p.accept("use"))
-            .{ .use = try p.identifier() }
-        else if (try p.accept("checkpoint"))
-            .checkpoint
-        else if (try p.accept("begin") or try p.accept("start")) begin: {
+            .{ .use = try p.tableName() }
+        else if (p.at("force") or p.at("checkpoint")) checkpoint: {
+            _ = try p.accept("force");
+            try p.expect("checkpoint");
+            break :checkpoint .{ .checkpoint = .{ .database = if (p.token.tag == .word or p.token.tag == .quoted) try p.identifier() else null } };
+        } else if (p.at("vacuum") or p.at("analyze")) vacuum: {
+            if (try p.accept("vacuum")) _ = try p.accept("analyze") else try p.expect("analyze");
+            const of = if (p.token.tag == .word or p.token.tag == .quoted) try p.tableName() else null;
+            if (of != null and p.at("(")) _ = try p.columnNames();
+            break :vacuum .{ .checkpoint = .{ .table = of } };
+        } else if (try p.accept("call")) call: {
+            const before = p.*;
+            _ = try p.tableName();
+            if (!p.at("(")) return p.unexpected("the values of the function, in parentheses");
+            p.* = before;
+            break :call .{ .select = try p.all((try p.fromPrimary()).*) };
+        } else if (try p.accept("begin") or try p.accept("start")) begin: {
             _ = try p.accept("transaction");
             break :begin .begin;
         } else if (try p.accept("commit") or try p.accept("end")) commit: {
@@ -953,6 +970,7 @@ pub const Parser = struct {
         const k = kind orelse return p.createTable(exists, temporary);
         var what = try p.definition(k);
         what.temporary = temporary;
+        if (temporary) what.name = withoutTemp(what.name);
         return .{ .define = .{ .what = what, .exists = exists } };
     }
 
@@ -992,8 +1010,9 @@ pub const Parser = struct {
     fn comment(p: *Parser) Error!Statement {
         try p.expect("on");
         const of_column = try p.accept("column");
-        if (!of_column) {
-            if (!p.at("table")) return p.diag.failAt(p.token.text, "COMMENT ON is only supported for TABLE and COLUMN", .{});
+        const of_view = !of_column and try p.accept("view");
+        if (!of_column and !of_view) {
+            if (!p.at("table")) return p.diag.failAt(p.token.text, "COMMENT ON is only supported for TABLE, VIEW and COLUMN", .{});
             try p.advance();
         }
         var name = try p.tableName();
@@ -1004,7 +1023,7 @@ pub const Parser = struct {
             name = name[0..point];
         }
         try p.expect("is");
-        return .{ .comment = .{ .table = name, .column = column, .text = if (try p.accept("null")) null else try p.string() } };
+        return .{ .comment = .{ .table = name, .view = of_view, .column = column, .text = if (try p.accept("null")) null else try p.string() } };
     }
 
     /// Where the current token starts.
@@ -1032,32 +1051,18 @@ pub const Parser = struct {
                 result.text = p.textSince(start);
             },
             .macro => {
-                var names: std.ArrayList([]const u8) = .empty;
-                var defaults: std.ArrayList([]const u8) = .empty;
-                try p.expect("(");
-                while (!p.at(")")) {
-                    const name = try p.identifier();
-                    for (names.items) |n| if (std.ascii.eqlIgnoreCase(n, name)) return p.diag.fail("the parameter {s} is there twice", .{name});
-                    try names.append(p.arena, name);
-                    const start = if (try p.assigns()) p.here() else null;
-                    if (start != null) _ = try p.expr();
-                    try defaults.append(p.arena, if (start) |from| p.textSince(from) else "");
-                    if (!try p.accept(",")) break;
+                const first = try p.macroForm(&result.kind, true);
+                result.names = first.names;
+                result.defaults = first.defaults;
+                result.text = first.text;
+                var more: std.ArrayList(define.Definition.Form) = .empty;
+                while (try p.accept(",")) {
+                    const next_ = try p.macroForm(&result.kind, false);
+                    try more.append(p.arena, next_);
+                    if (next_.names.len == first.names.len) return p.diag.fail("two forms of the macro {s} have {d} parameters", .{ result.name, first.names.len });
+                    for (more.items[0 .. more.items.len - 1]) |known| if (known.names.len == next_.names.len) return p.diag.fail("two forms of the macro {s} have {d} parameters", .{ result.name, next_.names.len });
                 }
-                try p.expect(")");
-                try p.expect("as");
-                if (try p.accept("table")) result.kind = .table_macro;
-                const start = p.here();
-                // Whatever the parameters stand for, the text has to be right.
-                const params = try p.arena.alloc(Param, names.items.len);
-                for (params, names.items) |*to, name| to.* = .{ .name = name, .expr = try p.new(.{ .number = .{ .value = 1, .scale = 0 } }) };
-                const before = p.params;
-                p.params = params;
-                defer p.params = before;
-                if (result.kind == .macro) _ = try p.expr() else _ = try p.select();
-                result.text = p.textSince(start);
-                result.names = names.items;
-                result.defaults = defaults.items;
+                result.more = more.items;
             },
             .sequence => {
                 result.next = null;
@@ -1078,8 +1083,10 @@ pub const Parser = struct {
                     } else if (try p.accept("minvalue")) {
                         const v = try p.wholeNumber();
                         if (result.step < 0) result.end = v else least = v;
+                    } else if (try p.accept("cycle")) {
+                        result.cycle = true;
                     } else if (try p.accept("no")) {
-                        try p.expect("cycle");
+                        if (!try p.accept("minvalue")) if (!try p.accept("maxvalue")) try p.expect("cycle");
                     } else break;
                 }
                 const start_at: i64 = first orelse least orelse if (result.step > 0) @as(i64, 1) else -1;
@@ -1088,11 +1095,43 @@ pub const Parser = struct {
                 if (wrong) return p.diag.fail("the start {d} lies outside of the limits of the sequence", .{start_at});
                 if (result.step < 0 and least == null and start_at > -1) return p.diag.fail("a sequence that counts down needs MAXVALUE for a start above -1", .{});
                 result.next = start_at;
+                result.start = start_at;
+                result.low = least orelse if (result.step > 0) @min(1, start_at) else @max(-1, start_at);
             },
             .schema => {},
             else => unreachable,
         }
         return result;
+    }
+
+    /// (parameters) AS text, or AS TABLE query
+    fn macroForm(p: *Parser, kind: *define.Kind, first: bool) Error!define.Definition.Form {
+        var names: std.ArrayList([]const u8) = .empty;
+        var defaults: std.ArrayList([]const u8) = .empty;
+        try p.expect("(");
+        while (!p.at(")")) {
+            const name = try p.identifier();
+            for (names.items) |n| if (std.ascii.eqlIgnoreCase(n, name)) return p.diag.fail("the parameter {s} is there twice", .{name});
+            try names.append(p.arena, name);
+            const from = if (try p.assigns()) p.here() else null;
+            if (from != null) _ = try p.expr();
+            try defaults.append(p.arena, if (from) |x| p.textSince(x) else "");
+            if (!try p.accept(",")) break;
+        }
+        try p.expect(")");
+        try p.expect("as");
+        if (first) {
+            if (try p.accept("table")) kind.* = .table_macro;
+        } else if (kind.* == .table_macro) try p.expect("table") else if (p.at("table")) return p.unexpected("an expression, as in the first form");
+        const start = p.here();
+        // Whatever the parameters stand for, the text has to be right.
+        const params = try p.arena.alloc(Param, names.items.len);
+        for (params, names.items) |*to, name| to.* = .{ .name = name, .expr = try p.new(.{ .number = .{ .value = 1, .scale = 0 } }) };
+        const before = p.params;
+        p.params = params;
+        defer p.params = before;
+        if (kind.* == .macro) _ = try p.expr() else _ = try p.select();
+        return .{ .names = names.items, .defaults = defaults.items, .text = p.textSince(start) };
     }
 
     fn assigns(p: *Parser) Error!bool {
@@ -1107,8 +1146,13 @@ pub const Parser = struct {
         return wholeOf(try p.sum()) orelse p.diag.failAt(at_, "a whole number is needed", .{});
     }
 
+    fn withoutTemp(name: []const u8) []const u8 {
+        return if (std.ascii.eqlIgnoreCase(define.schemaOf(name), "temp")) name["temp.".len..] else name;
+    }
+
     fn createTable(p: *Parser, exists: IfExists, temporary: bool) Error!Statement {
-        const name = try p.tableName();
+        const given = try p.tableName();
+        const name = if (temporary) withoutTemp(given) else given;
         if (try p.accept("as")) return p.createAs(name, exists, temporary, &.{});
         // Names without types come before AS.
         const before = p.*;
@@ -1627,39 +1671,73 @@ pub const Parser = struct {
         return try p.paramNamed(name) orelse p.diag.failAt(start, "there is no value for the parameter {s}", .{name});
     }
 
-    /// The arguments of a macro.
-    fn arguments(p: *Parser, what: *const define.Definition) Error![]const Param {
-        const params = try p.arena.alloc(Param, what.names.len);
-        const given = try p.arena.alloc(bool, what.names.len);
-        @memset(given, false);
-        for (params, what.names) |*to, name| to.* = .{ .name = name, .expr = undefined };
+    /// The arguments of a macro, and the text of the form that takes them.
+    fn arguments(p: *Parser, what: *const define.Definition) Error!struct { text: []const u8, params: []const Param } {
+        const Given = struct { name: ?[]const u8, at: []const u8, expr: *const Expr };
+        var given: std.ArrayList(Given) = .empty;
         try p.expect("(");
-        var n: usize = 0;
-        while (!p.at(")")) : (n += 1) {
-            var at_ = n;
+        while (!p.at(")")) {
+            const at_ = p.token.text;
+            var name: ?[]const u8 = null;
             if (p.token.tag == .word) {
                 const before = p.*;
                 try p.advance();
-                if (p.token.tag == .symbol and try p.assigns()) {
-                    at_ = for (what.names, 0..) |name, i| {
-                        if (std.ascii.eqlIgnoreCase(name, before.token.text)) break i;
-                    } else return p.diag.failAt(before.token.text, "the macro {s} has no parameter {s}", .{ what.name, before.token.text });
-                } else p.* = before;
+                if (p.token.tag == .symbol and try p.assigns()) name = before.token.text else p.* = before;
             }
-            if (at_ >= params.len or given[at_]) return p.diag.failAt(p.token.text, "the macro {s} takes {d} values", .{ what.name, params.len });
-            given[at_] = true;
-            params[at_].expr = try p.expr();
+            try given.append(p.arena, .{ .name = name, .at = at_, .expr = try p.expr() });
             if (!try p.accept(",")) break;
         }
         try p.expect(")");
-        for (params, given, what.defaults) |*to, is_given, text| {
-            if (is_given) continue;
+
+        const Form = define.Definition.Form;
+        const takes = struct {
+            fn takes(x: Form, list: []const Given) bool {
+                if (list.len > x.names.len) return false;
+                for (x.names, x.defaults, 0..) |n, default, i| {
+                    const there = (i < list.len and list[i].name == null) or for (list) |g| {
+                        if (g.name) |own| if (std.ascii.eqlIgnoreCase(own, n)) break true;
+                    } else false;
+                    if (!there and default.len == 0) return false;
+                }
+                for (list) |g| if (g.name) |own| {
+                    for (x.names) |n| {
+                        if (std.ascii.eqlIgnoreCase(own, n)) break;
+                    } else return false;
+                };
+                return true;
+            }
+        }.takes;
+        var chosen: Form = .{ .names = what.names, .defaults = what.defaults, .text = what.text };
+        if (what.more.len > 0) {
+            var found = @intFromBool(takes(chosen, given.items)) + @as(usize, 0);
+            for (what.more) |x| if (takes(x, given.items)) {
+                chosen = x;
+                found += 1;
+            };
+            if (found == 0) return p.diag.fail("no form of the macro {s} takes these values", .{what.name});
+            if (found > 1) return p.diag.fail("several forms of the macro {s} take these values", .{what.name});
+        }
+
+        const params = try p.arena.alloc(Param, chosen.names.len);
+        const is_given = try p.arena.alloc(bool, chosen.names.len);
+        @memset(is_given, false);
+        for (params, chosen.names) |*to, name| to.* = .{ .name = name, .expr = undefined };
+        for (given.items, 0..) |g, n| {
+            const at_ = if (g.name) |own| for (chosen.names, 0..) |name, i| {
+                if (std.ascii.eqlIgnoreCase(name, own)) break i;
+            } else return p.diag.failAt(g.at, "the macro {s} has no parameter {s}", .{ what.name, own }) else n;
+            if (at_ >= params.len or is_given[at_]) return p.diag.failAt(g.at, "the macro {s} takes {d} values", .{ what.name, params.len });
+            is_given[at_] = true;
+            params[at_].expr = g.expr;
+        }
+        for (params, is_given, chosen.defaults) |*to, there, text| {
+            if (there) continue;
             if (text.len == 0) return p.diag.fail("the macro {s} needs a value for {s}", .{ what.name, to.name });
             var inner = try p.within(text, &.{});
             to.expr = try inner.expr();
             try p.after(&inner);
         }
-        return params;
+        return .{ .text = chosen.text, .params = params };
     }
 
     fn viewNamed(p: *Parser, name: []const u8, as: []const u8, columns: []const []const u8) Error!?*const From {
@@ -1707,23 +1785,18 @@ pub const Parser = struct {
 
     /// What the database says about itself, with the types that the columns have.
     fn systemTable(p: *Parser, what: System, as: []const u8) Error!*const From {
-        const Column = struct { []const u8, ?table.Type };
-        const whole: table.Type = .{ .kind = .bigint };
-        const int: table.Type = .{ .kind = .bigint, .bits = 32 };
-        const truth_: table.Type = .{ .kind = .boolean };
-        const columns: []const Column = switch (what.what) {
-            .tables => &.{ .{ "table_catalog", null }, .{ "table_schema", null }, .{ "table_name", null }, .{ "table_type", null } },
-            .columns => &.{ .{ "table_catalog", null }, .{ "table_schema", null }, .{ "table_name", null }, .{ "column_name", null }, .{ "ordinal_position", int }, .{ "column_default", null }, .{ "is_nullable", null }, .{ "data_type", null } },
-            .duckdb_tables => &.{ .{ "database_name", null }, .{ "schema_name", null }, .{ "table_name", null }, .{ "temporary", truth_ }, .{ "has_primary_key", truth_ }, .{ "estimated_size", whole }, .{ "column_count", whole } },
-            .table_info => &.{ .{ "cid", int }, .{ "name", null }, .{ "type", null }, .{ "notnull", truth_ }, .{ "dflt_value", null }, .{ "pk", truth_ } },
-            .views => &.{ .{ "view_name", null }, .{ "sql", null } },
-            // These have their types already.
-            .parquet_schema, .parquet_metadata, .read_text, .read_blob, .sniff_csv, .glob => &.{},
-        };
+        const columns = system.columnsOf(what.what);
         const items = try p.arena.alloc(SelectItem, columns.len);
         for (items, columns) |*item, c| {
-            const e = try p.new(.{ .column = .{ .name = c[0] } });
-            item.* = .{ .expr = .{ .expr = if (c[1]) |t| try p.new(.{ .cast = .{ .value = e, .type = t } }) else e, .name = c[0], .named = true } };
+            const e = try p.new(.{ .column = .{ .name = c.name } });
+            const to: ?table.Type = switch (c.kind) {
+                .text => null,
+                .int => .{ .kind = .bigint, .bits = 32 },
+                .whole => .{ .kind = .bigint },
+                .truth => .{ .kind = .boolean },
+                .texts => try p.typeOf(.list, &.{}, &.{.{ .kind = .varchar }}),
+            };
+            item.* = .{ .expr = .{ .expr = if (to) |t| try p.new(.{ .cast = .{ .value = e, .type = t } }) else e, .name = c.name, .named = true } };
         }
         const query = try p.all(.{ .system = what });
         if (items.len > 0) query.items = items;
@@ -1752,13 +1825,19 @@ pub const Parser = struct {
             if (!try p.accept("=")) try p.expect("to");
             return .{ .set_variable = .{ .name = name, .value = try p.expr() } };
         }
+        if (try p.accept("schema") or try p.accept("search_path")) {
+            if (!try p.accept("=")) try p.expect("to");
+            const names = if (p.token.tag == .string) try p.string() else try p.tableName();
+            // The first one is for new things, and main always comes last.
+            return .{ .use = std.mem.trim(u8, names[0 .. std.mem.indexOfScalar(u8, names, ',') orelse names.len], " \"") };
+        }
         const words = try p.accept("time");
         if (words) try p.expect("zone");
         if (words or try p.accept("timezone")) {
             if (!words) if (!try p.accept("=")) try p.expect("to");
             return .{ .set_zone = try p.string() };
         }
-        if (!try p.accept("threads")) return p.unexpected("THREADS or TIMEZONE, the only settings that are supported");
+        if (!try p.accept("threads")) return p.unexpected("THREADS, TIMEZONE or SCHEMA, the only settings that are supported");
         if (!try p.accept("=")) try p.expect("to");
         const n = try p.unsigned();
         if (n == 0 or n > 1024) return p.diag.fail("the number of threads must be between 1 and 1024", .{});
@@ -1784,7 +1863,7 @@ pub const Parser = struct {
     fn typeFor(p: *Parser, table_name: []const u8) Error!table.Type {
         const before = p.definitions;
         defer p.definitions = before;
-        if (before) |d| if (d.split(table_name)) |place| {
+        if (before) |d| if (try d.split(p.arena, table_name)) |place| {
             p.definitions = try p.seenFrom(place[0], place[1]);
         };
         return p.typeName();
@@ -1896,7 +1975,8 @@ pub const Parser = struct {
             .{ "uint16", .bigint, 17 },       .{ "uint32", .bigint, 33 },      .{ "int1", .bigint, 8 },
             .{ "int16", .bigint, 16 },        .{ "int32", .bigint, 32 },       .{ "int64", .bigint, 64 },
             .{ "short", .bigint, 16 },        .{ "signed", .bigint, 32 },      .{ "bpchar", .varchar, 64 },
-            .{ "char", .varchar, 64 },
+            .{ "char", .varchar, 64 },        .{ "nvarchar", .varchar, 64 },   .{ "integral", .bigint, 32 },
+            .{ "logical", .boolean, 64 },     .{ "oid", .bigint, 64 },
         };
         inline for (simple) |t| if (try p.accept(t[0])) {
             if (t[1] == .varchar and try p.accept("(")) { // the length means nothing, as in DuckDB
@@ -1908,6 +1988,7 @@ pub const Parser = struct {
         const boxed_ = .{
             .{ "hugeint", .wide, 39 }, .{ "int128", .wide, 39 },    .{ "blob", .blob, 18 }, .{ "bytea", .blob, 18 },
             .{ "binary", .blob, 18 },  .{ "varbinary", .blob, 18 }, .{ "uuid", .uuid, 18 }, .{ "interval", .interval, 18 },
+            .{ "guid", .uuid, 18 },
         };
         inline for (boxed_) |t| if (try p.accept(t[0])) return .{ .kind = .varchar, .form = t[1], .precision = t[2] };
         const forms = .{ .{ "bignum", .big }, .{ "varint", .big }, .{ "bit", .bits }, .{ "bitstring", .bits }, .{ "json", .json }, .{ "timetz", .clock }, .{ "timestamp_ns", .nanos } };
@@ -3267,11 +3348,11 @@ pub const Parser = struct {
                 item.* = .{ .query = .{ .select = q, .alias = try p.alias() orelse if (tables.len == 1) tables[0] else name, .columns = try p.columnNames() } };
                 return item;
             }
-            if (p.at("(") and is(name, "duckdb_tables") or p.at("(") and is(name, "duckdb_views")) {
+            if (p.at("(")) if (system.named(name)) |what| {
                 try p.expect("(");
                 try p.expect(")");
-                return p.systemTable(.{ .what = if (is(name, "duckdb_tables")) .duckdb_tables else .views }, try p.alias() orelse name);
-            }
+                return p.systemTable(.{ .what = what }, try p.alias() orelse name);
+            };
             if (p.at("(") and (is(name, "parquet_schema") or is(name, "parquet_metadata"))) {
                 try p.expect("(");
                 const of = try p.string();
@@ -3286,7 +3367,8 @@ pub const Parser = struct {
             }
             const full = try p.restOfName(name);
             if (p.at("(")) if (p.definitions) |d| if (d.find(.table_macro, full)) |what| {
-                var inner = try p.within(what.text, try p.arguments(what));
+                const called_with = try p.arguments(what);
+                var inner = try p.within(called_with.text, called_with.params);
                 const query = try inner.select();
                 try p.after(&inner);
                 item.* = .{ .query = .{ .select = query, .alias = try p.alias() orelse define.lastPart(define.lastPart(full)), .columns = try p.columnNames() } };
@@ -3360,6 +3442,8 @@ pub const Parser = struct {
                 read.by_name = try p.truthOption(value, at_);
             } else if (is(option, "filename")) {
                 read.filename = if (value == .text) value.text else if (try p.truthOption(value, at_)) "filename" else null;
+            } else if (format == .parquet and is(option, "file_row_number")) {
+                read.row_number = try p.truthOption(value, at_);
             } else if (is(option, "hive_partitioning")) {
                 read.hive = try p.truthOption(value, at_);
             } else if ((format == .csv or format == .json) and is(option, "columns")) {
@@ -4042,7 +4126,8 @@ pub const Parser = struct {
                 if (called) |what| {
                     try p.nest();
                     defer p.depth -= 1;
-                    var inner = try p.within(what.text, try p.arguments(what));
+                    const called_with = try p.arguments(what);
+                    var inner = try p.within(called_with.text, called_with.params);
                     const e = try inner.expr();
                     try p.after(&inner);
                     return e;
@@ -4630,7 +4715,9 @@ pub const Parser = struct {
         if (!try p.accept(".")) {
             if (!is(first, "main")) return p.qualified(first, second);
             const home = if (p.definitions) |d| d.home else null;
-            return if (home) |h| Definitions.full(p.arena, h.store, second) else second;
+            if (home) |h| return Definitions.full(p.arena, h.store, second);
+            // Without its schema, the name could mean something in the current one.
+            return if (p.definitions) |d| (if (d.schemaNow().len > 0) try Definitions.full(p.arena, d.database.?.current, second) else second) else second;
         }
         const third = try p.identifier();
         return p.qualified(first, if (is(second, "main")) third else try p.qualified(second, third));

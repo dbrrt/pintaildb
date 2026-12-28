@@ -34,8 +34,36 @@ pub const Definition = struct {
     last: ?i64 = null,
     step: i64 = 1,
     end: i64 = std.math.maxInt(i64),
+    /// Where a sequence starts again after its end, if it has CYCLE.
+    low: i64 = 1,
+    start: i64 = 1,
+    cycle: bool = false,
+    /// Other forms of a macro, with other parameters.
+    more: []const Form = &.{},
+    /// What COMMENT ON says about a view.
+    comment: []const u8 = "",
     /// `next` and `last` of a sequence as its file has them.
     kept: [2]?i64 = .{ null, null },
+
+    pub const Form = struct {
+        names: []const []const u8,
+        defaults: []const []const u8,
+        text: []const u8,
+
+        fn copy(form: Form, gpa: Allocator) Allocator.Error!Form {
+            const text = try gpa.dupe(u8, form.text);
+            errdefer gpa.free(text);
+            const names = try copyList(gpa, form.names);
+            errdefer freeList(gpa, names);
+            return .{ .names = names, .defaults = try copyList(gpa, form.defaults), .text = text };
+        }
+
+        fn deinit(form: Form, gpa: Allocator) void {
+            gpa.free(form.text);
+            freeList(gpa, form.names);
+            freeList(gpa, form.defaults);
+        }
+    };
 
     /// Whether the file does not know yet which values the sequence gave.
     pub fn hasMoved(d: *const Definition) bool {
@@ -56,6 +84,18 @@ pub const Definition = struct {
         result.names = try copyList(gpa, d.names);
         errdefer freeList(gpa, result.names);
         result.defaults = try copyList(gpa, d.defaults);
+        errdefer freeList(gpa, result.defaults);
+        result.comment = try gpa.dupe(u8, d.comment);
+        errdefer gpa.free(result.comment);
+        const more = try gpa.alloc(Form, d.more.len);
+        errdefer gpa.free(more);
+        var done: usize = 0;
+        errdefer for (more[0..done]) |form| form.deinit(gpa);
+        for (more, d.more) |*to, form| {
+            to.* = try form.copy(gpa);
+            done += 1;
+        }
+        result.more = more;
         return result;
     }
 
@@ -64,6 +104,9 @@ pub const Definition = struct {
         gpa.free(d.text);
         freeList(gpa, d.names);
         freeList(gpa, d.defaults);
+        gpa.free(d.comment);
+        for (d.more) |form| form.deinit(gpa);
+        gpa.free(d.more);
     }
 };
 
@@ -160,11 +203,17 @@ pub const Definitions = struct {
         return null;
     }
 
+    /// The schema of names without one, or nothing for main.
+    pub fn schemaNow(d: *const Definitions) []const u8 {
+        return if (d.database) |db| db.schema else "";
+    }
+
     /// The database that a name for something new is in, and the rest of the name. Null if there is
     /// no such database or schema.
-    pub fn split(d: *const Definitions, name: []const u8) ?struct { ?*Store, []const u8 } {
+    pub fn split(d: *const Definitions, arena: Allocator, name: []const u8) Allocator.Error!?struct { ?*Store, []const u8 } {
         const current = if (d.database) |db| db.current else null;
         const first = schemaOf(name);
+        if (first.len == 0 and d.schemaNow().len > 0) return .{ current, try std.mem.concat(arena, u8, &.{ d.schemaNow(), ".", name }) };
         if (first.len == 0 or d.at(.schema, current, first) != null) return .{ current, name };
         const rest = name[first.len + 1 ..];
         const inner = schemaOf(rest);
@@ -183,7 +232,9 @@ pub const Definitions = struct {
         fn has(p: Place, store: ?*const Store, temporary: bool, name: []const u8) bool {
             switch (p.in) {
                 .store => |s| if (s != store) return false,
-                .database => |n| if (!same(n, table.databaseName(store))) return false,
+                .database => |n| if (same(n, "temp")) {
+                    if (!temporary) return false;
+                } else if (!same(n, table.databaseName(store))) return false,
                 .temporary => if (!temporary) return false,
             }
             if (p.schema.len == 0) return same(name, p.name);
@@ -197,14 +248,15 @@ pub const Definitions = struct {
         step: usize = 0,
 
         fn next(p: *Places) ?Place {
-            while (p.step < 5) {
+            while (p.step < 6) {
                 defer p.step += 1;
                 const only = p.d.home != null and p.d.home.?.only;
                 switch (p.step) {
                     0 => if (p.d.home) |h| if (h.schema.len > 0) return .{ .in = .{ .store = h.store }, .schema = h.schema, .name = p.name },
                     1 => if (p.d.home) |h| return .{ .in = .{ .store = h.store }, .name = p.name },
-                    2 => if (!only) return .{ .in = .{ .store = if (p.d.database) |db| db.current else null }, .name = p.name },
-                    3 => if (!only) return .{ .in = .temporary, .name = p.name },
+                    2 => if (!only and p.d.schemaNow().len > 0) return .{ .in = .{ .store = p.d.database.?.current }, .schema = p.d.schemaNow(), .name = p.name },
+                    3 => if (!only) return .{ .in = .{ .store = if (p.d.database) |db| db.current else null }, .name = p.name },
+                    4 => if (!only) return .{ .in = .temporary, .name = p.name },
                     else => {
                         const first = schemaOf(p.name);
                         if (first.len == 0 or (only and !same(first, table.databaseName(p.d.home.?.store)))) return null;

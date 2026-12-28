@@ -81,7 +81,7 @@ pub const Op = enum {
 };
 
 const Name = struct { []const u8, Op };
-const names = [_]Name{
+pub const names = [_]Name{
     .{ "list_value", .make },                          .{ "list_pack", .make },                            .{ "array_value", .make },
     .{ "struct_pack", .pack },                         .{ "row", .pack },                                  .{ "map", .map },
     .{ "map_from_arrays", .map },                      .{ "list_extract", .extract },                      .{ "list_element", .extract },

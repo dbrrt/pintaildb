@@ -162,10 +162,13 @@ pub fn settleGenerated(db: *Database, arena: Allocator, name: []const u8, store:
 pub fn settleForeign(db: *Database, arena: Allocator, name: []const u8, store: @FieldType(Table, "store"), temporary: bool, defs: []const sql.ColumnDef, rules: table.Rules) ![]const table.Rules.Foreign {
     const result = try arena.alloc(table.Rules.Foreign, rules.foreign.len);
     for (result, rules.foreign) |*to, f| {
-        const place, const other = if (temporary) .{ null, f.table } else try db.target(f.table);
+        const place, const other = if (temporary) .{ null, f.table } else try db.target(arena, f.table);
         if (place != store) return db.diag.fail("a foreign key cannot refer to another database", .{});
         const itself = same(other, name);
-        const parent = if (itself) null else &db.tables.items[db.tableAt(store, other) orelse return db.noTable(f.table)];
+        // It can be in main too.
+        const found = if (itself) null else if (temporary) db.tableAt(null, f.table) else db.position(f.table);
+        const parent = if (itself) null else &db.tables.items[found orelse return db.noTable(f.table)];
+        if (parent) |t| if (t.store != store or t.temporary != temporary) return db.diag.fail("a foreign key cannot refer to another database", .{});
         const keys: []const []const u8 = if (f.keys.len > 0) f.keys else for (if (parent) |p| p.rules.keys else rules.keys) |k| {
             if (k.primary) break k.columns;
         } else return db.diag.fail("{s} has no PRIMARY KEY, so REFERENCES has to name columns", .{f.table});
@@ -227,7 +230,12 @@ fn checkForeign(db: *Database, arena: Allocator, at: usize, p: *const Pending) !
     for (t.rules.foreign) |f| {
         const own = try columnsOf(db, arena, t, f.columns);
         const to = &db.tables.items[db.tableAt(t.store, f.table) orelse return db.noTable(f.table)];
-        const keys = try pick(arena, try stored(&e, to), try columnsOf(db, arena, to, f.keys));
+        const at_keys = try columnsOf(db, arena, to, f.keys);
+        var keys = try pick(arena, try stored(&e, to), at_keys);
+        // Rows can refer to others of the same statement.
+        if (to == t) for (p.added.items) |rows| {
+            keys = try e.joined(keys, try pick(arena, rows, at_keys));
+        };
         var new: std.ArrayList(*const Table) = .empty;
         for (p.added.items) |rows| try new.append(arena, try pick(arena, rows, own));
         for (p.updates.items) |u| if (touches(u.targets, own)) try new.append(arena, try pick(arena, try overlay(&e, try stored(&e, t), u.targets, u.new, u.ids, u.ids), own));
@@ -739,7 +747,7 @@ fn checkKey(db: *Database, arena: Allocator, t: *const Table, name: []const u8, 
 }
 
 pub fn dropIndex(db: *Database, arena: Allocator, given: []const u8, if_exists: bool) !void {
-    const store, const full = try db.target(given);
+    const store, const full = try db.target(arena, given);
     const name = lastPart(full);
     const at = indexed(db, store, define.schemaOf(full), name) orelse return if (if_exists) {} else db.diag.fail("there is no index {s}", .{given});
     const t = &db.tables.items[at];
@@ -756,6 +764,14 @@ pub fn dropIndex(db: *Database, arena: Allocator, given: []const u8, if_exists: 
 }
 
 pub fn comment(db: *Database, arena: Allocator, c: @FieldType(sql.Statement, "comment")) !void {
+    if (c.view) {
+        const v = db.definitions.find(.view, c.table) orelse return db.diag.fail("there is no view {s}", .{c.table});
+        try db.changing(v.store);
+        const own = try db.allocator().dupe(u8, c.text orelse "");
+        db.allocator().free(v.comment);
+        v.comment = own;
+        return;
+    }
     const at = db.position(c.table) orelse return db.noTable(c.table);
     const t = &db.tables.items[at];
     const column = if (c.column) |x| t.columns[t.find(x) orelse return db.noColumn(arena, t, x)].name else "";
