@@ -240,7 +240,8 @@ const null_mark = 2;
 /// Adds an element of a list, or a field of a struct.
 pub fn append(gpa: Allocator, out: *std.ArrayList(u8), t: Type, cell: Cell) Allocator.Error!void {
     if (cell == .null) return out.append(gpa, null_mark);
-    try out.append(gpa, value_mark);
+    try out.ensureUnusedCapacity(gpa, 9);
+    out.appendAssumeCapacity(value_mark);
     switch (cell) {
         .null => unreachable,
         .int => |v| {
@@ -249,7 +250,7 @@ pub fn append(gpa: Allocator, out: *std.ArrayList(u8), t: Type, cell: Cell) Allo
             bits = if (t.kind == .double and v < 0) ~bits else bits ^ (1 << 63);
             var bytes: [8]u8 = undefined;
             std.mem.writeInt(u64, &bytes, bits, .big);
-            try out.appendSlice(gpa, &bytes);
+            out.appendSliceAssumeCapacity(&bytes);
         },
         .bytes => |bytes| {
             if (sizeOf(t)) |n| {

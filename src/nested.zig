@@ -110,11 +110,7 @@ const Block = struct {
     fn make(b: *Block) Error!void {
         for (b.texts, b.first_row..) |*text, row| {
             const before = b.bytes.items.len;
-            switch (try b.cell(b.node, 0)) {
-                .null => try b.nulls.append(b.gpa, @intCast(row)),
-                .int => unreachable, // the top is no leaf
-                .bytes => |bytes| try b.bytes.appendSlice(b.gpa, bytes),
-            }
+            if (!try b.fill(b.node, 0, &b.bytes)) try b.nulls.append(b.gpa, @intCast(row));
             text.* = "";
             text.len = b.bytes.items.len - before;
             // All leaves have to be at the end of the row.
@@ -134,26 +130,34 @@ const Block = struct {
     /// level.
     fn cell(b: *Block, node: *const Node, level: usize) Error!boxed.Cell {
         const own = &b.leaves[node.first];
-        const i = b.at[node.first];
-        if (i >= b.ends[node.first]) return error.Damaged;
-        const definition = own.definition(i);
         if (node.kind == .leaf) {
+            const i = b.at[node.first];
+            if (i >= b.ends[node.first]) return error.Damaged;
             b.at[node.first] += 1;
-            if (definition < node.there) return .null;
+            if (own.definition(i) < node.there) return .null;
             const v = switch (own.column.values) {
                 inline else => |items| @as(i64, items[i]),
             };
             return if (node.type.kind == .varchar) .{ .bytes = own.column.allTexts()[@intCast(v)] } else .{ .int = v };
         }
-        if (definition < node.there) {
-            try b.skip(node);
-            return .null;
-        }
         const out = &b.buffers[level];
         out.clearRetainingCapacity();
+        return if (try b.fill(node, level, out)) .{ .bytes = out.items } else .null;
+    }
+
+    /// Adds the bytes of a value that has parts. False if it is NULL.
+    fn fill(b: *Block, node: *const Node, level: usize, out: *std.ArrayList(u8)) Error!bool {
+        const own = &b.leaves[node.first];
+        const i = b.at[node.first];
+        if (i >= b.ends[node.first]) return error.Damaged;
+        const definition = own.definition(i);
+        if (definition < node.there) {
+            try b.skip(node);
+            return false;
+        }
         if (node.kind == .record) {
             for (node.children) |*c| try boxed.append(b.gpa, out, c.type, try b.cell(c, level + 1));
-            return .{ .bytes = out.items };
+            return true;
         }
         const child = &node.children[0];
         if (definition < node.filled) try b.skip(node) else while (true) {
@@ -162,7 +166,7 @@ const Block = struct {
             if (next >= b.ends[node.first] or own.repetitions[next] != node.repeats) break;
         }
         try boxed.finish(b.gpa, out);
-        return .{ .bytes = out.items };
+        return true;
     }
 
     /// What is not there has one entry in every leaf.

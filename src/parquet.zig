@@ -2221,6 +2221,9 @@ fn readLevels(data: []const u8, n: usize, bits: []u64) error{Damaged}!usize {
 const testing = std.testing;
 const fixtures = [_][]const u8{ @embedFile("testdata/zstd.parquet"), @embedFile("testdata/snappy.parquet"), @embedFile("testdata/gzip.parquet"), @embedFile("testdata/lz4.parquet"), @embedFile("testdata/none.parquet") };
 
+/// Nested columns, Brotli, and pages of version 2.
+const nested_fixture = @embedFile("testdata/nested.parquet");
+
 /// Reads all columns of a file, and gives back a hash of their values.
 fn readAll(gpa: Allocator, data: []const u8, threads: usize, together: bool, diag: *Diagnostic) Error!u64 {
     const pool = try Pool.create(gpa, testing.io, threads);
@@ -2272,10 +2275,16 @@ test "every codec and encoding gives the same values" {
     };
 }
 
+test "nested columns give the same values on any number of threads" {
+    var diag: Diagnostic = .{};
+    const first = try readAll(testing.allocator, nested_fixture, 1, false, &diag);
+    try testing.expectEqual(first, try readAll(testing.allocator, nested_fixture, 3, true, &diag));
+}
+
 test "damaged Parquet files do not crash" {
     var random: std.Random.DefaultPrng = .init(5);
     const r = random.random();
-    for (fixtures) |data| {
+    for (fixtures ++ .{ nested_fixture, nested_fixture }) |data| {
         const copy = try testing.allocator.dupe(u8, data);
         defer testing.allocator.free(copy);
         for (0..300) |round| {
@@ -2302,5 +2311,5 @@ test "running out of memory while reading a Parquet file leaks nothing" {
             _ = try readAll(gpa, data, 1, together, &diag);
         }
     };
-    for (fixtures[0..2]) |data| for ([_]bool{ false, true }) |together| try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{ data, together });
+    for ([_][]const u8{ fixtures[0], fixtures[1], nested_fixture }) |data| for ([_]bool{ false, true }) |together| try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{ data, together });
 }

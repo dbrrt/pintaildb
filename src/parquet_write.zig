@@ -395,7 +395,13 @@ const Work = struct {
             return w.chunks[0].make(arena, null);
         }
         const entries = try arena.alloc(Entries, w.leaves.len);
-        @memset(entries, .{});
+        for (entries, w.leaves) |*e, leaf| {
+            // Most have about one for each row. Growing leaves the old memory behind until the end.
+            const room = (w.to - w.from) * @as(usize, if (leaf.repetitions > 0) 4 else 1);
+            e.* = .{ .definitions = try .initCapacity(arena, room), .values = try .initCapacity(arena, room) };
+            if (leaf.repetitions > 0) e.repetitions = try .initCapacity(arena, room);
+            if (leaf.kind.type.kind == .varchar) e.texts = try .initCapacity(arena, room);
+        }
         var s: Shredder = .{ .arena = arena, .leaves = w.leaves, .entries = entries };
         for (w.from..w.to) |row| {
             s.at = 0;
