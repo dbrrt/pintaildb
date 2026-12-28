@@ -278,7 +278,7 @@ pub const Engine = struct {
             .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
             .views => &.{ "view_name", "sql" },
             .glob => &.{"file"},
-            .parquet_schema, .parquet_metadata => &.{},
+            .parquet_schema, .parquet_metadata, .read_text, .read_blob, .sniff_csv => &.{},
         };
         if (what.what == .glob) {
             const found = try files.matching(e, what.name);
@@ -286,6 +286,7 @@ pub const Engine = struct {
             for (all, found) |*to, path| to.* = try arena.dupe(?[]const u8, &.{path});
             return e.optionalTexts(names, all);
         }
+        if (what.file) |f| return if (what.what == .sniff_csv) files.sniff(e, f) else files.contents(e, f, what.what == .read_text);
         if (what.what == .parquet_schema or what.what == .parquet_metadata) return files.describe(e, what.what == .parquet_schema, what.name);
         const only = if (what.what == .table_info) e.catalog.find(what.name) orelse return e.diag.fail("there is no table {s}", .{what.name}) else null;
         for (e.catalog.tables, 0..) |*t, i| {
@@ -311,7 +312,7 @@ pub const Engine = struct {
                     else
                         try arena.dupe([]const u8, &.{ try print(arena, "{d}", .{k}), c.name, kind, if (c.not_null) "true" else "false", default, if (key) "true" else "false" }));
                 },
-                .views, .parquet_schema, .parquet_metadata, .glob => {},
+                .views, .parquet_schema, .parquet_metadata, .read_text, .read_blob, .sniff_csv, .glob => {},
             }
         }
         if (e.definitions) |d| for (d.list.items) |x| if (x.kind == .view) switch (what.what) {
@@ -4951,6 +4952,10 @@ pub const Block = struct {
             const f = &functions.list[i];
             const fits = for (nodes, args, f.takes) |*node, arg, kind| {
                 node.* = try b.value(arg);
+                if (kind == .text and std.ascii.startsWithIgnoreCase(name, "json")) node.* = switch (b.at(node.*).type.form) {
+                    .list, .record, .map => try b.runFunction(&functions.as_json, &.{node.*}),
+                    else => node.*,
+                };
                 const n = b.at(node.*);
                 if (n.op == .null) continue;
                 const k = n.type.kind;
@@ -5236,8 +5241,7 @@ pub const Block = struct {
     fn failing(b: *Block, arg: NodeIndex, failed: []const u64, given: Node, problem: []const u8) Error!NodeIndex {
         const arena = b.e.arena;
         var result = given;
-        // A function that can give NULL never fails, so that all NULLs here are failures, or rows
-        // where an argument is NULL. Those need another look.
+        // NULLs that are no failures need another look.
         const parse_ = &result.op.parse;
         const valid = try arena.alloc(u64, failed.len);
         for (valid, failed) |*v, f| v.* = ~f;
@@ -5246,7 +5250,7 @@ pub const Block = struct {
         parse_.problem = problem;
         parse_.strict = true;
         result.can_fail = true;
-        if (!real or b.at(arg).type.kind == .varchar) {
+        if (!real) {
             parse_.valid = valid;
             return b.add(result);
         }

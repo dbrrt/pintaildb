@@ -1146,12 +1146,12 @@ pub const TimeUnit = enum {
             if (std.ascii.eqlIgnoreCase(text, word) or (text.len == word.len + 1 and std.ascii.startsWithIgnoreCase(text, word) and (text[word.len] | 0x20) == 's')) return u;
         }
         inline for (.{
-            .{ "us", .microsecond }, .{ "usec", .microsecond },     .{ "usecs", .microsecond },    .{ "ms", .millisecond },   .{ "msec", .millisecond },
-            .{ "msecs", .millisecond }, .{ "s", .second },          .{ "sec", .second },           .{ "secs", .second },      .{ "m", .minute },
-            .{ "min", .minute },     .{ "mins", .minute },          .{ "h", .hour },               .{ "hr", .hour },          .{ "hrs", .hour },
-            .{ "d", .day },          .{ "w", .week },               .{ "mon", .month },            .{ "mons", .month },       .{ "y", .year },
-            .{ "yr", .year },        .{ "yrs", .year },             .{ "dec", .decade },           .{ "decs", .decade },      .{ "c", .century },
-            .{ "cent", .century },   .{ "centuries", .century },    .{ "mil", .millennium },       .{ "mils", .millennium },  .{ "millennia", .millennium },
+            .{ "us", .microsecond },       .{ "usec", .microsecond },  .{ "usecs", .microsecond }, .{ "ms", .millisecond },  .{ "msec", .millisecond },
+            .{ "msecs", .millisecond },    .{ "s", .second },          .{ "sec", .second },        .{ "secs", .second },     .{ "m", .minute },
+            .{ "min", .minute },           .{ "mins", .minute },       .{ "h", .hour },            .{ "hr", .hour },         .{ "hrs", .hour },
+            .{ "d", .day },                .{ "w", .week },            .{ "mon", .month },         .{ "mons", .month },      .{ "y", .year },
+            .{ "yr", .year },              .{ "yrs", .year },          .{ "dec", .decade },        .{ "decs", .decade },     .{ "c", .century },
+            .{ "cent", .century },         .{ "centuries", .century }, .{ "mil", .millennium },    .{ "mils", .millennium }, .{ "millennia", .millennium },
             .{ "millenium", .millennium },
         }) |x| if (std.ascii.eqlIgnoreCase(text, x[0])) return x[1];
         return null;

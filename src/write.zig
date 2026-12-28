@@ -13,6 +13,13 @@ const Writer = std.Io.Writer;
 
 pub const Style = struct {
     delimiter: u8 = ',',
+    /// A line break if there are no quotes.
+    quote: u8 = '"',
+    /// In front of quotes, and of itself, inside of quotes.
+    escape: u8 = '"',
+    /// Whether text gets quotes in any case, for each column. None if there is no such column.
+    forced: []const bool = &.{},
+    always: bool = false,
     header: bool = true,
     null_text: []const u8 = "NULL",
     /// 2.0 instead of 2.
@@ -284,21 +291,23 @@ fn writeShortest(w: *Writer, v: anytype) Writer.Error!void {
 
 fn writeText(w: *Writer, text: []const u8, style: Style) Writer.Error!void {
     var found: u8 = 0; // no way out of the loop, so that it can run on many characters at once
-    for (text) |c| found |= @intFromBool(c == style.delimiter) | @intFromBool(c == '"') | @intFromBool(c == '\r') | @intFromBool(c == '\n') | @intFromBool(c == style.comment);
-    const special = found != 0 or (if (text.len == 0) style.quote_empty else style.null_text.len > 0 and std.mem.eql(u8, text, style.null_text) and style.quote_null);
-    if (!special) return w.writeAll(text);
-    try w.writeByte('"');
+    for (text) |c| found |= @intFromBool(c == style.delimiter) | @intFromBool(c == style.quote) | @intFromBool(c == '\r') | @intFromBool(c == '\n') | @intFromBool(c == style.comment);
+    const special = found != 0 or style.always or (if (text.len == 0) style.quote_empty else style.null_text.len > 0 and std.mem.eql(u8, text, style.null_text) and style.quote_null);
+    if (!special or style.quote == '\n') return w.writeAll(text);
+    try w.writeByte(style.quote);
     for (text) |c| {
-        if (c == '"') try w.writeByte('"');
+        if (c == style.quote or c == style.escape) try w.writeByte(style.escape);
         try w.writeByte(c);
     }
-    try w.writeByte('"');
+    try w.writeByte(style.quote);
 }
 
 fn writeHeader(w: *Writer, t: *const table.Table, style: Style) Writer.Error!void {
     for (t.columns, 0..) |c, i| {
         if (i > 0) try w.writeByte(style.delimiter);
-        try writeText(w, c.name, style);
+        var own = style;
+        own.always = style.forced.len > 0 and style.forced[i];
+        try writeText(w, c.name, own);
     }
     try w.writeByte('\n');
 }
@@ -315,6 +324,16 @@ fn writeRows(w: *Writer, t: *const table.Table, from: usize, to: usize, style: S
     for (from..to) |row| {
         for (t.columns, 0..) |*c, i| {
             if (i > 0) try w.writeByte(style.delimiter);
+            if (style.forced.len > 0 and style.forced[i] and (c.valid == null or table.getBit(c.valid.?, row))) {
+                var own = style;
+                own.always = true;
+                // Only text has quotes of its own.
+                const bare = c.type.kind != .varchar and style.quote != '\n';
+                if (bare) try w.writeByte(style.quote);
+                try writeCell(w, c, row, own);
+                if (bare) try w.writeByte(style.quote);
+                continue;
+            }
             try writeCell(w, c, row, style);
         }
         try w.writeByte('\n');
@@ -572,6 +591,14 @@ fn writeAll(gpa: Allocator, pool: *Pool, t: *const table.Table, how: *const Writ
     };
     var style: Style = .file;
     style.delimiter = how.delimiter;
+    style.quote = how.quote;
+    style.escape = how.escape;
+    const forced = try gpa.alloc(bool, if (how.force_quote.len > 0) t.columns.len else 0);
+    defer gpa.free(forced);
+    for (forced, t.columns[0..forced.len]) |*to_, c| to_.* = for (how.force_quote) |name| {
+        if (std.mem.eql(u8, name, "*") or std.ascii.eqlIgnoreCase(name, c.name)) break true;
+    } else false;
+    style.forced = forced;
     style.null_text = how.null_text;
     style.quote_empty = how.null_text.len == 0;
     style.quote_null = true;

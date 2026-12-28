@@ -131,6 +131,8 @@ pub const span = struct {
     pub const minute: Function = .{ .name = "", .takes = &.{.timestamp}, .gives = .timestamp, .run = startOfMinute };
     pub const between: Function = .{ .name = "", .takes = &.{ .timestamp, .timestamp }, .gives = .interval, .run = spanBetween };
 };
+/// What the functions for JSON see of lists, structs and maps.
+pub const as_json: Function = .{ .name = "", .takes = &.{.any}, .gives = .text, .run = asJson };
 pub const join_bytes: Function = .{ .name = "", .takes = &.{ .blob, .blob }, .gives = .blob, .run = joinBytes };
 pub const date_and_time: Function = .{ .name = "", .takes = &.{ .date, .time }, .gives = .timestamp, .run = dateAndTime };
 pub const random_uuid: Function = .{ .name = "uuid", .takes = &.{ .double, .double }, .gives = .uuid, .run = randomUuid };
@@ -150,6 +152,13 @@ pub fn valueOf(t: Type, cell: boxed.Cell) Value {
         .int => |x| if (t.kind == .double) .{ .double = @bitCast(x) } else .{ .int = x },
         .bytes => |x| .{ .text = x },
     };
+}
+
+fn asJson(c: *Context, a: []const Value) Error!Value {
+    if (a[0] == .null) return .null;
+    var text: std.Io.Writer.Allocating = .init(c.arena);
+    boxed.printJson(c.arena, &text.writer, c.types[0], cellOf(a[0])) catch return error.OutOfMemory;
+    return .{ .text = text.written() };
 }
 
 fn castAny(c: *Context, a: []const Value) Error!Value {
@@ -1555,7 +1564,8 @@ fn tryStrptime(c: *Context, a: []const Value) Error!Value {
     return if (try parseTime(c, a[0].text, a[1].text, null)) |v| .{ .int = v } else .null;
 }
 
-fn parseTime(c: *Context, text: []const u8, format: []const u8, offset: ?*Offset) Error!?i64 {
+/// Null if the text does not have the format.
+pub fn parseTime(c: *Context, text: []const u8, format: []const u8, offset: ?*Offset) Error!?i64 {
     var year: i64 = 1900;
     var month: i64 = 1;
     var day: i64 = 1;

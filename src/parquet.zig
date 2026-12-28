@@ -591,7 +591,6 @@ const Tree = struct {
         for (types, children) |*to, c| to.* = c.type;
         return .{ .type = try listing.recordOf(t.arena, names, types), .kind = .record, .there = definitions, .first = children[0].first, .end = children[children.len - 1].end, .children = children };
     }
-
 };
 
 const Element = struct {

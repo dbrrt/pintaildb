@@ -15,6 +15,8 @@ const Io = std.Io;
 pub fn copyTo(db: *Database, arena: Allocator, select: *const sql.Select, how: *const sql.Write) !void {
     var e = try db.engine(arena);
     var t = try e.select(select);
+    if (how.delimiter == how.quote or how.delimiter == how.escape) return db.diag.fail("the delimiter must differ from quote and escape", .{});
+    for (how.force_quote) |name| if (!std.mem.eql(u8, name, "*") and t.find(name) == null) return db.noColumn(arena, t, name);
     t = try fitting(&e, t, how.format, false);
     if (how.partition_by.len > 0) return partitions(db, &e, t, how);
     try toFile(db, t, how, how.path);
@@ -57,6 +59,7 @@ fn fitting(e: *plan.Engine, t: *const Table, format: sql.Format, back: bool) !*c
                 } else return e.diag.fail("the column {s} is {s}, which {s} files cannot get yet. A cast to DOUBLE or VARCHAR helps", .{ c.name, try c.type.name(e.arena), what }),
                 .uuid, .member, .json, .bits => to.* = .{ .kind = .varchar },
                 .big => to.* = .{ .kind = .double },
+                .list, .record, .map => to.* = (if (format == .arrow) try forArrow(e.arena, c.type) else null) orelse return e.diag.fail("the column {s} is {s}, which {s} files cannot get yet. A cast to VARCHAR helps", .{ c.name, try c.type.name(e.arena), what }),
                 else => return e.diag.fail("the column {s} is {s}, which {s} files cannot get yet. A cast to VARCHAR helps", .{ c.name, try c.type.name(e.arena), what }),
             },
         }
@@ -106,6 +109,27 @@ fn inParquet(arena: Allocator, t: table.Type) Allocator.Error!table.Type {
     return result;
 }
 
+/// The type that lists, structs and maps have in Arrow files. Null if one inside has none.
+fn forArrow(arena: Allocator, t: table.Type) Allocator.Error!?table.Type {
+    if (!t.isBoxed()) return t;
+    switch (t.form) {
+        .wide => return if (t.precision > 38) .{ .kind = .double } else t,
+        .uuid, .member, .json, .bits => return .{ .kind = .varchar },
+        .list, .record, .map => {
+            const types = try arena.alloc(table.Type, t.parts.?.types.len);
+            for (types, t.parts.?.types) |*to, x| to.* = try forArrow(arena, x) orelse return null;
+            const parts = try arena.create(table.Parts);
+            parts.* = .{ .names = t.parts.?.names, .types = types };
+            var result = t;
+            result.parts = parts;
+            return result;
+        },
+        .big => return .{ .kind = .double },
+        .interval, .choice, .clock, .nanos => return null,
+        else => return t,
+    }
+}
+
 fn hasMap(t: table.Type) bool {
     if (t.is(.map)) return true;
     const parts = t.parts orelse return false;
@@ -133,11 +157,11 @@ fn partitions(db: *Database, e: *plan.Engine, t: *const Table, how: *const sql.W
     for (t.columns, 0..) |c, i| if (std.mem.indexOfScalar(usize, by, i) == null) try rest.append(arena, c);
     if (rest.items.len == 0) return db.diag.fail("PARTITION_BY takes all columns, so there is nothing left for the files", .{});
     const cwd = Io.Dir.cwd();
-    if (!how.overwrite) if (cwd.openDir(db.io, how.path, .{ .iterate = true })) |dir| {
+    if (!how.overwrite and !how.clear) if (cwd.openDir(db.io, how.path, .{ .iterate = true })) |dir| {
         defer dir.close(db.io);
         var entries = dir.iterate();
         const first = entries.next(db.io) catch |err| return db.diag.fail("cannot read {s}: {s}", .{ how.path, @errorName(err) });
-        if (first != null) return db.diag.fail("{s} is not empty. OVERWRITE_OR_IGNORE writes into it anyway", .{how.path});
+        if (first != null) return db.diag.fail("{s} is not empty. OVERWRITE_OR_IGNORE writes into it anyway, and OVERWRITE deletes the files in it", .{how.path});
     } else |_| {};
 
     var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(u32)) = .empty;
@@ -166,12 +190,83 @@ fn partitions(db: *Database, e: *plan.Engine, t: *const Table, how: *const sql.W
         try found.value_ptr.append(arena, @intCast(row));
     }
     const left: Table = .{ .name = "", .columns = rest.items, .rows = t.rows };
+    // Nothing is lost if the query fails, because all of it is done.
+    if (how.clear) try clearFolder(db, arena, how.path);
     for (groups.keys(), groups.values()) |name, rows| {
         const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, how.path, "/"), name });
         cwd.createDirPath(db.io, path) catch |err| return db.diag.fail("cannot make the folder {s}: {s}", .{ path, @errorName(err) });
         const file = try std.fmt.allocPrint(arena, "{s}data_0.{s}{s}", .{ path, @tagName(how.format), if (how.format != .parquet and how.compression == .gzip) ".gz" else "" });
         try toFile(db, try e.rowsAt(&left, rows.items), how, file);
     }
+}
+
+/// Deletes the files in a folder and in the folders below it. The folders stay, as in DuckDB, and
+/// links are deleted if they mean a file. What is behind a link to a folder is not in this folder,
+/// so it stays, and so does the link.
+fn clearFolder(db: *Database, arena: Allocator, path: []const u8) !void {
+    if (std.mem.trimEnd(u8, path, "/").len == 0) return db.diag.fail("OVERWRITE does not delete the files in {s}", .{path});
+    const dir = Io.Dir.cwd().openDir(db.io, path, .{ .iterate = true }) catch |e| switch (e) {
+        error.FileNotFound => return,
+        else => return db.diag.fail("cannot open the folder {s}: {s}", .{ path, @errorName(e) }),
+    };
+    defer dir.close(db.io);
+    clearBelow(db.io, arena, dir, 0) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return db.diag.fail("cannot delete all files in {s}: {s}", .{ path, @errorName(e) }),
+    };
+}
+
+fn clearBelow(io: Io, arena: Allocator, dir: Io.Dir, depth: usize) !void {
+    if (depth > 64) return error.NestedTooDeeply;
+    // The folder must not change while it is read.
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    for (names.items) |name| {
+        switch ((try dir.statFile(io, name, .{ .follow_symlinks = false })).kind) {
+            .directory => {
+                const inner = try dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
+                defer inner.close(io);
+                try clearBelow(io, arena, inner, depth + 1);
+            },
+            .sym_link => {
+                const target = dir.statFile(io, name, .{}) catch null; // it can lead to nowhere
+                if (target == null or target.?.kind != .directory) try dir.deleteFile(io, name);
+            },
+            else => try dir.deleteFile(io, name),
+        }
+    }
+}
+
+test "OVERWRITE stays in its folder" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "t/a=1/deep", "t/empty", "outside" }) |path| try tmp.dir.createDirPath(io, path);
+    for ([_][]const u8{ "t/a=1/x.csv", "t/a=1/deep/y", "t/.hidden", "outside/keep", "beside" }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "a\n1\n" });
+    try tmp.dir.symLink(io, "../outside", "t/folder", .{});
+    try tmp.dir.symLink(io, "../outside/keep", "t/file", .{});
+    try tmp.dir.symLink(io, "nowhere", "t/broken", .{});
+    var db: Database = .{ .gpa = testing.allocator, .io = io, .threads = 1 };
+    defer db.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/t", .{tmp.sub_path});
+    const run_ = struct {
+        fn run_(d: *Database, b: Allocator, text: []const u8) !void {
+            var p = try d.parser(b, text);
+            while (try p.next()) |statement| _ = try d.execute(b, statement);
+        }
+    }.run_;
+    // A query that fails deletes nothing.
+    try testing.expectError(error.Sql, run_(&db, a, try std.fmt.allocPrint(a, "COPY (SELECT 'x'::INTEGER AS a, 1 AS n) TO '{s}' (FORMAT csv, PARTITION_BY (a), OVERWRITE)", .{path})));
+    try tmp.dir.access(io, "t/a=1/x.csv", .{});
+    // The files of the folder can be what the query reads.
+    try run_(&db, a, try std.fmt.allocPrint(a, "COPY (SELECT 2 AS a, a AS n FROM read_csv('{s}/a=1/x.csv', hive_partitioning = false)) TO '{s}' (FORMAT csv, PARTITION_BY (a), OVERWRITE)", .{ path, path }));
+    for ([_][]const u8{ "t/a=1/x.csv", "t/a=1/deep/y", "t/.hidden", "t/file", "t/broken" }) |gone| try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, gone, .{ .follow_symlinks = false }));
+    for ([_][]const u8{ "t/a=1/deep", "t/empty", "outside/keep", "beside", "t/folder/keep", "t/a=2/data_0.csv" }) |there| try tmp.dir.access(io, there, .{});
 }
 
 fn encoded(w: *Io.Writer, text: []const u8) Io.Writer.Error!void {

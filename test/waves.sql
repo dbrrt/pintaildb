@@ -553,7 +553,7 @@ COPY (SELECT 1 AS a, 2 AS b) TO '{dir}/b.parquet' (FORMAT parquet, COMPRESSION b
 COPY (SELECT INTERVAL 1 DAY AS i, 12345678901234567890.12::DECIMAL(38,2) AS d, 170141183460469231731687303715884105727::HUGEINT AS h) TO '{dir}/n.parquet'; SELECT * FROM '{dir}/n.parquet'
 -- 263 Nested columns of Arrow files
 =COPY (SELECT 1 AS id, [1, 2] AS xs) TO '{dir}/n.arrow'; SELECT xs FROM '{dir}/n.arrow'
-xs|[1, 2]
+xs|"[1, 2]"
 -- 264 CSV quotes other than ", spaces around numbers, and 1e3 for integers
 $ printf "a,s\n1,'x'\n" > {dir}/q.csv; {bin} -c "SELECT * FROM read_csv('{dir}/q.csv', quote = '''')"
 a,s|1,x

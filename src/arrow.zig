@@ -1,13 +1,15 @@
 //! Arrow files (also called Feather 2) and Arrow streams, both ways.
 //!
 //! A file is a list of messages. Each has a head, which is a flatbuffer, and a body, which has the
-//! buffers of all columns. Nothing here trusts its input: every offset is checked before it is used.
+//! buffers of all columns. Lists, structs and maps have columns inside, whose buffers come behind
+//! their own. In a table, each of their values is one text of bytes. Nothing here trusts its input: every offset is checked before it is used.
 const std = @import("std");
 const sql = @import("sql.zig");
 const csv = @import("csv.zig");
 const codec = @import("codec.zig");
 const table = @import("table.zig");
 const boxed = @import("boxed.zig");
+const lists = @import("list.zig");
 const zones = @import("zone.zig");
 const Pool = @import("pool.zig").Pool;
 const compress = @import("compress.zig").compress;
@@ -18,6 +20,9 @@ const magic = "ARROW1";
 const Damaged = error{Damaged};
 /// Said about a column, after its name.
 const Failure = error{ Damaged, OutOfMemory, Unsupported };
+
+/// Lists inside of lists. Every reader has a limit, and this is the one of Arrow itself.
+const max_depth = 64;
 
 /// What the number of a type means.
 const Kind = enum(u8) {
@@ -53,6 +58,13 @@ const Kind = enum(u8) {
     fn isText(k: Kind) bool {
         return switch (k) {
             .binary, .utf8, .large_binary, .large_utf8, .binary_view, .utf8_view => true,
+            else => false,
+        };
+    }
+
+    fn isNested(k: Kind) bool {
+        return switch (k) {
+            .list, .record, .fixed_list, .map, .large_list => true,
             else => false,
         };
     }
@@ -210,12 +222,21 @@ const Field = struct {
     /// What a value is multiplied with, or divided by if it is negative.
     unit: i64 = 1,
     dictionary: ?struct { id: i64, width: u8, signed: bool } = null,
+    /// The elements of a list, the fields of a struct, or the structs of a map.
+    inner: []const Field = &.{},
+    /// How many elements each list has, if all have the same number.
+    size: usize = 0,
 
-    fn read(arena: Allocator, f: Fields, problem: *[]const u8) Failure!Field {
+    /// `left` is how many fields there can still be, because a damaged file can have one in many places.
+    fn read(arena: Allocator, f: Fields, problem: *[]const u8, depth: usize, left: *usize) Failure!Field {
+        if (depth > max_depth or left.* == 0) return error.Damaged;
+        left.* -= 1;
         const name = try f.list(0, 1);
+        const column = problem.*;
         if (!std.unicode.utf8ValidateSlice(name)) return error.Damaged;
         var r: Field = .{ .name = try arena.dupe(u8, name), .kind = @enumFromInt(try f.int(u8, 2, 0)), .type = .{ .kind = .varchar } };
-        problem.* = r.name;
+        // Messages are about columns, and not about what is inside.
+        problem.* = if (depth == 0) r.name else column;
         const nothing: Fields = .{ .bytes = "", .at = 0, .places = "" };
         const t = try f.inner(3) orelse nothing;
         switch (r.kind) {
@@ -264,9 +285,37 @@ const Field = struct {
                 r.width = 8;
                 r.type = .{ .kind = .timestamp, .form = if ((try t.list(1, 1)).len > 0) .zoned else .text };
             },
+            .list, .large_list, .fixed_list, .record, .map => {
+                const inner = try arena.alloc(Field, try f.count(5));
+                for (inner, 0..) |*to, i| to.* = try .read(arena, try f.element(5, i), problem, depth + 1, left);
+                r.inner = inner;
+                if (r.kind == .record) {
+                    const names = try arena.alloc([]const u8, inner.len);
+                    const types = try arena.alloc(Type, inner.len);
+                    for (inner, names, types, 0..) |x, *n, *to, i| {
+                        for (names[0..i]) |other| if (std.ascii.eqlIgnoreCase(other, x.name)) return error.Unsupported;
+                        n.* = x.name;
+                        to.* = x.type;
+                    }
+                    if (inner.len == 0) return error.Unsupported;
+                    r.type = try lists.recordOf(arena, names, types);
+                } else {
+                    if (inner.len != 1) return error.Damaged;
+                    if (r.kind == .map) {
+                        const pair = inner[0];
+                        if (pair.kind != .record or pair.dictionary != null or pair.inner.len != 2) return error.Damaged;
+                        r.type = try lists.mapOf(arena, pair.inner[0].type, pair.inner[1].type);
+                    } else r.type = try lists.listOf(arena, inner[0].type);
+                    if (r.kind == .fixed_list) {
+                        r.size = std.math.cast(u31, try t.int(i32, 0, 0)) orelse return error.Damaged;
+                        if (r.size == 0) return error.Unsupported;
+                    }
+                }
+            },
             else => return error.Unsupported,
         }
         if (try f.inner(4)) |d| {
+            if (r.kind.isNested()) return error.Unsupported;
             const width, const signed = if (try d.inner(1)) |x| try intOf(x) else .{ 4, true };
             r.dictionary = .{ .id = try d.int(i64, 0, 0), .width = width, .signed = signed };
         }
@@ -293,9 +342,22 @@ const Field = struct {
     fn buffers(f: Field, more: usize) usize {
         if (f.dictionary != null) return 2;
         if (f.kind == .null) return 0;
+        if (f.kind == .record or f.kind == .fixed_list) return 1;
         return if (f.kind.isView()) 2 + more else if (f.kind.isText()) 3 else 2;
     }
+
+    /// How many fields it is, with those inside.
+    fn nodes(f: *const Field) usize {
+        var n: usize = 1;
+        if (f.dictionary == null) for (f.inner) |*x| {
+            n += x.nodes();
+        };
+        return n;
+    }
 };
+
+/// Where a field is in a batch: the numbers of its first node, buffer, and buffer count.
+const Cursor = struct { node: usize = 0, buffer: usize = 0, view: usize = 0 };
 
 /// Some rows of all columns, or the values of a dictionary.
 const Batch = struct {
@@ -329,44 +391,76 @@ const Batch = struct {
         return .{ b.body + at, n };
     }
 
-    /// The first buffer of a column, and how many it has.
-    fn buffersOf(b: *const Batch, fields: []const Field, column: usize) Damaged![2]usize {
-        const views = try b.head.list(4, 8);
-        var view: usize = 0;
-        var from: usize = 0;
-        for (fields[0 .. column + 1], 0..) |f, i| {
-            var more: usize = 0;
-            if (f.dictionary == null and f.kind.isView()) {
-                more = std.math.cast(u32, try readAt(i64, views, view)) orelse return error.Damaged;
-                view += 8;
-            }
-            const n = f.buffers(more);
-            if (i == column) return .{ from, n };
-            from += n;
+    /// How many values a field has.
+    fn length(b: *const Batch, node: usize) Damaged!usize {
+        const n = try readAt(i64, try b.head.list(1, 16), 16 * node);
+        return if (n < 0 or n > std.math.maxInt(u32) - 1) error.Damaged else @intCast(n);
+    }
+
+    /// The first buffer of a field, and how many it has. Moves to the first field inside of it, or
+    /// to the next one.
+    fn step(b: *const Batch, f: *const Field, c: *Cursor) Damaged![2]usize {
+        var more: usize = 0;
+        if (f.dictionary == null and f.kind.isView()) {
+            more = std.math.cast(u32, try readAt(i64, try b.head.list(4, 8), 8 * c.view)) orelse return error.Damaged;
+            c.view += 1;
         }
-        unreachable;
+        const place = [2]usize{ c.buffer, f.buffers(more) };
+        c.buffer += place[1];
+        c.node += 1;
+        return place;
+    }
+
+    fn skip(b: *const Batch, f: *const Field, c: *Cursor) Damaged!void {
+        _ = try b.step(f, c);
+        if (f.dictionary == null) for (f.inner) |*x| try b.skip(x, c);
+    }
+
+    fn cursorOf(b: *const Batch, fields: []const Field, column: usize) Damaged!Cursor {
+        var c: Cursor = .{};
+        for (fields[0..column]) |*f| try b.skip(f, &c);
+        return c;
     }
 
     /// Whether the file can have what the head says. To ask before there is memory for it.
     fn check(b: *const Batch, fields: []const Field) Damaged!void {
-        const nodes = try b.head.list(1, 16);
+        var c: Cursor = .{};
         var some = false;
-        for (fields, 0..) |f, i| {
-            if (try readAt(i64, nodes, 16 * i) != b.rows) return error.Damaged;
-            if (f.kind == .null and f.dictionary == null) continue;
-            some = true;
-            const from, _ = try b.buffersOf(fields, i);
-            _, const n = try b.buffer(from + 1);
-            const bits: usize = if (f.dictionary) |d| @as(usize, d.width) * 8 else switch (f.kind) {
-                .boolean => 1,
-                .binary, .utf8 => 32,
-                .large_binary, .large_utf8 => 64,
-                .binary_view, .utf8_view => 128,
-                else => @as(usize, f.width) * 8,
-            };
-            if (!b.codec.canGive(n, b.rows * bits / 8)) return error.Damaged;
+        for (fields) |*f| {
+            if (try b.length(c.node) != b.rows) return error.Damaged;
+            if (try b.checkField(f, &c)) some = true;
         }
-        if (!some and b.rows > 1 << 24) return error.Damaged;
+        if (!some and b.rows > most_nothing) return error.Damaged;
+    }
+
+    /// Nothing in a file says that so many NULLs are right.
+    const most_nothing = 1 << 24;
+
+    /// Whether there are bytes for each value.
+    fn checkField(b: *const Batch, f: *const Field, c: *Cursor) Damaged!bool {
+        const n = try b.length(c.node);
+        const place = try b.step(f, c);
+        const bits: usize = if (f.dictionary) |d| @as(usize, d.width) * 8 else switch (f.kind) {
+            .boolean => 1,
+            .binary, .utf8, .list, .map => 32,
+            .large_binary, .large_utf8, .large_list => 64,
+            .binary_view, .utf8_view => 128,
+            else => @as(usize, f.width) * 8,
+        };
+        var some = bits > 0;
+        if (bits > 0) {
+            _, const size = try b.buffer(place[0] + 1);
+            if (!b.codec.canGive(size, n * bits / 8)) return error.Damaged;
+        }
+        if (f.dictionary == null) for (f.inner) |*x| {
+            const inner = try b.length(c.node);
+            if (f.kind == .record and inner != n) return error.Damaged;
+            if (f.kind == .fixed_list and inner < n * f.size) return error.Damaged;
+            const backed = try b.checkField(x, c);
+            if (!backed and inner > most_nothing) return error.Damaged;
+            some = some or backed;
+        };
+        return some;
     }
 };
 
@@ -458,7 +552,9 @@ pub const File = struct {
             return error.Unsupported;
         }
         const fields = try f.arena.alloc(Field, try s.count(1));
-        for (fields, 0..) |*to, i| to.* = try .read(f.arena, try s.element(1, i), problem);
+        // Every field takes more bytes than this.
+        var left = s.bytes.len / 8;
+        for (fields, 0..) |*to, i| to.* = try .read(f.arena, try s.element(1, i), problem, 0, &left);
         f.fields = fields;
     }
 };
@@ -471,12 +567,32 @@ const Values = struct {
     /// What the values of a text stand for.
     texts: [][]const u8 = &.{},
     rows: usize = 0,
+    /// Where the elements of a list end. They start at its value.
+    ends: []i64 = &.{},
+    /// The values of a dictionary, whose places the values are.
+    words: ?*const Values = null,
+    /// Whether there are places that the dictionary does not have, which are `nowhere`.
+    strange: bool = false,
+    inner: []Values = &.{},
+
+    /// For a field, and those inside of it. There are as many values as `counts` says for each.
+    fn all(arena: Allocator, f: *const Field, counts: []const usize, next: *usize) Allocator.Error!Values {
+        const rows = counts[next.*];
+        next.* += 1;
+        var v: Values = try .init(arena, f.*, rows);
+        if (f.dictionary != null or f.inner.len == 0) return v;
+        if (f.kind != .record) v.ends = try arena.alloc(i64, rows);
+        v.inner = try arena.alloc(Values, f.inner.len);
+        for (v.inner, f.inner) |*to, *x| to.* = try .all(arena, x, counts, next);
+        return v;
+    }
 
     fn init(arena: Allocator, f: Field, rows: usize) Allocator.Error!Values {
+        const bytes = f.type.kind == .varchar and !f.kind.isNested() and f.dictionary == null;
         const v: Values = .{
             .values = try arena.alloc(i64, rows),
             .valid = try arena.alloc(u64, table.bitWords(rows)),
-            .texts = try arena.alloc([]const u8, if (f.type.kind == .varchar) rows else 0),
+            .texts = try arena.alloc([]const u8, if (bytes) rows else 0),
         };
         @memset(v.valid, std.math.maxInt(u64));
         return v;
@@ -499,6 +615,8 @@ const Job = struct {
         };
     }
 
+    const nowhere = std.math.minInt(i64);
+
     fn unsupported(j: *Job, what: []const u8) Failure {
         j.problem = what;
         return error.Unsupported;
@@ -509,39 +627,107 @@ const Job = struct {
         j.decoder = try arena.create(codec.Decoder);
         j.decoder.* = .{};
         const file = j.file;
-        const f = file.fields[j.column];
-        var all: Values = undefined;
-        if (f.dictionary) |d| {
-            var plain = f;
-            plain.dictionary = null;
-            var known: usize = 0;
-            var seen = false;
-            for (file.dictionaries.items) |*b| if (b.dictionary == d.id) {
-                if (seen and !b.delta) return j.unsupported("a dictionary that changes is");
-                seen = true;
-                try b.check(&.{plain});
-                known += b.rows;
-            };
-            const dictionary: Values = try .init(arena, plain, known);
-            var words = dictionary;
-            for (file.dictionaries.items) |*b| if (b.dictionary == d.id) try j.add(b, &.{plain}, 0, &words);
-            all = try .init(arena, .{ .name = "", .kind = .int, .type = .{ .kind = .bigint } }, file.rows);
-            const codes: Field = .{ .name = "", .kind = .int, .type = .{ .kind = .bigint }, .width = d.width, .signed = d.signed };
-            for (file.batches.items) |*b| try j.fill(b, try b.buffersOf(file.fields, j.column), codes, &all);
-            all.texts = words.texts;
-            for (all.values, 0..) |*v, i| if (table.getBit(all.valid, i)) {
-                if (v.* < 0 or v.* >= known) return error.Damaged;
-                const at: usize = @intCast(v.*);
-                if (!table.getBit(words.valid, at)) {
-                    table.clearBit(all.valid, i);
-                    all.nulls += 1;
-                } else if (f.type.kind != .varchar) v.* = words.values[at];
-            };
-        } else {
-            all = try .init(arena, f, file.rows);
-            for (file.batches.items) |*b| try j.add(b, file.fields, j.column, &all);
+        const f = &file.fields[j.column];
+        const counts = try arena.alloc(usize, f.nodes());
+        @memset(counts, 0);
+        const cursors = try arena.alloc(Cursor, file.batches.items.len);
+        for (file.batches.items, cursors) |*b, *c| {
+            c.* = try b.cursorOf(file.fields, j.column);
+            for (counts, c.node..) |*n, node| n.* += try b.length(node);
         }
-        try j.finish(arena, f, &all);
+        var next: usize = 0;
+        var all: Values = try .all(arena, f, counts, &next);
+        for (file.batches.items, cursors) |*b, *c| try j.add(b, f, c, &all);
+        try j.translate(arena, f, &all);
+        if (!f.kind.isNested()) {
+            if (all.words) |words| all.texts = words.texts;
+            return j.finish(arena, f.*, &all);
+        }
+        const texts_ = try arena.alloc([]const u8, all.rows);
+        const values = try arena.alloc(i64, all.rows);
+        var scratch: std.heap.ArenaAllocator = .init(j.arena.child_allocator);
+        defer scratch.deinit();
+        for (texts_, values, 0..) |*to, *v, i| {
+            v.* = @intCast(i);
+            _ = scratch.reset(.retain_capacity);
+            to.* = switch (try cellOf(scratch.allocator(), f, &all, i)) {
+                .bytes => |bytes| try arena.dupe(u8, bytes),
+                else => "",
+            };
+        }
+        all.texts = texts_;
+        all.values = values;
+        try j.finish(arena, f.*, &all);
+    }
+
+    /// Reads dictionaries, and finds out what their numbers mean.
+    fn translate(j: *Job, arena: Allocator, f: *const Field, all: *Values) (Failure || error{ReadFailed})!void {
+        const d = f.dictionary orelse {
+            for (f.inner, all.inner) |*x, *v| try j.translate(arena, x, v);
+            return;
+        };
+        var plain = f.*;
+        plain.dictionary = null;
+        var known: usize = 0;
+        var seen = false;
+        for (j.file.dictionaries.items) |*b| if (b.dictionary == d.id) {
+            if (seen and !b.delta) return j.unsupported("a dictionary that changes is");
+            seen = true;
+            try b.check(&.{plain});
+            known += b.rows;
+        };
+        const words = try arena.create(Values);
+        words.* = try .init(arena, plain, known);
+        for (j.file.dictionaries.items) |*b| if (b.dictionary == d.id) {
+            var c: Cursor = .{};
+            try j.add(b, &plain, &c, words);
+        };
+        var strange = false;
+        for (all.values, 0..) |*v, i| if (table.getBit(all.valid, i)) {
+            if (v.* < 0 or v.* >= known) {
+                // Inside of a list or struct that is NULL, the number can be anything.
+                v.* = nowhere;
+                strange = true;
+                continue;
+            }
+            const at: usize = @intCast(v.*);
+            if (!table.getBit(words.valid, at)) {
+                table.clearBit(all.valid, i);
+                all.nulls += 1;
+            } else if (f.type.kind != .varchar) v.* = words.values[at];
+        };
+        if (strange) {
+            all.strange = true;
+            if (f == &j.file.fields[j.column]) return error.Damaged;
+        }
+        all.words = words;
+    }
+
+    /// One value, as lists and structs have it.
+    fn cellOf(arena: Allocator, f: *const Field, all: *const Values, i: usize) Failure!boxed.Cell {
+        if (!table.getBit(all.valid, i)) return .null;
+        const v = all.values[i];
+        if (!f.kind.isNested()) {
+            if (all.strange and v == nowhere) return error.Damaged;
+            if (f.type.kind != .varchar) return .{ .int = v };
+            return .{ .bytes = (if (all.words) |words| words.texts else all.texts)[@intCast(v)] };
+        }
+        var out: std.ArrayList(u8) = .empty;
+        if (f.kind == .record) {
+            for (f.inner, all.inner) |*x, *inner| try boxed.append(arena, &out, x.type, try cellOf(arena, x, inner, i));
+            return .{ .bytes = out.items };
+        }
+        for (@intCast(v)..@intCast(all.ends[i])) |k| {
+            const cell = try cellOf(arena, &f.inner[0], &all.inner[0], k);
+            if (f.kind == .map) {
+                // A map has a value for each of its keys.
+                const keys = &all.inner[0].inner[0];
+                if (cell == .null or !table.getBit(keys.valid, k)) return error.Damaged;
+            }
+            try boxed.append(arena, &out, f.type.parts.?.types[0], cell);
+        }
+        try boxed.finish(arena, &out);
+        return .{ .bytes = out.items };
     }
 
     fn finish(j: *Job, arena: Allocator, f: Field, all: *Values) Allocator.Error!void {
@@ -569,18 +755,53 @@ const Job = struct {
         j.result.strings = strings;
     }
 
-    fn add(j: *Job, b: *const Batch, fields: []const Field, column: usize, to: *Values) (Failure || error{ReadFailed})!void {
-        const f = fields[column];
+    /// Adds the values of a batch, and moves behind the field.
+    fn add(j: *Job, b: *const Batch, f: *const Field, c: *Cursor, to: *Values) (Failure || error{ReadFailed})!void {
+        const n = try b.length(c.node);
+        const place = try b.step(f, c);
+        if (f.dictionary) |d| {
+            const codes: Field = .{ .name = "", .kind = .int, .type = .{ .kind = .bigint }, .width = d.width, .signed = d.signed };
+            return j.fill(b, place, codes, n, to);
+        }
         if (f.kind == .null) {
-            for (to.rows..to.rows + b.rows) |i| {
+            for (to.rows..to.rows + n) |i| {
                 to.values[i] = 0;
                 table.clearBit(to.valid, i);
             }
-            to.nulls += b.rows;
-            to.rows += b.rows;
+            to.nulls += n;
+            to.rows += n;
             return;
         }
-        try j.fill(b, try b.buffersOf(fields, column), f, to);
+        try j.fill(b, place, f.*, n, to);
+        for (f.inner, to.inner) |*x, *inner| try j.add(b, x, c, inner);
+    }
+
+    /// Where the elements of lists are, which is behind those of the batches before.
+    fn places(f: Field, data: []const u8, from: usize, n: usize, to: *Values) Damaged!void {
+        const values = to.values[from..][0..n];
+        if (f.kind == .record) return @memset(values, 0);
+        const base: i64 = @intCast(to.inner[0].rows);
+        if (f.kind == .fixed_list) {
+            for (values, to.ends[from..][0..n], 0..) |*v, *end, i| {
+                v.* = base + @as(i64, @intCast(i * f.size));
+                end.* = v.* + @as(i64, @intCast(f.size));
+            }
+            return;
+        }
+        const width: usize = if (f.kind == .large_list) 8 else 4;
+        if (data.len / width < n + 1) return error.Damaged;
+        // How many elements there are in the batch, the next step has to say. All have to be there.
+        const most = to.inner[0].values.len - to.inner[0].rows;
+        var start: i64 = 0;
+        for (0..n + 1) |i| {
+            const end = if (width == 8) std.mem.readInt(i64, data[8 * i ..][0..8], .little) else std.mem.readInt(i32, data[4 * i ..][0..4], .little);
+            if (end < start or end > most) return error.Damaged;
+            if (i > 0) {
+                values[i - 1] = base + start;
+                to.ends[from + i - 1] = base + end;
+            }
+            start = end;
+        }
     }
 
     fn buffer(j: *Job, b: *const Batch, i: usize) (Failure || error{ReadFailed})![]const u8 {
@@ -597,14 +818,13 @@ const Job = struct {
         return out;
     }
 
-    /// Adds the rows of a batch.
-    fn fill(j: *Job, b: *const Batch, place: [2]usize, f: Field, to: *Values) (Failure || error{ReadFailed})!void {
+    /// Adds the own values of a field.
+    fn fill(j: *Job, b: *const Batch, place: [2]usize, f: Field, n: usize, to: *Values) (Failure || error{ReadFailed})!void {
         const from = to.rows;
-        const n = b.rows;
         to.rows += n;
         if (n == 0) return;
         const bits = try j.buffer(b, place[0]);
-        const data = try j.buffer(b, place[0] + 1);
+        const data = if (place[1] > 1) try j.buffer(b, place[0] + 1) else "";
         if (bits.len > 0) {
             if (bits.len < (n + 7) / 8) return error.Damaged;
             for (0..n) |i| if (bits[i / 8] >> @intCast(i % 8) & 1 == 0) {
@@ -612,8 +832,9 @@ const Job = struct {
                 to.nulls += 1;
             };
         }
+        if (f.kind.isNested()) return places(f, data, from, n, to);
         const out = to.values[from..][0..n];
-        if (f.kind.isText()) return j.texts(b, place, f, data, from, to);
+        if (f.kind.isText()) return j.texts(b, place, f, data, from, n, to);
         if (f.kind == .boolean) {
             if (data.len < (n + 7) / 8) return error.Damaged;
             for (out, 0..) |*v, i| v.* = data[i / 8] >> @intCast(i % 8) & 1;
@@ -665,8 +886,7 @@ const Job = struct {
         }
     }
 
-    fn texts(j: *Job, b: *const Batch, place: [2]usize, f: Field, data: []const u8, from: usize, to: *Values) (Failure || error{ReadFailed})!void {
-        const n = b.rows;
+    fn texts(j: *Job, b: *const Batch, place: [2]usize, f: Field, data: []const u8, from: usize, n: usize, to: *Values) (Failure || error{ReadFailed})!void {
         const out = to.texts[from..][0..n];
         for (to.values[from..][0..n], from..) |*v, i| v.* = @intCast(i);
         if (f.kind.isView()) {
@@ -747,11 +967,49 @@ const Stored = struct {
     kind: Kind,
     type: Type,
     width: u8 = 0,
+    inner: []Stored = &.{},
 
-    fn of(c: *const table.Column, rows: usize) Stored {
+    fn of(arena: Allocator, c: *const table.Column, rows: usize) Allocator.Error!Stored {
         var t = c.declaredType();
         // What was computed can be too large for the type that it comes from.
         if (t.kind == .bigint and rows > 0 and (c.min < t.range()[0] or c.max > t.range()[1])) t.bits = 64;
+        // The places of texts and elements have 32 bits, unless there is too much for them.
+        var size: usize = 0;
+        if (t.kind == .varchar) for (0..rows) |row| {
+            size += textAt(c, row).len;
+        };
+        var k: Stored = try .ofType(arena, t, size > std.math.maxInt(i32));
+        if (k.kind.isNested() and hasSmall(t)) {
+            var scratch: std.heap.ArenaAllocator = .init(arena);
+            defer scratch.deinit();
+            for (0..rows) |row| if (there(c, row)) {
+                _ = scratch.reset(.retain_capacity);
+                try k.widen(scratch.allocator(), .{ .bytes = textAt(c, row) });
+            };
+        }
+        return k;
+    }
+
+    fn hasSmall(t: Type) bool {
+        if (t.kind == .bigint) return t.bits != 0 and t.bits < 63;
+        if (t.kind == .varchar) if (t.parts) |parts| for (parts.types) |x| if (hasSmall(x)) return true;
+        return false;
+    }
+
+    /// The same inside of lists and structs, where only a look at all values tells.
+    fn widen(k: *Stored, arena: Allocator, cell: boxed.Cell) Allocator.Error!void {
+        if (cell == .null or !hasSmall(k.type)) return;
+        if (k.type.kind == .bigint) {
+            if (cell.int >= k.type.range()[0] and cell.int <= k.type.range()[1]) return;
+            k.type.bits = 64;
+            k.width = 8;
+            return;
+        }
+        var x: boxed.Elements = .{ .arena = arena, .type = k.type, .bytes = cell.bytes };
+        while (try x.next()) |element| try k.inner[if (k.kind == .record) x.index - 1 else 0].widen(arena, element);
+    }
+
+    fn ofType(arena: Allocator, t: Type, large: bool) Allocator.Error!Stored {
         return switch (t.kind) {
             .bigint => .{ .kind = .int, .type = t, .width = if (t.bits == 0) 8 else (t.bits + 7) / 8 - @intFromBool(t.isUnsigned() and t.bits != 63) },
             .double => .{ .kind = .floating, .type = t, .width = if (t.bits == 32) 4 else 8 },
@@ -760,19 +1018,31 @@ const Stored = struct {
             .time => .{ .kind = .time, .type = t, .width = 8 },
             .timestamp => .{ .kind = .timestamp, .type = t, .width = 8 },
             .boolean => .{ .kind = .boolean, .type = t },
-            .varchar => if (t.is(.wide)) .{ .kind = .decimal, .type = t, .width = 16 } else kind: {
-                // The places of texts have 32 bits, unless there is too much text for them.
-                var size: usize = 0;
-                for (0..rows) |row| size += textAt(c, row).len;
-                const large = size > std.math.maxInt(i32);
-                break :kind .{ .kind = if (t.isText()) (if (large) .large_utf8 else .utf8) else if (large) .large_binary else .binary, .type = t, .width = if (large) 8 else 4 };
+            .varchar => switch (t.form) {
+                .wide => .{ .kind = .decimal, .type = t, .width = 16 },
+                .list, .record, .map => nested: {
+                    const types = t.parts.?.types;
+                    const inner = try arena.alloc(Stored, types.len);
+                    for (inner, types) |*to, x| to.* = try .ofType(arena, x, large);
+                    // Maps have no way to say that they are large.
+                    const wide = large and t.form == .list;
+                    break :nested .{ .kind = if (t.form == .record) .record else if (t.form == .map) .map else if (wide) .large_list else .list, .type = t, .width = if (wide) 8 else 4, .inner = inner };
+                },
+                else => .{ .kind = if (t.isText()) (if (large) .large_utf8 else .utf8) else if (large) .large_binary else .binary, .type = t, .width = if (large) 8 else 4 },
             },
         };
     }
 
-    fn write(k: Stored, b: *Builder, name: []const u8) Allocator.Error!usize {
+    fn write(k: Stored, b: *Builder, name: []const u8, can_be_null: bool) Allocator.Error!usize {
         const zone = if (k.kind == .timestamp and k.type.isZoned()) try b.text(zones.of(k.type).name) else 0;
-        const child = try b.references(&.{});
+        const inner = try b.arena.alloc(usize, k.inner.len);
+        for (inner, k.inner, 0..) |*to, x, i| to.* = switch (k.kind) {
+            .record => try x.write(b, k.type.parts.?.names[i], can_be_null or i > 0),
+            // The structs of a map, and their keys, are always there.
+            .map => try x.write(b, "entries", false),
+            else => try x.write(b, "item", true),
+        };
+        const child = try b.references(inner);
         const label = try b.text(name);
         var start = b.out.items.len;
         const t = switch (k.kind) {
@@ -802,7 +1072,7 @@ const Stored = struct {
         const of_type = try b.reference(t);
         const named = try b.reference(label);
         const kind = try b.int(@as(u8, @intFromEnum(k.kind)));
-        const nullable = try b.int(@as(u8, 1));
+        const nullable = try b.int(@as(u8, @intFromBool(can_be_null)));
         return b.fields(start, &.{ named, nullable, kind, of_type, 0, children });
     }
 };
@@ -829,8 +1099,9 @@ const Chunk = struct {
     from: usize,
     to: usize,
     arena: std.heap.ArenaAllocator,
-    buffers: [3][]const u8 = @splat(""),
-    nulls: usize = 0,
+    /// The number of values and of NULLs of the column, and of all that are inside.
+    nodes: std.ArrayList(i64) = .empty,
+    buffers: std.ArrayList([]const u8) = .empty,
     failed: bool = false,
 
     fn work(c: *Chunk) void {
@@ -839,57 +1110,118 @@ const Chunk = struct {
         };
     }
 
-    fn count(c: *const Chunk) usize {
-        return if (c.kind.kind.isText()) 3 else 2;
+    /// The rows of a column.
+    const Rows = struct {
+        column: *const table.Column,
+        from: usize,
+
+        fn has(r: Rows, i: usize) bool {
+            return there(r.column, r.from + i);
+        }
+
+        fn int(r: Rows, i: usize) i64 {
+            return valueAt(r.column, r.from + i);
+        }
+
+        fn bytes(r: Rows, i: usize) []const u8 {
+            return textAt(r.column, r.from + i);
+        }
+    };
+
+    /// Values from inside of lists and structs.
+    const Cells = struct {
+        items: []const boxed.Cell,
+
+        fn has(r: Cells, i: usize) bool {
+            return r.items[i] != .null;
+        }
+
+        fn int(r: Cells, i: usize) i64 {
+            return r.items[i].int;
+        }
+
+        fn bytes(r: Cells, i: usize) []const u8 {
+            return if (r.items[i] == .bytes) r.items[i].bytes else "";
+        }
+    };
+
+    fn put(c: *Chunk, k: *const Stored, from: anytype, n: usize) Allocator.Error!void {
+        const arena = c.arena.allocator();
+        var nulls: usize = 0;
+        for (0..n) |i| nulls += @intFromBool(!from.has(i));
+        try c.nodes.appendSlice(arena, &.{ @intCast(n), @intCast(nulls) });
+        var known: []const u8 = "";
+        if (nulls > 0) {
+            const bits = try arena.alloc(u8, (n + 7) / 8);
+            @memset(bits, 0);
+            for (0..n) |i| bits[i / 8] |= @as(u8, @intFromBool(from.has(i))) << @intCast(i % 8);
+            known = bits;
+        }
+        try c.buffers.append(arena, known);
+        const width: usize = k.width;
+        if (k.kind.isNested()) {
+            var cells: std.ArrayList(boxed.Cell) = .empty;
+            if (k.kind == .record) {
+                // One field after the other, while the values have them side by side.
+                const all = try arena.alloc(boxed.Cell, n * k.inner.len);
+                @memset(all, .null);
+                for (0..n) |i| if (from.has(i)) {
+                    var x: boxed.Elements = .{ .arena = arena, .type = k.type, .bytes = from.bytes(i) };
+                    while (try x.next()) |cell| all[(x.index - 1) * n + i] = cell;
+                };
+                for (k.inner, 0..) |*inner, i| try c.put(inner, Cells{ .items = all[i * n ..][0..n] }, n);
+                return;
+            }
+            const ends = try arena.alloc(u8, (n + 1) * width);
+            for (0..n + 1) |i| {
+                if (i > 0 and from.has(i - 1)) {
+                    var x: boxed.Elements = .{ .arena = arena, .type = k.type, .bytes = from.bytes(i - 1) };
+                    while (try x.next()) |cell| try cells.append(arena, cell);
+                }
+                if (width == 8) std.mem.writeInt(u64, ends[8 * i ..][0..8], cells.items.len, .little) else std.mem.writeInt(u32, ends[4 * i ..][0..4], @intCast(cells.items.len), .little);
+            }
+            try c.buffers.append(arena, ends);
+            return c.put(&k.inner[0], Cells{ .items = cells.items }, cells.items.len);
+        }
+        if (k.kind.isText()) {
+            const ends = try arena.alloc(u8, (n + 1) * width);
+            var texts: std.ArrayList(u8) = .empty;
+            for (0..n + 1) |i| {
+                if (i > 0) try texts.appendSlice(arena, from.bytes(i - 1));
+                if (width == 8) std.mem.writeInt(u64, ends[8 * i ..][0..8], texts.items.len, .little) else std.mem.writeInt(u32, ends[4 * i ..][0..4], @intCast(texts.items.len), .little);
+            }
+            return c.buffers.appendSlice(arena, &.{ ends, texts.items });
+        }
+        if (k.kind == .boolean) {
+            const bits = try arena.alloc(u8, (n + 7) / 8);
+            @memset(bits, 0);
+            for (0..n) |i| bits[i / 8] |= @as(u8, @intFromBool(from.has(i) and from.int(i) != 0)) << @intCast(i % 8);
+            return c.buffers.append(arena, bits);
+        }
+        const out = try arena.alloc(u8, n * width);
+        for (0..n) |i| {
+            const is_there = from.has(i);
+            const wide = k.type.kind == .varchar;
+            const v: i64 = if (is_there and !wide) from.int(i) else 0;
+            const to = out[i * width ..];
+            switch (k.kind) {
+                .decimal => std.mem.writeInt(i128, to[0..16], if (!wide) v else if (is_there) boxed.wideOf(from.bytes(i)) else 0, .little),
+                .floating => if (width == 4) std.mem.writeInt(u32, to[0..4], @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(v))))), .little) else std.mem.writeInt(i64, to[0..8], v, .little),
+                else => switch (width) {
+                    1 => to[0] = @truncate(@as(u64, @bitCast(v))),
+                    2 => std.mem.writeInt(i16, to[0..2], @truncate(v), .little),
+                    4 => std.mem.writeInt(i32, to[0..4], @truncate(v), .little),
+                    else => std.mem.writeInt(i64, to[0..8], v, .little),
+                },
+            }
+        }
+        try c.buffers.append(arena, out);
     }
 
     fn make(c: *Chunk) Allocator.Error!void {
         const arena = c.arena.allocator();
-        const n = c.to - c.from;
-        const from = c.column;
-        for (c.from..c.to) |row| c.nulls += @intFromBool(!there(from, row));
-        if (c.nulls > 0) {
-            const bits = try arena.alloc(u8, (n + 7) / 8);
-            @memset(bits, 0);
-            for (0..n) |i| bits[i / 8] |= @as(u8, @intFromBool(there(from, c.from + i))) << @intCast(i % 8);
-            c.buffers[0] = bits;
-        }
-        const width: usize = c.kind.width;
-        if (c.kind.kind.isText()) {
-            const places = try arena.alloc(u8, (n + 1) * width);
-            var texts: std.ArrayList(u8) = .empty;
-            for (0..n + 1) |i| {
-                if (i > 0) try texts.appendSlice(arena, textAt(from, c.from + i - 1));
-                if (width == 8) std.mem.writeInt(u64, places[8 * i ..][0..8], texts.items.len, .little) else std.mem.writeInt(u32, places[4 * i ..][0..4], @intCast(texts.items.len), .little);
-            }
-            c.buffers[1] = places;
-            c.buffers[2] = texts.items;
-        } else if (c.kind.kind == .boolean) {
-            const bits = try arena.alloc(u8, (n + 7) / 8);
-            @memset(bits, 0);
-            for (0..n) |i| bits[i / 8] |= @as(u8, @intFromBool(there(from, c.from + i) and valueAt(from, c.from + i) != 0)) << @intCast(i % 8);
-            c.buffers[1] = bits;
-        } else {
-            const out = try arena.alloc(u8, n * width);
-            for (0..n) |i| {
-                const row = c.from + i;
-                const is_there = there(from, row);
-                const v: i64 = if (is_there) valueAt(from, row) else 0;
-                const to = out[i * width ..];
-                switch (c.kind.kind) {
-                    .decimal => std.mem.writeInt(i128, to[0..16], if (c.kind.type.kind == .decimal) v else if (is_there) boxed.wideOf(textAt(from, row)) else 0, .little),
-                    .floating => if (width == 4) std.mem.writeInt(u32, to[0..4], @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(v))))), .little) else std.mem.writeInt(i64, to[0..8], v, .little),
-                    else => switch (width) {
-                        1 => to[0] = @truncate(@as(u64, @bitCast(v))),
-                        2 => std.mem.writeInt(i16, to[0..2], @truncate(v), .little),
-                        4 => std.mem.writeInt(i32, to[0..4], @truncate(v), .little),
-                        else => std.mem.writeInt(i64, to[0..8], v, .little),
-                    },
-                }
-            }
-            c.buffers[1] = out;
-        }
-        if (c.how != .none) for (&c.buffers) |*b| if (b.len > 0) {
+        try c.put(&c.kind, Rows{ .column = c.column, .from = c.from }, c.to - c.from);
+        if (c.how != .none) for (c.buffers.items) |*b| if (b.len > 0) {
             const packed_ = try compress(arena, c.how, b.*);
             const smaller = packed_.len < b.len;
             const out = try arena.alloc(u8, 8 + if (smaller) packed_.len else b.len);
@@ -902,7 +1234,7 @@ const Chunk = struct {
 
 fn schemaOf(b: *Builder, kinds: []const Stored, t: *const table.Table) Allocator.Error!usize {
     const fields = try b.arena.alloc(usize, kinds.len);
-    for (fields, kinds, t.columns) |*f, k, c| f.* = try k.write(b, c.name);
+    for (fields, kinds, t.columns) |*f, k, c| f.* = try k.write(b, c.name, true);
     const all = try b.references(fields);
     const start = b.out.items.len;
     return b.fields(start, &.{ 0, try b.reference(all) });
@@ -940,7 +1272,7 @@ pub fn write(gpa: Allocator, pool: *Pool, t: *const table.Table, how: *const sql
         else => .none, // the parser refuses others
     };
     const kinds = try arena.alloc(Stored, columns);
-    for (kinds, t.columns) |*k, *c| k.* = .of(c, t.rows);
+    for (kinds, t.columns) |*k, *c| k.* = try .of(arena, c, t.rows);
 
     try to.put(magic ++ "\x00\x00");
     var offset: usize = 8;
@@ -974,8 +1306,8 @@ pub fn write(gpa: Allocator, pool: *Pool, t: *const table.Table, how: *const sql
             var buffers: std.ArrayList(i64) = .empty;
             var size: usize = 0;
             for (own) |*c| {
-                try nodes.appendSlice(arena, &.{ rows, @intCast(c.nulls) });
-                for (c.buffers[0..c.count()]) |bytes| {
+                try nodes.appendSlice(arena, c.nodes.items);
+                for (c.buffers.items) |bytes| {
                     try buffers.appendSlice(arena, &.{ @intCast(size), @intCast(bytes.len) });
                     size += std.mem.alignForward(usize, bytes.len, alignment);
                 }
@@ -994,7 +1326,7 @@ pub fn write(gpa: Allocator, pool: *Pool, t: *const table.Table, how: *const sql
             // A block is an offset, a size of 32 bits and 32 bits of nothing, and another size.
             blocks[3 * (batch + i) ..][0..3].* = .{ @intCast(offset), @intCast(head.len), @intCast(size) };
             try to.put(head);
-            for (own) |*c| for (c.buffers[0..c.count()]) |bytes| {
+            for (own) |*c| for (c.buffers.items) |bytes| {
                 try to.put(bytes);
                 try to.put(zeros[0 .. std.mem.alignForward(usize, bytes.len, alignment) - bytes.len]);
             };
@@ -1031,10 +1363,15 @@ const Memory = struct {
 
 /// A column of every type that files can have, with NULLs.
 fn sample(arena: Allocator, rows: usize) !table.Table {
+    const word: Type = .{ .kind = .varchar };
+    const small = try lists.listOf(arena, .{ .kind = .bigint, .bits = 16 });
+    const pair = try lists.recordOf(arena, &.{ "x", "y" }, &.{ small, word });
     const types = [_]Type{
-        .{ .kind = .bigint, .bits = 8 },   .{ .kind = .bigint, .bits = 33 }, .{ .kind = .bigint },                 .{ .kind = .double, .bits = 32 },                                  .{ .kind = .double },
-        .{ .kind = .decimal, .scale = 2 }, .{ .kind = .date },               .{ .kind = .timestamp },              zones.utc.typeOf(),                                                .{ .kind = .time },
-        .{ .kind = .boolean },             .{ .kind = .varchar },            .{ .kind = .varchar, .form = .blob }, .{ .kind = .varchar, .form = .wide, .precision = 30, .scale = 4 },
+        small,                                try lists.listOf(arena, pair),                                     try lists.mapOf(arena, word, small), try lists.recordOf(arena, &.{ "p", "q" }, &.{ pair, .{ .kind = .boolean } }),
+        .{ .kind = .bigint, .bits = 8 },      .{ .kind = .bigint, .bits = 33 },                                  .{ .kind = .bigint },                .{ .kind = .double, .bits = 32 },
+        .{ .kind = .double },                 .{ .kind = .decimal, .scale = 2 },                                 .{ .kind = .date },                  .{ .kind = .timestamp },
+        zones.utc.typeOf(),                   .{ .kind = .time },                                                .{ .kind = .boolean },               .{ .kind = .varchar },
+        .{ .kind = .varchar, .form = .blob }, .{ .kind = .varchar, .form = .wide, .precision = 30, .scale = 4 },
     };
     const columns = try arena.alloc(table.Column, types.len);
     for (columns, types, 0..) |*c, t, k| {
@@ -1055,13 +1392,38 @@ fn sample(arena: Allocator, rows: usize) !table.Table {
         if (t.kind == .bigint) c.max = 99;
         if (t.kind == .varchar) {
             const items = try arena.alloc([]const u8, 5);
-            for (items, 0..) |*text, i| text.* = if (t.is(.wide)) try arena.dupe(u8, &boxed.putWide(@as(i128, @intCast(i)) * boxed.power(25) - 7)) else ([_][]const u8{ "", "a", "Zürich", "more than twelve bytes", "日本" })[i];
+            for (items, 0..) |*text, i| text.* = if (t.parts != null) (try boxedSample(arena, t, i * 3 + 1, 0)).bytes else if (t.is(.wide)) try arena.dupe(u8, &boxed.putWide(@as(i128, @intCast(i)) * boxed.power(25) - 7)) else ([_][]const u8{ "", "a", "Zürich", "more than twelve bytes", "日本" })[i];
             const strings = try arena.create(table.Strings);
             strings.* = .{ .items = items };
             c.strings = strings;
         }
     }
     return .{ .name = "", .columns = columns, .rows = rows };
+}
+
+/// A value with some of everything inside, also NULLs, zeros and nothing.
+fn boxedSample(arena: Allocator, t: Type, seed: usize, depth: usize) !boxed.Cell {
+    if (depth > 0 and seed % 7 == 3) return .null;
+    if (t.kind != .varchar) return .{ .int = @intCast(if (t.kind == .boolean) seed % 2 else seed * 4 % 256) };
+    const parts = t.parts orelse return .{ .bytes = ([_][]const u8{ "", "a\x00b", "Zürich", "\x00" })[seed % 4] };
+    var out: std.ArrayList(u8) = .empty;
+    if (t.form == .record) {
+        for (parts.types, 0..) |x, i| try boxed.append(arena, &out, x, try boxedSample(arena, x, seed + i, depth + 1));
+        return .{ .bytes = out.items };
+    }
+    for (0..seed % 4) |i| {
+        // Neither the pairs of a map nor their keys can be NULL.
+        const cell = if (t.form != .map) try boxedSample(arena, parts.types[0], seed + i, depth + 1) else pair: {
+            var pair: std.ArrayList(u8) = .empty;
+            const inner = parts.types[0].parts.?.types;
+            try boxed.append(arena, &pair, inner[0], .{ .bytes = try std.fmt.allocPrint(arena, "k{d}", .{i}) });
+            try boxed.append(arena, &pair, inner[1], try boxedSample(arena, inner[1], seed + i, depth + 1));
+            break :pair boxed.Cell{ .bytes = pair.items };
+        };
+        try boxed.append(arena, &out, parts.types[0], cell);
+    }
+    try boxed.finish(arena, &out);
+    return .{ .bytes = out.items };
 }
 
 fn roundTrip(gpa: Allocator, rows: usize, compression: ?sql.Write.Compression) !void {
@@ -1081,6 +1443,7 @@ fn roundTrip(gpa: Allocator, rows: usize, compression: ?sql.Write.Compression) !
         try testing.expectEqualStrings(a.name, b.name);
         try testing.expectEqual(a.type.kind, b.type.kind);
         try testing.expectEqual(a.type.form, b.type.form);
+        if (a.type.parts != null and !a.type.isZoned()) try testing.expect(a.type.same(b.type));
         for (0..rows) |row| {
             try testing.expectEqual(there(a, row), there(b, row));
             if (!there(a, row)) continue;
