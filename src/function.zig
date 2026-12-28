@@ -135,7 +135,7 @@ pub const join_bytes: Function = .{ .name = "", .takes = &.{ .blob, .blob }, .gi
 pub const date_and_time: Function = .{ .name = "", .takes = &.{ .date, .time }, .gives = .timestamp, .run = dateAndTime };
 pub const random_uuid: Function = .{ .name = "uuid", .takes = &.{ .double, .double }, .gives = .uuid, .run = randomUuid };
 
-fn cellOf(v: Value) boxed.Cell {
+pub fn cellOf(v: Value) boxed.Cell {
     return switch (v) {
         .null => .null,
         .int => |x| .{ .int = x },
@@ -144,7 +144,7 @@ fn cellOf(v: Value) boxed.Cell {
     };
 }
 
-fn valueOf(t: Type, cell: boxed.Cell) Value {
+pub fn valueOf(t: Type, cell: boxed.Cell) Value {
     return switch (cell) {
         .null => .null,
         .int => |x| if (t.kind == .double) .{ .double = @bitCast(x) } else .{ .int = x },
@@ -228,7 +228,7 @@ fn spanAdd(c: *Context, a: []const Value) Error!Value {
 fn spanSub(c: *Context, a: []const Value) Error!Value {
     return addSpan(c, a[0], boxed.intervalOf(a[1].text), -1);
 }
-fn addSpan(c: *Context, to: Value, by: Interval, sign: i64) Error!Value {
+pub fn addSpan(c: *Context, to: Value, by: Interval, sign: i64) Error!Value {
     if (to == .text) {
         const x = boxed.intervalOf(to.text);
         return putSpan(c, boxed.make(x.months + by.months * sign, x.days + by.days * sign, @as(i128, x.micros) + @as(i128, by.micros) * sign));

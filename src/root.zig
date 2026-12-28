@@ -1667,6 +1667,7 @@ test {
     _ = csv;
     _ = write;
     _ = @import("sort.zig");
+    _ = @import("kind.zig");
     _ = @import("rewrite.zig");
     _ = @import("store.zig");
     _ = @import("symbol.zig");

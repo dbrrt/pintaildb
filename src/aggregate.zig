@@ -2,6 +2,7 @@
 //! group. They also are what window functions use for frames that have no quicker way.
 const std = @import("std");
 const boxed = @import("boxed.zig");
+const kinds = @import("kind.zig");
 const functions = @import("function.zig");
 const table = @import("table.zig");
 const vector = @import("vector.zig");
@@ -40,6 +41,8 @@ pub const Function = struct {
         wide,
         /// A list of the values.
         list,
+        /// New bytes of the type that the values have.
+        own,
     } = .double,
     /// NULLs are values too.
     nulls: bool = false,
@@ -52,7 +55,7 @@ pub const Function = struct {
     run: *const fn (*Context, *const Input) Error!Value,
 
     pub fn givesText(f: *const Function) bool {
-        return f.gives == .text or f.gives == .wide or f.gives == .list;
+        return f.gives == .text or f.gives == .wide or f.gives == .list or f.gives == .own;
     }
 };
 
@@ -89,6 +92,10 @@ pub const list = [_]Function{
     .{ .name = "bit_and", .gives = .same, .needs = .whole, .run = bitAnd },
     .{ .name = "bit_or", .gives = .same, .needs = .whole, .run = bitOr },
     .{ .name = "bit_xor", .gives = .same, .needs = .whole, .run = bitXor },
+    // Of BIT and wide numbers.
+    .{ .name = "bytes_and", .gives = .own, .needs = .any, .run = ofBytes("bits_and") },
+    .{ .name = "bytes_or", .gives = .own, .needs = .any, .run = ofBytes("bits_or") },
+    .{ .name = "bytes_xor", .gives = .own, .needs = .any, .run = ofBytes("xor") },
     .{ .name = "mad", .gives = .middle, .compares = 0, .run = mad },
     .{ .name = "entropy", .needs = .any, .run = entropy },
     .{ .name = "skewness", .run = skewness },
@@ -116,6 +123,7 @@ pub const list = [_]Function{
     .{ .name = "count", .gives = .int, .needs = .any, .run = count },
     .{ .name = "sum", .gives = .same, .run = sum },
     .{ .name = "wide_sum", .gives = .wide, .run = wideSum },
+    .{ .name = "big_sum", .gives = .own, .run = bigSum },
     .{ .name = "avg", .run = avg },
     .{ .name = "min", .gives = .same, .needs = .any, .compares = 0, .run = min },
     .{ .name = "max", .gives = .same, .needs = .any, .compares = 0, .run = max },
@@ -386,6 +394,18 @@ fn wideSum(c: *Context, in: *const Input) Error!Value {
     return if (total) |t| .{ .text = try c.keep.dupe(u8, &boxed.putWide(t)) } else .null;
 }
 
+fn bigSum(c: *Context, in: *const Input) Error!Value {
+    const x = in.args[0];
+    const strings = (x.strings orelse return .null).items;
+    var rows: Rows = .{ .in = in };
+    var total: ?std.math.big.int.Managed = null;
+    while (try rows.next(c)) |id| {
+        const v = try kinds.bigOf(c.arena, strings[@intCast(raw(x, id))]);
+        if (total) |*t| try t.add(t, &v) else total = v;
+    }
+    return if (total) |*t| .{ .text = try kinds.putBig(c.keep, t) } else .null;
+}
+
 fn fsum(c: *Context, in: *const Input) Error!Value {
     var rows: Rows = .{ .in = in };
     var total: f64 = 0;
@@ -426,6 +446,34 @@ fn bits(c: *Context, in: *const Input, comptime f: fn (i64, i64) i64) Error!Valu
         result = if (result) |r| f(r, v) else v;
     }
     return if (result) |r| .{ .int = r } else .null;
+}
+
+fn ofBytes(comptime name: []const u8) *const fn (*Context, *const Input) Error!Value {
+    const f = for (kinds.bit_functions) |f| {
+        if (std.mem.eql(u8, f.name, name)) break f;
+    } else unreachable;
+    return struct {
+        fn run(c: *Context, in: *const Input) Error!Value {
+            const x = in.args[0];
+            const strings = (x.strings orelse return .null).items;
+            var rows: Rows = .{ .in = in };
+            var result: ?[]const u8 = null;
+            // Only wide numbers have such bytes, whose first bit is the sign.
+            var one: functions.Context = .{ .arena = c.arena, .keep = c.arena };
+            while (try rows.next(c)) |id| {
+                const v = strings[@intCast(raw(x, id))];
+                if (result) |r| {
+                    one.to = if (v.len == 16 and v[0] > '1') .huge else .{ .kind = .varchar, .form = .bits };
+                    const both = f.run(&one, &.{ .{ .text = r }, .{ .text = v } }) catch |e| {
+                        c.problem = one.problem;
+                        return e;
+                    };
+                    result = both.text;
+                } else result = v;
+            }
+            return if (result) |r| .{ .text = try c.keep.dupe(u8, r) } else .null;
+        }
+    }.run;
 }
 
 fn bitAnd(c: *Context, in: *const Input) Error!Value {

@@ -42,6 +42,7 @@ fn fitting(e: *plan.Engine, t: *const Table, format: sql.Format, back: bool) !*c
         }
         if (!c.type.isBoxed()) continue;
         if (format == .parquet) {
+            if (!back) if (notInParquet(c.type)) |inner| return e.diag.fail("the column {s} has {s}, which {s} files cannot get yet. A cast to VARCHAR helps", .{ c.name, try inner.name(e.arena), what });
             to.* = if (back and !staysInParquet(c.type)) .{ .kind = .varchar } else try inParquet(e.arena, c.type);
             continue;
         }
@@ -54,7 +55,8 @@ fn fitting(e: *plan.Engine, t: *const Table, format: sql.Format, back: bool) !*c
                 .wide => if (format == .arrow and c.type.precision <= 38) {} else if (c.type.precision > 38) {
                     to.* = .{ .kind = .double };
                 } else return e.diag.fail("the column {s} is {s}, which {s} files cannot get yet. A cast to DOUBLE or VARCHAR helps", .{ c.name, try c.type.name(e.arena), what }),
-                .uuid, .member => to.* = .{ .kind = .varchar },
+                .uuid, .member, .json, .bits => to.* = .{ .kind = .varchar },
+                .big => to.* = .{ .kind = .double },
                 else => return e.diag.fail("the column {s} is {s}, which {s} files cannot get yet. A cast to VARCHAR helps", .{ c.name, try c.type.name(e.arena), what }),
             },
         }
@@ -68,7 +70,8 @@ fn staysInParquet(t: table.Type) bool {
     if (t.kind != .varchar) return true;
     switch (t.form) {
         .member, .interval => return false,
-        .wide => return t.precision <= 38,
+        .wide => return t.precision <= 38 or t.same(.unsigned),
+        .big, .bits, .choice, .json, .clock, .nanos => return false,
         .list, .record, .map => {},
         else => return true,
     }
@@ -78,10 +81,20 @@ fn staysInParquet(t: table.Type) bool {
     return true;
 }
 
+/// A type inside of another that no type of Parquet files stands for without a loss.
+fn notInParquet(t: table.Type) ?table.Type {
+    if (t.is(.clock) or t.is(.nanos) or t.is(.choice)) return t;
+    const parts = t.parts orelse return null;
+    if (t.isZoned()) return null;
+    for (parts.types) |x| if (notInParquet(x)) |found| return found;
+    return null;
+}
+
 /// The type that a Parquet file has for another, as in DuckDB: ENUM is text, and HUGEINT is DOUBLE.
 fn inParquet(arena: Allocator, t: table.Type) Allocator.Error!table.Type {
     if (t.is(.member)) return .{ .kind = .varchar };
-    if (t.is(.wide) and t.precision > 38) return .{ .kind = .double };
+    if (t.is(.json) or t.is(.bits)) return .{ .kind = .varchar };
+    if (t.is(.big) or t.same(.huge)) return .{ .kind = .double };
     if (!t.is(.list) and !t.is(.record) and !t.is(.map)) return t;
     const own = t.parts orelse return t;
     const types = try arena.alloc(table.Type, own.types.len);

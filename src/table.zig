@@ -11,7 +11,8 @@ pub const Kind = enum { bigint, decimal, date, timestamp, varchar, boolean, doub
 
 /// What the bytes of a varchar mean, if they are no text. `boxed.zig` reads and writes them. Only
 /// `zoned` is for timestamps: they count from 1970 in UTC, and are shown as the clocks of a zone.
-pub const Form = enum { text, blob, uuid, interval, wide, member, list, record, map, zoned };
+/// The last ones are in `kind.zig`.
+pub const Form = enum { text, blob, uuid, interval, wide, member, list, record, map, zoned, big, bits, choice, json, clock, nanos };
 
 /// The names of an ENUM or of the fields of a struct, and the types inside of a list, a struct, or
 /// a map, which has structs of two fields. A list with a size is an array, which always has as many.
@@ -33,6 +34,12 @@ pub const Type = struct {
     bits: u8 = 64,
 
     pub const huge: Type = .{ .kind = .varchar, .form = .wide, .precision = 39 };
+    /// UBIGINT, which needs one bit more than an i64 has.
+    pub const unsigned: Type = .{ .kind = .varchar, .form = .wide, .precision = 40 };
+    pub const unsigned_huge: Type = .{ .kind = .varchar, .form = .big, .precision = 41 };
+    /// Timestamps that are rounded when they are made. All others have 64 bits.
+    pub const of_seconds: Type = .{ .kind = .timestamp, .bits = 61 };
+    pub const of_millis: Type = .{ .kind = .timestamp, .bits = 62 };
 
     /// The type of NULL, where nothing else says what it is.
     pub const unknown: Type = .{ .kind = .bigint, .bits = 0 };
@@ -64,7 +71,12 @@ pub const Type = struct {
         if (t.kind != .varchar) return @tagName(t.kind);
         return switch (t.form) {
             .text => "varchar",
-            .wide => if (t.precision > 38) "hugeint" else "a wide decimal",
+            .wide => if (t.precision == 40) "ubigint" else if (t.precision > 38) "hugeint" else "a wide decimal",
+            .big => if (t.precision == 41) "uhugeint" else "bignum",
+            .bits => "bit",
+            .choice => "a union",
+            .clock => "a time with a time zone",
+            .nanos => "a timestamp_ns",
             .member => "an enum",
             .list => "a list",
             .record => "a struct",
@@ -79,8 +91,8 @@ pub const Type = struct {
 
     pub fn same(a: Type, b: Type) bool {
         if (a.kind != b.kind or a.form != b.form or a.scale != b.scale) return false;
-        if (a.kind == .double or a.kind == .bigint) return a.bits == b.bits;
-        if (a.kind == .decimal or a.is(.wide)) return a.precision == b.precision;
+        if (a.kind == .double or a.kind == .bigint or a.kind == .timestamp) return a.bits == b.bits;
+        if (a.kind == .decimal or a.is(.wide) or a.is(.big)) return a.precision == b.precision;
         if (a.parts == b.parts or a.isZoned()) return true;
         const x = a.parts orelse return false;
         const y = b.parts orelse return false;
@@ -131,7 +143,7 @@ pub const Type = struct {
             },
             .decimal => std.fmt.allocPrint(arena, "DECIMAL({d},{d})", .{ t.precision, t.scale }),
             .date => "DATE",
-            .timestamp => if (t.isZoned()) "TIMESTAMP WITH TIME ZONE" else "TIMESTAMP",
+            .timestamp => if (t.isZoned()) "TIMESTAMP WITH TIME ZONE" else if (t.bits == 61) "TIMESTAMP_S" else if (t.bits == 62) "TIMESTAMP_MS" else "TIMESTAMP",
             .varchar => "VARCHAR",
             .boolean => "BOOLEAN",
             .double => if (t.bits == 32) "FLOAT" else "DOUBLE",
@@ -147,22 +159,27 @@ pub const Type = struct {
             .blob => return "BLOB",
             .uuid => return "UUID",
             .interval => return "INTERVAL",
-            .wide => return if (t.precision > 38) "HUGEINT" else print(arena, "DECIMAL({d},{d})", .{ t.precision, t.scale }),
+            .big => return if (t.precision == 41) "UHUGEINT" else "BIGNUM",
+            .bits => return "BIT",
+            .json => return "JSON",
+            .clock => return "TIME WITH TIME ZONE",
+            .nanos => return "TIMESTAMP_NS",
+            .wide => return if (t.precision == 40) "UBIGINT" else if (t.precision > 38) "HUGEINT" else print(arena, "DECIMAL({d},{d})", .{ t.precision, t.scale }),
             .list => return if (parts.size > 0) print(arena, "{s}[{d}]", .{ try parts.types[0].name(arena), parts.size }) else print(arena, "{s}[]", .{try parts.types[0].name(arena)}),
             .map => {
                 const pair = parts.types[0].parts.?.types;
                 return print(arena, "MAP({s}, {s})", .{ try pair[0].name(arena), try pair[1].name(arena) });
             },
-            .member, .record => {},
+            .member, .record, .choice => {},
             .zoned => unreachable, // is no varchar
         }
         var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(arena, if (t.form == .member) "ENUM(" else if (parts.names.len == 0) "TUPLE(" else "STRUCT(");
+        try out.appendSlice(arena, if (t.form == .member) "ENUM(" else if (t.form == .choice) "UNION(" else if (parts.names.len == 0) "TUPLE(" else "STRUCT(");
         for (0..@max(parts.names.len, parts.types.len)) |i| {
             if (i > 0) try out.appendSlice(arena, ", ");
             if (i < parts.names.len) {
                 const quote: u8 = if (t.form == .member) '\'' else '"';
-                const plain = t.form == .record and std.mem.indexOfNone(u8, parts.names[i], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == null and parts.names[i].len > 0 and !std.ascii.isDigit(parts.names[i][0]);
+                const plain = t.form != .member and std.mem.indexOfNone(u8, parts.names[i], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == null and parts.names[i].len > 0 and !std.ascii.isDigit(parts.names[i][0]);
                 if (!plain) try out.append(arena, quote);
                 for (parts.names[i]) |c| {
                     if (c == quote and !plain) try out.append(arena, quote);
@@ -170,7 +187,7 @@ pub const Type = struct {
                 }
                 if (!plain) try out.append(arena, quote);
             }
-            if (t.form == .record) {
+            if (t.form != .member) {
                 if (i < parts.names.len) try out.append(arena, ' ');
                 try out.appendSlice(arena, try parts.types[i].name(arena));
             }
@@ -855,7 +872,7 @@ pub fn parseValue(given: []const u8, to: Type) ?i64 {
     switch (to.kind) {
         .varchar => unreachable,
         .date => return readDate(text),
-        .timestamp => return if (to.isZoned()) readZoned(text, to) else readTimestamp(text),
+        .timestamp => return if (to.isZoned()) readZoned(text, to) else roundMoment(readTimestamp(text) orelse return null, to),
         .boolean => {
             for ([_][]const u8{ "true", "t", "yes", "y", "1" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 1;
             for ([_][]const u8{ "false", "f", "no", "n", "0" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return 0;
@@ -887,6 +904,17 @@ pub fn parseValue(given: []const u8, to: Type) ?i64 {
             return if (v >= limits[0] and v <= limits[1]) @intCast(v) else null;
         },
     }
+}
+
+/// A timestamp as TIMESTAMP_S and TIMESTAMP_MS have it.
+pub fn roundMoment(v: i64, to: Type) i64 {
+    const unit: i64 = switch (to.bits) {
+        61 => 1_000_000,
+        62 => 1000,
+        else => return v,
+    };
+    if (@abs(v) >= infinite_time) return v;
+    return @divFloor(v +| @divExact(unit, 2), unit) * unit;
 }
 
 /// The bits of a number as DOUBLE or FLOAT.

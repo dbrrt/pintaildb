@@ -1603,6 +1603,23 @@ pub const Parser = struct {
             try p.expect(")");
             return try p.typeOf(.record, names.items, types.items);
         }
+        if (p.at("union") and p.follows('(')) {
+            try p.advance();
+            try p.expect("(");
+            var names: std.ArrayList([]const u8) = .empty;
+            var types: std.ArrayList(table.Type) = .empty;
+            while (true) {
+                const at_ = p.token.text;
+                const name = try p.identifier();
+                for (names.items) |before| if (std.ascii.eqlIgnoreCase(before, name)) return p.diag.failAt(at_, "the member {s} is there twice", .{name});
+                try names.append(p.arena, name);
+                try types.append(p.arena, try p.typeName());
+                if (!try p.accept(",")) break;
+            }
+            if (names.items.len > 256) return p.diag.fail("a UNION has up to 256 members", .{});
+            try p.expect(")");
+            return try p.typeOf(.choice, names.items, types.items);
+        }
         if (try p.accept("map")) {
             try p.expect("(");
             const key = try p.typeName();
@@ -1629,7 +1646,7 @@ pub const Parser = struct {
                     try p.advance();
                     try p.advance();
                     try p.expect("zone");
-                    if (with and clock) return p.diag.fail("TIME WITH TIME ZONE is not supported yet", .{});
+                    if (with and clock) return .{ .kind = .varchar, .form = .clock };
                     return if (with) zoned else .{ .kind = if (clock) .time else .timestamp };
                 }
             }
@@ -1644,9 +1661,9 @@ pub const Parser = struct {
             .{ "int4", .bigint, 32 },         .{ "int2", .bigint, 16 },        .{ "long", .bigint, 64 },
             .{ "float8", .double, 64 },       .{ "float", .double, 32 },       .{ "real", .double, 32 },
             .{ "float4", .double, 32 },       .{ "time", .time, 64 },          .{ "utinyint", .bigint, 9 },
-            .{ "usmallint", .bigint, 17 },    .{ "uinteger", .bigint, 33 },    .{ "ubigint", .bigint, 63 },
+            .{ "usmallint", .bigint, 17 },    .{ "uinteger", .bigint, 33 },
             .{ "uint8", .bigint, 9 },         .{ "uint16", .bigint, 17 },      .{ "uint32", .bigint, 33 },
-            .{ "uint64", .bigint, 63 },       .{ "int1", .bigint, 8 },         .{ "int16", .bigint, 16 },
+            .{ "int1", .bigint, 8 },         .{ "int16", .bigint, 16 },
             .{ "int32", .bigint, 32 },        .{ "int64", .bigint, 64 },       .{ "short", .bigint, 16 },
             .{ "signed", .bigint, 32 },       .{ "bpchar", .varchar, 64 },     .{ "char", .varchar, 64 },
         };
@@ -1662,6 +1679,14 @@ pub const Parser = struct {
             .{ "binary", .blob, 18 },  .{ "varbinary", .blob, 18 }, .{ "uuid", .uuid, 18 }, .{ "interval", .interval, 18 },
         };
         inline for (boxed_) |t| if (try p.accept(t[0])) return .{ .kind = .varchar, .form = t[1], .precision = t[2] };
+        const forms = .{ .{ "bignum", .big }, .{ "varint", .big }, .{ "bit", .bits }, .{ "bitstring", .bits }, .{ "json", .json }, .{ "timetz", .clock }, .{ "timestamp_ns", .nanos } };
+        inline for (forms) |t| if (try p.accept(t[0])) return .{ .kind = .varchar, .form = t[1] };
+        const own = .{
+            .{ "ubigint", table.Type.unsigned },         .{ "uint64", table.Type.unsigned },       .{ "uhugeint", table.Type.unsigned_huge },
+            .{ "uint128", table.Type.unsigned_huge },    .{ "timestamp_s", table.Type.of_seconds }, .{ "timestamp_ms", table.Type.of_millis },
+            .{ "timestamp_us", table.Type{ .kind = .timestamp } },
+        };
+        inline for (own) |t| if (try p.accept(t[0])) return t[1];
         if (p.token.tag == .word or p.token.tag == .quoted) if (p.definitions) |d| {
             const qualified_ = p.follows('.') and (p.token.tag == .quoted or !isReserved(p.token.text));
             const name = if (qualified_) try p.tableName() else if (p.token.tag == .word) p.token.text else p.token.text[1 .. p.token.text.len - 1];
@@ -3687,7 +3712,11 @@ pub const Parser = struct {
                     // Too large for 64 bits.
                     const point = std.mem.indexOfScalar(u8, text, '.');
                     const digits = text.len - @intFromBool(point != null);
-                    if (digits > 39 or (point != null and digits > 38)) return p.diag.fail("the number {s} is not supported", .{text});
+                    if (point != null and digits > 38) return p.diag.fail("the number {s} is not supported", .{text});
+                    if (point == null and boxed.parseWide(text, 0) == null) {
+                        const large: table.Type = if (std.fmt.parseInt(u128, text, 10)) |_| .unsigned_huge else |_| .{ .kind = .varchar, .form = .big };
+                        return p.new(.{ .cast = .{ .value = try p.new(.{ .string = text }), .type = large } });
+                    }
                     const t: table.Type = if (point) |at_| .{ .kind = .varchar, .form = .wide, .precision = @intCast(digits), .scale = @intCast(text.len - at_ - 1) } else .huge;
                     return p.new(.{ .cast = .{ .value = try p.new(.{ .string = text }), .type = t } });
                 };
@@ -3962,7 +3991,7 @@ pub const Parser = struct {
 
     /// The types of literals such as TIME '12:30'.
     fn literalType(name: []const u8) ?table.Type {
-        inline for (.{ .{ "timestamptz", table.Type{ .kind = .timestamp, .form = .zoned } }, .{ "time", table.Type{ .kind = .time } }, .{ "hugeint", table.Type.huge }, .{ "blob", table.Type{ .kind = .varchar, .form = .blob } }, .{ "uuid", table.Type{ .kind = .varchar, .form = .uuid } }, .{ "float", table.Type{ .kind = .double, .bits = 32 } }, .{ "real", table.Type{ .kind = .double, .bits = 32 } }, .{ "double", table.Type{ .kind = .double } }, .{ "integer", table.Type{ .kind = .bigint, .bits = 32 } }, .{ "bigint", table.Type{ .kind = .bigint } }, .{ "varchar", table.Type{ .kind = .varchar } } }) |known|
+        inline for (.{ .{ "timestamptz", table.Type{ .kind = .timestamp, .form = .zoned } }, .{ "time", table.Type{ .kind = .time } }, .{ "hugeint", table.Type.huge }, .{ "blob", table.Type{ .kind = .varchar, .form = .blob } }, .{ "uuid", table.Type{ .kind = .varchar, .form = .uuid } }, .{ "float", table.Type{ .kind = .double, .bits = 32 } }, .{ "real", table.Type{ .kind = .double, .bits = 32 } }, .{ "double", table.Type{ .kind = .double } }, .{ "integer", table.Type{ .kind = .bigint, .bits = 32 } }, .{ "bigint", table.Type{ .kind = .bigint } }, .{ "varchar", table.Type{ .kind = .varchar } }, .{ "timetz", table.Type{ .kind = .varchar, .form = .clock } }, .{ "json", table.Type{ .kind = .varchar, .form = .json } }, .{ "timestamp_ns", table.Type{ .kind = .varchar, .form = .nanos } }, .{ "timestamp_s", table.Type.of_seconds }, .{ "timestamp_ms", table.Type.of_millis }, .{ "timestamp_us", table.Type{ .kind = .timestamp } }, .{ "ubigint", table.Type.unsigned }, .{ "uhugeint", table.Type.unsigned_huge }, .{ "bignum", table.Type{ .kind = .varchar, .form = .big } } }) |known|
             if (std.ascii.eqlIgnoreCase(name, known[0])) return known[1];
         return null;
     }
@@ -4091,7 +4120,7 @@ pub const Parser = struct {
             return if (try p.accept(",")) p.callOf(name, &.{ first.?, try p.expr() }) else p.callOf(name, &.{first.?});
         }
         if (is(name, "map") and p.at(")")) return p.callOf(name, &.{ try p.callOf("list_value", &.{}), try p.callOf("list_value", &.{}) });
-        if (is(name, "struct_pack")) while (true) {
+        if (is(name, "struct_pack") or is(name, "union_value")) while (true) {
             // struct_pack(a := 1)
             const field = try p.identifier();
             if (!try p.assigns()) return p.unexpected(":=");

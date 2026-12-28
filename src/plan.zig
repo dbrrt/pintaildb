@@ -22,6 +22,7 @@ const zoning = @import("zone.zig");
 const storage = @import("store.zig");
 const unicode = @import("unicode.zig");
 const aggregation = @import("aggregate.zig");
+const kinds = @import("kind.zig");
 const regex = @import("regex.zig");
 const files = @import("files.zig");
 const define = @import("define.zig");
@@ -1043,9 +1044,9 @@ pub const Engine = struct {
         const view = try e.arena.create(Table);
         view.* = .{ .name = t.name, .columns = try e.arena.dupe(table.Column, t.columns), .rows = t.rows };
         for (view.columns, t.columns) |*c, *base| {
-            c.declared = c.type.bits;
+            c.declared = if (c.type.kind == .timestamp) 64 else c.type.bits;
             // A FLOAT stays one.
-            if (c.type.kind != .double) c.type.bits = 64;
+            if (c.type.kind == .bigint) c.type.bits = 64;
             c.type = try zoning.within(e.zone(), e.arena, c.type);
             if (base.saved.from != null or base.parquet != null) c.base = base else if (c.type.kind == .varchar) c.strings = try e.stringsOf(base);
         }
@@ -1360,13 +1361,13 @@ const Grouping = struct {
             return g.aggregates.items.len - 1;
         }
         const arg = if (a.arg) |x| try g.block.value(x) else null;
-        if (a.func == .sum and arg != null and g.block.at(arg.?).type.is(.wide)) {
+        if (a.func == .sum and arg != null and (g.block.at(arg.?).type.is(.wide) or g.block.at(arg.?).type.same(.{ .kind = .varchar, .form = .big }))) {
             for (g.aggregates.items, 0..) |other, i| if (other.expr) |x| if (sql.equal(x, e)) return i;
-            const more: Expr.More = .{ .function = aggregation.find("wide_sum").?, .args = try g.block.e.arena.dupe(*const Expr, &.{a.arg.?}), .distinct = a.distinct };
+            const more: Expr.More = .{ .function = aggregation.find(if (g.block.at(arg.?).type.is(.big)) "big_sum" else "wide_sum").?, .args = try g.block.e.arena.dupe(*const Expr, &.{a.arg.?}), .distinct = a.distinct };
             try g.aggregates.append(g.block.e.arena, .{ .func = .other, .arg = null, .distinct = false, .expr = e, .more = try g.block.otherAggregate(&more) });
             return g.aggregates.items.len - 1;
         }
-        const as_double = a.func == .avg and arg != null and g.block.at(arg.?).type.is(.wide);
+        const as_double = arg != null and ((a.func == .avg and Block.isLarge(g.block.at(arg.?).type)) or (a.func == .sum and g.block.at(arg.?).type.is(.big)));
         // A cast is another node each time.
         if (as_double) for (g.aggregates.items, 0..) |other, i| if (other.expr) |x| if (sql.equal(x, e)) return i;
         const item: Item = .{
@@ -2209,7 +2210,9 @@ pub const Block = struct {
     fn fieldOf(b: *Block, name: @FieldType(Expr, "column")) Error!?*const Expr {
         const of: @FieldType(Expr, "column") = .{ .name = name.table orelse return null };
         const place = try b.resolve(of) orelse return null;
-        if (!b.relations.items[place.relation].table.columns[place.column].type.is(.record)) return null;
+        const whole = b.relations.items[place.relation].table.columns[place.column].type;
+        if (whole.is(.json)) return try b.e.node_(.{ .call = .{ .name = "json_extract", .args = try b.e.arena.dupe(*const Expr, &.{ try b.e.node_(.{ .column = of }), try b.e.node_(.{ .string = name.name }) }) } });
+        if (!whole.is(.record) and !whole.is(.choice)) return null;
         return try b.e.node_(.{ .call = .{ .name = "struct_extract", .args = try b.e.arena.dupe(*const Expr, &.{ try b.e.node_(.{ .column = of }), try b.e.node_(.{ .string = name.name }) }) } });
     }
 
@@ -2371,6 +2374,7 @@ pub const Block = struct {
     fn textual(b: *Block, arg: NodeIndex) Error!NodeIndex {
         const n = b.at(arg);
         if (n.op == .null or n.type.isText()) return arg;
+        if (n.type.is(.json)) return b.withType(arg, .{ .kind = .varchar });
         return if (n.type.is(.member)) b.toText(arg) else b.fail("{s} is not a string", .{n.type.word()});
     }
 
@@ -2518,7 +2522,12 @@ pub const Block = struct {
                 };
                 return b.lookup(try b.value(x.value), .{ .like = try .init(b.e.arena, pattern) });
             },
-            .cast => |x| return b.castTo(try b.value(x.value), x.type, x.strict),
+            .cast => |x| {
+                const arg = try b.value(x.value);
+                // The bits of an integer are as many as DuckDB has for it.
+                const sized = x.type.is(.bits) and b.at(arg).type.kind == .bigint and b.at(arg).op != .null;
+                return b.castTo(if (sized) try b.withType(arg, try b.declared(x.value)) else arg, x.type, x.strict);
+            },
             .call => |x| return b.call(x.name, x.args),
         }
     }
@@ -2588,7 +2597,11 @@ pub const Block = struct {
     }
 
     fn isNumeric(t: Type) bool {
-        return isNumber(t) or t.kind == .double or t.is(.wide);
+        return boxed.isNumeric(t);
+    }
+
+    fn isLarge(t: Type) bool {
+        return t.is(.wide) or t.is(.big);
     }
 
     fn toDouble(b: *Block, index: NodeIndex) Error!NodeIndex {
@@ -2601,7 +2614,7 @@ pub const Block = struct {
             result.type.bits = 64;
             return b.add(result);
         }
-        if (n.type.is(.wide)) return b.convertTo(index, .{ .kind = .double }, true);
+        if (isLarge(n.type)) return b.convertTo(index, .{ .kind = .double }, true);
         if (!isNumber(n.type)) return b.fail("{s} is not a number", .{n.type.word()});
         if (b.constantOf(index)) |v| {
             const unit: f64 = @floatFromInt(table.pow10(n.type.scale));
@@ -2752,6 +2765,7 @@ pub const Block = struct {
             .pow => return b.float(.pow, try b.toDouble(left), try b.toDouble(right)),
             .int_div, .mod => {
                 const by_double = b.at(left).type.kind == .double or b.at(right).type.kind == .double;
+                if (!by_double and (b.at(left).type.is(.big) or b.at(right).type.is(.big))) if (try b.bigMath(if (op == .mod) &kinds.big.mod else &kinds.big.div, left, right)) |node| return node;
                 if (!by_double and (b.at(left).type.is(.wide) or b.at(right).type.is(.wide))) return b.wideMath(if (op == .mod) &functions.wide.mod else &functions.wide.div, left, right);
                 if (!by_double and (op == .mod or b.at(left).type.scale + b.at(right).type.scale == 0)) return b.divide(op == .mod, left, right);
                 const names = if (op == .mod) "float_rest" else "float_divide";
@@ -2795,9 +2809,89 @@ pub const Block = struct {
         var to = (try boxed.common(b.e.arena, l.type, r.type)).?;
         const scale: usize = if (f == &functions.wide.mul) @as(usize, l.type.scale) + r.type.scale else to.scale;
         if (scale > 38) return b.fail("a product with more than 38 decimals is not supported", .{});
-        to = if (scale == 0 and !isDecimal(l.type) and !isDecimal(r.type)) .huge else .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = @intCast(scale) };
+        to = if (b.isUnsigned(left, right)) .unsigned else if (scale == 0 and !isDecimal(l.type) and !isDecimal(r.type)) .huge else .{ .kind = .varchar, .form = .wide, .precision = 38, .scale = @intCast(scale) };
         if (f == &functions.wide.div and scale > 0) return b.fail("// of decimals is not supported yet", .{});
         return b.runTo(f, &.{ left, right }, to, true);
+    }
+
+    /// Null if one side has digits after the point, which makes it a DOUBLE.
+    fn bigMath(b: *Block, f: *const functions.Function, left: NodeIndex, right: NodeIndex) Error!?NodeIndex {
+        const to = (try boxed.common(b.e.arena, b.at(left).type, b.at(right).type)) orelse return null;
+        if (!to.is(.big)) return null;
+        return try b.runTo(f, &.{ try b.castTo(left, to, true), try b.castTo(right, to, true) }, to, true);
+    }
+
+    /// Whether the result is a UBIGINT: both sides are, or one of them is a constant.
+    fn isUnsigned(b: *Block, left: NodeIndex, right: NodeIndex) bool {
+        var any = false;
+        for ([_]NodeIndex{ left, right }) |node| {
+            const n = b.at(node);
+            if (n.type.is(.wide) and n.type.precision == Type.unsigned.precision) {
+                any = true;
+            } else if (n.type.kind != .bigint or (b.constantOf(node) orelse return false) < 0) return false;
+        }
+        return any;
+    }
+
+    /// The functions of `kind.zig`. Null if the values are of other types.
+    fn kindly(b: *Block, name: []const u8, args: []const *const Expr) Error!?NodeIndex {
+        const arena = b.e.arena;
+        const is = std.ascii.eqlIgnoreCase;
+        const text: Type = .{ .kind = .varchar };
+        const bits: Type = .{ .kind = .varchar, .form = .bits };
+        if (is(name, "union_value") and args.len > 0) {
+            if (args.len != 2) return b.fail("union_value takes one member", .{});
+            const arg = try b.value(args[1]);
+            const parts = try arena.create(table.Parts);
+            parts.* = .{ .names = try arena.dupe([]const u8, &.{args[0].string}), .types = try arena.dupe(Type, &.{b.typeOrUnknown(arg)}) };
+            return try b.runTo(&kinds.union_value, &.{arg}, .{ .kind = .varchar, .form = .choice, .parts = parts }, true);
+        }
+        if (args.len == 1 and is(name, "make_timestamp_ns")) return try b.runTo(&kinds.nanos_make, &.{try b.value(args[0])}, .{ .kind = .varchar, .form = .nanos }, true);
+        const names = [_][]const u8{ "union_tag", "union_extract", "struct_extract", "epoch_ns", "bits_and", "bits_or", "xor", "bits_not", "bits_left", "bits_right", "bit_count", "get_bit", "set_bit", "bit_length", "length", "len", "octet_length", "bit_position", "bitstring" };
+        const mine = for (names) |n| {
+            if (is(name, n)) break true;
+        } else false;
+        if (!mine or args.len == 0) return null;
+        const nodes = try arena.alloc(NodeIndex, args.len);
+        nodes[0] = try b.value(args[0]);
+        if (is(name, "bitstring") and b.at(nodes[0]).type.isText()) nodes[0] = try b.castTo(nodes[0], bits, true);
+        const t = b.at(nodes[0]).type;
+        if (t.is(.json) and is(name, "struct_extract")) return try b.call("json_extract", args);
+        const own = t.is(.choice) or t.is(.bits) or t.is(.nanos) or isLarge(t);
+        if (!own and args.len < 2) return null;
+        for (nodes[1..], args[1..]) |*node, arg| node.* = try b.value(arg);
+        const second = if (args.len > 1) b.at(nodes[1]).type else t;
+        if (t.is(.choice)) {
+            const parts = t.parts.?;
+            if (is(name, "union_tag") and args.len == 1) {
+                const list = try arena.create(table.Parts);
+                list.* = .{ .names = parts.names };
+                return try b.runTo(&kinds.union_tag, nodes, .{ .kind = .varchar, .form = .member, .parts = list }, true);
+            }
+            if (args.len != 2 or (!is(name, "union_extract") and !is(name, "struct_extract"))) return null;
+            const wanted = b.textOf(nodes[1]) orelse return b.fail("{s} needs the name of a member", .{name});
+            for (parts.names, 0..) |n, i| if (is(n, wanted))
+                return try b.runTo(&kinds.union_member, &.{ nodes[0], try b.constantNode(.{ .kind = .bigint }, @intCast(i)) }, parts.types[i], true);
+            return b.fail("the union has no member {s}", .{wanted});
+        }
+        if (t.is(.nanos)) return if (is(name, "epoch_ns")) try b.runFunction(&kinds.nanos_epoch, nodes) else null;
+        for (&kinds.bit_functions) |*f| if (is(f.name, name) and f.takes.len == args.len) {
+            if (f.takes.len == 1 or f.takes[1] == .int) {
+                if (!t.is(.bits) and !isLarge(t)) return null;
+                if (t.is(.big)) nodes[0] = try b.castTo(nodes[0], .huge, true);
+                return try b.runTo(f, nodes, b.at(nodes[0]).type, true);
+            }
+            const to: Type = if (t.is(.bits) or second.is(.bits)) bits else if (isLarge(t) or isLarge(second)) (if (b.isUnsigned(nodes[0], nodes[1])) .unsigned else .huge) else return null;
+            for (nodes) |*node| node.* = try b.castTo(node.*, to, true);
+            return try b.runTo(f, nodes, to, true);
+        };
+        if (is(name, "bit_position")) for (nodes) |*node| {
+            if (b.at(node.*).type.same(text) and (t.is(.bits) or second.is(.bits))) node.* = try b.castTo(node.*, bits, true);
+        };
+        if (!b.at(nodes[0]).type.is(.bits) and !(is(name, "bit_count") and t.is(.wide))) return null;
+        for (&kinds.of_bits) |*f| if (is(f.name, name) and f.takes.len == args.len)
+            return if (f.gives == .any) try b.runTo(f, nodes, bits, true) else try b.runFunction(f, nodes);
+        return null;
     }
 
     fn isDecimal(t: Type) bool {
@@ -2845,6 +2939,7 @@ pub const Block = struct {
             const n = b.at(to);
             const given: Type = if (n.op == .null and n.type.kind == .bigint) .{ .kind = .timestamp } else n.type;
             const moment = given.kind == .timestamp or given.kind == .date;
+            if ((given.is(.nanos) or given.is(.clock)) and (op == .add or r.is(.interval))) return try b.runTo(if (op == .add) &kinds.move.add else &kinds.move.sub, &.{ to, by }, given, true);
             if (given.isZoned() and (op == .add or r.is(.interval))) return try b.runTo(if (op == .add) &functions.span.add else &functions.span.sub, &.{ to, by }, given, true);
             if ((moment or given.kind == .time or given.is(.interval)) and (op == .add or r.is(.interval)))
                 return try b.runTo(if (op == .add) &functions.span.add else &functions.span.sub, &.{ if (given.kind == .date) try b.time(to, .to_timestamp) else to, by }, if (moment) .{ .kind = .timestamp } else if (given.kind == .time) given else interval, true);
@@ -2857,8 +2952,26 @@ pub const Block = struct {
         }
         if (op == .sub and (l.kind == .timestamp or r.kind == .timestamp) and b.isMoment(left) and b.isMoment(right))
             return try b.runFunction(&functions.span.between, &.{ try b.time(left, .to_timestamp), try b.time(right, .to_timestamp) });
+        if (op == .add and ((l.kind == .date and r.is(.clock)) or (l.is(.clock) and r.kind == .date)))
+            return try b.withType(try b.runFunction(&kinds.date_and_clock, if (l.kind == .date) &.{ left, right } else &.{ right, left }), b.e.zone().typeOf());
         if (op == .add and l.kind == .date and r.kind == .time) return try b.runFunction(&functions.date_and_time, &.{ left, right });
         if (op == .add and l.kind == .time and r.kind == .date) return try b.runFunction(&functions.date_and_time, &.{ right, left });
+        if (l.is(.nanos) or r.is(.nanos)) {
+            const plain: Type = .{ .kind = .timestamp };
+            return try b.specialArith(op, if (l.is(.nanos)) try b.castTo(left, plain, true) else left, if (r.is(.nanos)) try b.castTo(right, plain, true) else right);
+        }
+        if (l.is(.big) or r.is(.big)) {
+            if (try b.bigMath(switch (op) {
+                .add => &kinds.big.add,
+                .sub => &kinds.big.sub,
+                .mul => &kinds.big.mul,
+            }, left, right)) |node| return node;
+            return try b.float(switch (op) {
+                .add => .add,
+                .sub => .sub,
+                .mul => .mul,
+            }, try b.toDouble(left), try b.toDouble(right));
+        }
         const large = op == .mul and isNumber(l) and isNumber(r) and l.scale + r.scale > 18;
         if (l.is(.wide) or r.is(.wide) or large) return try b.wideMath(switch (op) {
             .add => &functions.wide.add,
@@ -3197,6 +3310,7 @@ pub const Block = struct {
         if (n.op == .null) return b.nullNode(.{ .kind = kind });
         if (n.type.kind == .varchar) if (b.textOf(arg)) |text|
             return b.time(try b.constantNode(.{ .kind = .timestamp }, table.readTimestamp(text) orelse return b.fail("'{s}' is not a timestamp", .{text})), what);
+        if (n.type.is(.nanos)) return b.time(try b.convertTo(arg, .{ .kind = .timestamp }, true), what);
         if (n.type.kind != .date and n.type.kind != .timestamp) return b.fail("{s} is not a date or timestamp", .{n.type.word()});
         if (n.type.isZoned()) {
             const plain: Type = .{ .kind = .timestamp };
@@ -3290,7 +3404,8 @@ pub const Block = struct {
             }
             return null;
         };
-        const given = try b.value(arg_expr);
+        var given = try b.value(arg_expr);
+        if (b.at(given).type.is(.clock)) given = try b.castTo(given, .{ .kind = .time }, true);
         const kind = b.at(given).type;
         if ((kind.kind == .time or kind.is(.interval)) and b.at(given).op != .null) {
             if (what != .part) return b.fail("{s} has no part {s}", .{ kind.word(), name });
@@ -3409,6 +3524,12 @@ pub const Block = struct {
 
     /// How far the zone of the session is from UTC.
     fn offsetPart(b: *Block, part: []const u8, given: NodeIndex) Error!NodeIndex {
+        if (b.at(given).type.is(.clock)) {
+            const offset = try b.runFunction(&kinds.clock_offset, &.{given});
+            const seconds = try b.constantNode(.{ .kind = .bigint }, if (part.len == "timezone".len) 1 else if (std.ascii.endsWithIgnoreCase(part, "hour")) 3600 else 60);
+            const units = try b.divide(false, offset, seconds);
+            return if (std.ascii.endsWithIgnoreCase(part, "minute")) b.divide(true, units, try b.constantNode(.{ .kind = .bigint }, 60)) else units;
+        }
         if (!b.at(given).type.isZoned()) return b.fail("only a time with a zone has a {s}", .{part});
         const unit: i64, const most: i64 = if (part.len == "timezone".len) .{ 1, std.math.maxInt(i64) } else if (std.ascii.endsWithIgnoreCase(part, "hour")) .{ 3600, 100 } else .{ 60, 60 };
         const whole: Type = .{ .kind = .bigint };
@@ -3555,6 +3676,11 @@ pub const Block = struct {
                     const element = t orelse return b.typeOrUnknown(try b.value(x));
                     return if (is(c.name, "array_value")) arrayOf(arena, element, @intCast(c.args.len)) else nesting.listOf(arena, element);
                 }
+                if (is(c.name, "union_value") and c.args.len == 2) {
+                    const parts = try arena.create(table.Parts);
+                    parts.* = .{ .names = try arena.dupe([]const u8, &.{c.args[0].string}), .types = try arena.dupe(Type, &.{try b.declared(c.args[1])}) };
+                    return .{ .kind = .varchar, .form = .choice, .parts = parts };
+                }
                 if (is(c.name, "struct_pack") or is(c.name, "row")) {
                     const step: usize = if (is(c.name, "row")) 1 else 2;
                     const types = try arena.alloc(Type, c.args.len / step);
@@ -3587,7 +3713,7 @@ pub const Block = struct {
         if (n.op == .null) return b.nullNode(to);
         if (to.isText()) return b.toText(arg);
         if (n.type.same(to)) return arg;
-        if (n.type.isBoxed() or to.isBoxed() or n.type.isZoned() or to.isZoned() or (n.type.kind != .varchar and to.kind == .time)) {
+        if (n.type.isBoxed() or to.isBoxed() or n.type.isZoned() or to.isZoned() or (to.kind == .timestamp and to.bits != 64) or (n.type.kind != .varchar and to.kind == .time)) {
             if (to.isZoned() and n.type.isText()) {
                 // A text may name a zone.
                 const named = for (if (b.constantOf(arg) == null) n.strings.?.items else &.{b.textOf(arg).?}) |text| {
@@ -3656,6 +3782,7 @@ pub const Block = struct {
                 .can_fail = r.can_fail or strict,
             });
         }
+        if (n.type.kind == .timestamp and to.kind == .timestamp) return b.withType(arg, to);
         if (n.type.kind == to.kind) return arg;
         if (n.type.kind == .boolean and isNumeric(to)) {
             const condition_ = if (n.isCondition()) arg else try b.add(.{ .type = n.type, .op = .{ .truth = arg }, .min = 0, .max = 1, .nullable = n.nullable, .can_fail = n.can_fail });
@@ -3670,6 +3797,7 @@ pub const Block = struct {
     /// Whether some values of a type are those of another. Which, the cast itself finds out.
     fn castable(from: Type, to: Type) bool {
         if (from.isText() or to.isText() or from.same(to) or from.isUnknown()) return true;
+        if (kinds.known(from, to)) return kinds.castable(from, to);
         if (boxed.isNumeric(from) or from.kind == .boolean) return boxed.isNumeric(to) or to.kind == .boolean;
         if (from.kind == .timestamp or from.kind == .date) return to.kind == .timestamp or to.kind == .date or (to.kind == .time and from.kind == .timestamp);
         const a = from.parts orelse return false;
@@ -3797,7 +3925,10 @@ pub const Block = struct {
         }
         if (name.ptr == sql.row_in_any.ptr) return b.inByRow(args[0].scalar, args[1].call.args);
         if (sql.isUnnest(&.{ .call = .{ .name = name, .args = args } })) return b.e.diag.failAt(name, "unnest is only supported in the SELECT list and in FROM", .{});
+        if (try b.kindly(name, args)) |node| return node;
+        if (args.len == 1 and (is(name, "timezone_hour") or is(name, "timezone_minute"))) return b.offsetPart(name, try b.value(args[0]));
         if (try b.nested(name, args)) |node| return node;
+        if (is(name, "json") or is(name, "json_extract") or is(name, "json_extract_path")) return b.withType(try b.function(name, args), .{ .kind = .varchar, .form = .json });
         if (args.len == 0 and is(name, "random")) return b.randomNumbers();
         if (args.len == 1 and is(name, "repeatable")) return b.repeatableNumbers(try b.value(args[0]));
         if (args.len == 0 and (is(name, "uuid") or is(name, "gen_random_uuid"))) return b.runFunction(&functions.random_uuid, &.{ try b.randomNumbers(), try b.randomNumbers() });
@@ -3997,6 +4128,7 @@ pub const Block = struct {
                 .abs => {
                     if (n.op == .null) return arg;
                     if (n.type.is(.wide)) return b.runTo(&functions.wide.abs, &.{arg}, n.type, true);
+                    if (n.type.is(.big)) return b.castTo(try b.call("abs", &.{try b.e.node_(.{ .cast = .{ .value = args[0], .type = .{ .kind = .double } } })}), .{ .kind = .double }, true);
                     const zero = try b.constantNode(.{ .kind = .bigint }, 0);
                     var both_ = [2]NodeIndex{ try b.arith(.sub, zero, arg), arg };
                     return b.case(&.{try b.compare(.lt, arg, zero)}, &both_);
@@ -4629,7 +4761,11 @@ pub const Block = struct {
 
     fn otherAggregate(b: *Block, m: *const Expr.More) Error!*const Other {
         const arena = b.e.arena;
-        const f = &aggregation.list[m.function];
+        var f = &aggregation.list[m.function];
+        if (f.needs == .whole and m.args.len == 1 and std.mem.startsWith(u8, f.name, "bit_")) {
+            const t = b.at(try b.value(m.args[0])).type;
+            if (t.is(.bits) or t.is(.wide)) f = &aggregation.list[aggregation.find(try std.fmt.allocPrint(arena, "bytes{s}", .{f.name[3..]})).?];
+        }
         if (m.args.len < f.args and !(m.args.len == 0 and std.mem.eql(u8, f.name, "count"))) return b.fail("{s} needs a value for each row", .{f.name});
         const args = try arena.alloc(NodeIndex, m.args.len);
         for (args, m.args, 0..) |*to, e, i| {
@@ -4641,7 +4777,7 @@ pub const Block = struct {
                 .number => if (!isNumeric(t)) return b.fail("{s} of {s} is not supported", .{ f.name, t.word() }),
                 .whole => if (t.kind != .bigint) return b.fail("{s} of {s} is not supported", .{ f.name, t.word() }),
             };
-            if (t.is(.wide) and f.needs == .number and f.gives != .wide) node = try b.toDouble(node);
+            if (isLarge(t) and f.needs == .number and f.gives != .wide and f.gives != .own and f.gives != .same) node = try b.toDouble(node);
             if (t.kind == .varchar and (f.gives != .text or m.distinct) and b.at(node).type.kind == .varchar) node = try b.canonical(node);
             if (b.at(node).type.kind == .varchar and f.compares == i) node = try sorted(b, node);
             to.* = node;
@@ -4669,7 +4805,7 @@ pub const Block = struct {
         }
         const t: Type = if (args.len > 0) b.at(args[0]).type else .{ .kind = .bigint };
         var info: run.ColumnInfo = .{ .name = "", .type = switch (f.gives) {
-            .same => t,
+            .same, .own => t,
             .double => .{ .kind = .double },
             .int => .{ .kind = .bigint },
             .text => .{ .kind = .varchar },
@@ -4732,15 +4868,15 @@ pub const Block = struct {
                 if (n.op == .null) continue;
                 const k = n.type.kind;
                 const fit = switch (kind) {
-                    .text => n.type.isText() or n.type.is(.member),
+                    .text => n.type.isText() or n.type.is(.member) or n.type.is(.json),
                     .time => k == .time or b.textOf(node.*) != null,
                     .blob => n.type.is(.blob),
                     .uuid => n.type.is(.uuid),
                     .interval => n.type.is(.interval),
                     .any => true,
                     .int => k == .bigint,
-                    .double => k == .double or isNumber(n.type) or n.type.is(.wide),
-                    .date, .timestamp => k == .date or k == .timestamp or b.textOf(node.*) != null,
+                    .double => k == .double or isNumber(n.type) or isLarge(n.type),
+                    .date, .timestamp => k == .date or k == .timestamp or n.type.is(.nanos) or b.textOf(node.*) != null,
                     .boolean => k == .boolean,
                 };
                 if (!fit) break false;

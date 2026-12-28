@@ -281,6 +281,13 @@ fn newRows(db: *Database, e: *Engine, i: sql.Insert, t: *const Table, pending: *
     return addRows(db, e, i.name, t, rows, targets, i.conflict, pending);
 }
 
+/// The type of the column that a value is for, if that is a union.
+fn unionAt(t: *const Table, names: []const []const u8, i: usize) ?table.Type {
+    const column = if (names.len == 0) i else if (i < names.len) t.find(names[i]) orelse return null else return null;
+    if (column >= t.columns.len or !t.columns[column].type.is(.choice)) return null;
+    return t.columns[column].type;
+}
+
 /// Puts the defaults of the columns where VALUES has DEFAULT.
 fn fillDefaults(db: *Database, arena: Allocator, t: *const Table, names: []const []const u8, q: *const sql.Select) !*const sql.Select {
     if (q.from.len != 1 or q.from[0].* != .values) return q;
@@ -294,8 +301,8 @@ fn fillDefaults(db: *Database, arena: Allocator, t: *const Table, names: []const
     const rows = try arena.alloc([]const *const Expr, values.rows.len);
     for (rows, values.rows) |*to, row| {
         to.* = row;
-        for (row) |x| {
-            if (isDefault(x)) break;
+        for (row, 0..) |x, i| {
+            if (isDefault(x) or unionAt(t, names, i) != null) break;
         } else continue;
         any = true;
         const own = try arena.dupe(*const Expr, row);
@@ -303,6 +310,9 @@ fn fillDefaults(db: *Database, arena: Allocator, t: *const Table, names: []const
             const column = if (names.len == 0) i else if (i < names.len) t.find(names[i]) orelse return db.noColumn(arena, t, names[i]) else t.columns.len;
             if (column >= t.columns.len) return db.diag.fail("there are more values than columns", .{});
             x.* = try defaultOf(db, arena, t, column);
+        } else if (unionAt(t, names, i)) |choice| {
+            // Rows with other members have no type that fits all of them.
+            x.* = try node(arena, .{ .cast = .{ .value = x.*, .type = choice } });
         };
         to.* = own;
     }

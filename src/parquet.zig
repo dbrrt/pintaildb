@@ -546,8 +546,8 @@ const Tree = struct {
         l.path = path;
         l.definitions = definitions;
         l.repetitions = repetitions;
-        if (l.unsigned and l.physical == .int64 and t.isLarge(index)) {
-            l.type = .huge;
+        if (l.unsigned and l.physical == .int64 and l.type.bits == 63 and l.problem == null) {
+            l.type = .unsigned;
             l.boxing = .unsigned;
         }
         // A list of nothing but NULL.
@@ -592,13 +592,6 @@ const Tree = struct {
         return .{ .type = try listing.recordOf(t.arena, names, types), .kind = .record, .there = definitions, .first = children[0].first, .end = children[children.len - 1].end, .children = children };
     }
 
-    /// Whether the footer says that a column has integers that need all 64 bits.
-    fn isLarge(t: *const Tree, index: u32) bool {
-        for (t.file.groups) |g| {
-            if (index < g.chunks.len and g.chunks[index].max.len == 8 and g.chunks[index].max[7] >= 128) return true;
-        }
-        return false;
-    }
 };
 
 const Element = struct {

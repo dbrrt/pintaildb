@@ -8,6 +8,7 @@ const std = @import("std");
 const table = @import("table.zig");
 const write = @import("write.zig");
 const zones = @import("zone.zig");
+const kinds = @import("kind.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Type = table.Type;
@@ -42,6 +43,7 @@ pub fn rescale(v: i128, from: u8, to: u8) ?i128 {
 
 /// Whether the digits of a value are not more than its type allows.
 pub fn fitsWide(v: i128, t: Type) bool {
+    if (t.precision == Type.unsigned.precision) return v >= 0 and v <= std.math.maxInt(u64);
     return t.precision > 38 or @abs(v) < @as(u128, @intCast(power(t.precision)));
 }
 
@@ -197,6 +199,20 @@ pub fn common(arena: Allocator, x: Type, y: Type) Allocator.Error!?Type {
     if (x.isUnknown()) return y;
     if (y.isUnknown()) return x;
     const wide = x.is(.wide) or y.is(.wide);
+    if (x.is(.json) or y.is(.json)) return .{ .kind = .varchar, .form = .json };
+    if (x.is(.big) or y.is(.big)) {
+        if (!isNumeric(x) or !isNumeric(y)) return null;
+        const own = if (x.is(.big)) x else y;
+        const other = if (x.is(.big)) y else x;
+        if (other.is(.big)) return .{ .kind = .varchar, .form = .big };
+        return if (other.scale > 0 or other.kind == .double or other.kind == .decimal) .{ .kind = .double } else own;
+    }
+    if (x.is(.nanos) and (y.kind == .date or y.kind == .timestamp)) return if (y.isZoned()) y else x;
+    if (y.is(.nanos) and (x.kind == .date or x.kind == .timestamp)) return if (x.isZoned()) x else y;
+    if (x.kind == .timestamp and y.kind == .timestamp and !x.isZoned() and !y.isZoned()) return .{ .kind = .timestamp };
+    if ((x.is(.clock) and y.kind == .time) or (x.kind == .time and y.is(.clock))) return .{ .kind = .varchar, .form = .clock };
+    if (x.is(.choice) and !y.is(.choice)) return if (kinds.memberFor(y, x) != null) x else null;
+    if (y.is(.choice) and !x.is(.choice)) return if (kinds.memberFor(x, y) != null) y else null;
     if (isNumeric(x) and isNumeric(y)) {
         if (x.kind == .double or y.kind == .double) {
             const double = (x.kind == .double and x.bits == 64) or (y.kind == .double and y.bits == 64);
@@ -225,7 +241,7 @@ pub fn common(arena: Allocator, x: Type, y: Type) Allocator.Error!?Type {
 }
 
 pub fn isNumeric(t: Type) bool {
-    return t.kind == .bigint or t.kind == .decimal or t.kind == .double or t.is(.wide);
+    return t.kind == .bigint or t.kind == .decimal or t.kind == .double or t.is(.wide) or t.is(.big);
 }
 
 // --- Lists, structs and maps
@@ -280,6 +296,8 @@ fn sizeOf(t: Type) ?usize {
     return switch (t.form) {
         .wide => 16,
         .interval => 32,
+        .clock => 12,
+        .nanos => 8,
         else => null,
     };
 }
@@ -349,6 +367,7 @@ pub fn cast(arena: Allocator, from: Type, to: Type, cell: Cell) Allocator.Error!
         if (to.kind == .varchar) return .{ .bytes = try parse(arena, cell.bytes, to) orelse return null };
         return .{ .int = table.parseValue(cell.bytes, to) orelse return null };
     }
+    if (kinds.known(from, to)) return kinds.cast(arena, from, to, cell);
     if (from.kind == .varchar and to.kind == .varchar and from.form != .wide) {
         const inner = from.parts orelse return null;
         const outer = to.parts orelse return null;
@@ -374,7 +393,7 @@ pub fn cast(arena: Allocator, from: Type, to: Type, cell: Cell) Allocator.Error!
         if (@abs(local.int) >= table.infinite_time) return local;
         return .{ .int = zones.of(to).toUtc(local.int) };
     }
-    if (from.kind == .timestamp and to.kind == .timestamp) return cell;
+    if (from.kind == .timestamp and to.kind == .timestamp) return .{ .int = table.roundMoment(cell.int, to) };
     if (from.kind == .date and to.kind == .timestamp) return .{ .int = if (@abs(cell.int) >= table.infinite_date) @as(i64, std.math.sign(cell.int)) * table.infinite_time else std.math.mul(i64, cell.int, table.day_micros) catch return null };
     if (from.kind == .timestamp and @abs(cell.int) >= table.infinite_time) return if (to.kind == .date) .{ .int = @as(i64, std.math.sign(cell.int)) * table.infinite_date } else null;
     if (from.kind == .timestamp and to.kind == .date) return .{ .int = @divFloor(cell.int, table.day_micros) };
@@ -421,6 +440,7 @@ pub fn print(arena: Allocator, w: *Writer, t: Type, bytes: []const u8) PrintErro
         .member => try w.writeAll(bytes[@min(2, bytes.len)..]),
         .wide => try printWide(w, wideOf(bytes), t.scale),
         .interval => try printInterval(w, intervalOf(bytes)),
+        .big, .bits, .choice, .json, .clock, .nanos => try kinds.print(arena, w, t, bytes),
         .blob => for (bytes) |c| {
             if (std.ascii.isPrint(c) and c != '\\' and c != '\'' and c != '"') try w.writeByte(c) else try w.print("\\x{X:0>2}", .{c});
         },
@@ -445,7 +465,9 @@ pub fn print(arena: Allocator, w: *Writer, t: Type, bytes: []const u8) PrintErro
                     try writeQuoted(w, parts.names[i]);
                     try w.writeAll(": ");
                 }
-                try printInside(arena, w, parts.types[if (t.form == .record) i else 0], cell);
+                const own = parts.types[if (t.form == .record) i else 0];
+                // Without quotes, as in DuckDB.
+                if (t.form == .list and own.is(.json)) try printCell(arena, w, own, cell) else try printInside(arena, w, own, cell);
             }
             try w.writeByte(if (t.form == .list) ']' else if (unnamed) ')' else '}');
         },
@@ -453,7 +475,7 @@ pub fn print(arena: Allocator, w: *Writer, t: Type, bytes: []const u8) PrintErro
 }
 
 fn printInside(arena: Allocator, w: *Writer, t: Type, cell: Cell) PrintError!void {
-    if (t.kind == .varchar and (t.form == .list or t.form == .record or t.form == .map or t.form == .wide)) return printCell(arena, w, t, cell);
+    if (t.kind == .varchar and (t.form == .list or t.form == .record or t.form == .map or t.form == .wide or t.form == .big or t.form == .choice)) return printCell(arena, w, t, cell);
     if (cell == .null or t.kind == .bigint or t.kind == .decimal or t.kind == .double) return printCell(arena, w, t, cell);
     var out: Writer.Allocating = .init(arena);
     try printCell(arena, &out.writer, t, cell);
@@ -491,6 +513,16 @@ pub fn printJson(arena: Allocator, w: *Writer, t: Type, cell: Cell) PrintError!v
     switch (t.form) {
         .text => try write.writeJsonText(w, bytes),
         .wide => try printWide(w, wideOf(bytes), t.scale),
+        .json => try w.writeAll(if (bytes.len == 0) "null" else bytes),
+        .big => try kinds.print(arena, w, t, bytes),
+        .choice => {
+            const i, const inner = try kinds.memberOf(arena, t, bytes) orelse return w.writeAll("null");
+            try w.writeByte('{');
+            try write.writeJsonText(w, t.parts.?.names[i]);
+            try w.writeByte(':');
+            try printJson(arena, w, t.parts.?.types[i], inner);
+            try w.writeByte('}');
+        },
         .list, .record, .map => {
             const parts = t.parts orelse return w.writeAll("null");
             const array = t.form == .list or (t.form == .record and parts.names.len == 0);
@@ -537,6 +569,7 @@ pub fn parse(arena: Allocator, given: []const u8, t: Type) Allocator.Error!?[]co
             return if (fitsWide(v, t)) try arena.dupe(u8, &putWide(v)) else null;
         },
         .interval => return try arena.dupe(u8, &putInterval(parseInterval(text) orelse return null)),
+        .big, .bits, .choice, .json, .clock, .nanos => return kinds.parse(arena, text, t),
         .uuid => {
             var from = text;
             if (from.len > 1 and from[0] == '{' and from[from.len - 1] == '}') from = from[1 .. from.len - 1];

@@ -954,6 +954,12 @@ fn formCode(form: table.Form) u8 {
         .record => 7,
         .map => 8,
         .zoned => 9,
+        .big => 10,
+        .bits => 11,
+        .choice => 12,
+        .json => 13,
+        .clock => 14,
+        .nanos => 15,
     };
 }
 
@@ -989,15 +995,17 @@ fn decodeType(in: *In, arena: Allocator, from: u32, depth: usize) error{ OutOfMe
         },
         .decimal => if (t.bits != 64 or t.precision < 1 or t.precision > 18 or t.scale > t.precision) return error.Damaged,
         .double => if ((t.bits != 64 and t.bits != 32) or t.scale != 0) return error.Damaged,
+        .timestamp => if ((t.bits != 64 and (t.bits < 61 or t.bits > 62)) or t.scale != 0) return error.Damaged,
         else => if (t.bits != 64 or (t.scale != 0 and !t.is(.wide))) return error.Damaged,
     }
-    if (t.is(.wide) and (t.precision < 1 or t.precision > 39 or t.scale > @min(t.precision, 38))) return error.Damaged;
+    if (t.is(.wide) and (t.precision < 1 or t.precision > 40 or t.scale > @min(t.precision, 38) or (t.precision > 38 and t.scale > 0))) return error.Damaged;
+    if (t.is(.big) and t.precision != 18 and t.precision != 41) return error.Damaged;
     if (if (t.isZoned()) t.kind != .timestamp else t.kind != .varchar and t.form != .text) return error.Damaged;
     const names: usize, const types: usize = switch (t.form) {
         .member => .{ 1, 0 },
         .list => .{ 0, 1 },
         .map => .{ 0, 1 },
-        .record => .{ 1, 1 },
+        .record, .choice => .{ 1, 1 },
         else => return t,
     };
     const parts = try arena.create(table.Parts);
@@ -1009,7 +1017,8 @@ fn decodeType(in: *In, arena: Allocator, from: u32, depth: usize) error{ OutOfMe
     const own_names = try arena.alloc([]const u8, n - size);
     for (own_names) |*name| name.* = try arena.dupe(u8, try in.text());
     const m = try in.int(u32);
-    if (m > in.bytes.len or (types == 0) != (m == 0) or (t.form != .record and m > 1)) return error.Damaged;
+    if (m > in.bytes.len or (types == 0) != (m == 0) or (t.form != .record and t.form != .choice and m > 1)) return error.Damaged;
+    if (t.form == .choice and (n != m or n == 0 or n > 256)) return error.Damaged;
     if (t.form == .record and n != 0 and n != m) return error.Damaged;
     const own_types = try arena.alloc(table.Type, m);
     for (own_types) |*x| x.* = try decodeType(in, arena, from, depth + 1);
@@ -1367,23 +1376,31 @@ test "a query that needs only some groups of a table" {
     };
 }
 
+const large_query =
+    "SELECT * FROM t ORDER BY id LIMIT 5; SELECT * FROM t ORDER BY id DESC LIMIT 5;" ++
+    "SELECT count(*), sum(id), sum(small), count(s), min(s), max(s), sum(length(s)), count(DISTINCT s), min(d), max(d), sum(x), count(b), sum(m), count(f), min(w) FROM t;" ++
+    "SELECT f, count(*), sum(id) FROM t GROUP BY f ORDER BY f; SELECT * FROM e; SHOW TABLES; DESCRIBE t";
+const large_tables = "CREATE TABLE e (a BIGINT NOT NULL, s VARCHAR);" ++
+    "CREATE TABLE t AS SELECT range AS id, CAST(range % 100 AS TINYINT) AS small, CASE WHEN range % 7 > 0 THEN 'text ' || CAST(range AS VARCHAR) END AS s," ++
+    "DATE '2000-01-01' + CAST(range % 5000 AS INTEGER) AS d, CAST(range AS DOUBLE) / 8 AS x, CASE WHEN range > 200000 THEN range % 2 = 0 END AS b," ++
+    "CAST(range AS DECIMAL(15,2)) AS m, CASE WHEN range % 3 > 0 THEN CASE WHEN range % 2 = 0 THEN 'few' ELSE '' END END AS f, range * 5000000000 AS w FROM range(300000)";
+
 test "a database has the same content after it was closed" {
     var p: Place = .{ .dir = testing.tmpDir(.{}) };
     defer p.dir.cleanup();
-    const query =
-        "SELECT * FROM t ORDER BY id LIMIT 5; SELECT * FROM t ORDER BY id DESC LIMIT 5;" ++
-        "SELECT count(*), sum(id), sum(small), count(s), min(s), max(s), sum(length(s)), count(DISTINCT s), min(d), max(d), sum(x), count(b), sum(m), count(f), min(w) FROM t;" ++
-        "SELECT f, count(*), sum(id) FROM t GROUP BY f ORDER BY f; SELECT * FROM e; SHOW TABLES; DESCRIBE t";
-    try p.expectSame("CREATE TABLE e (a BIGINT NOT NULL, s VARCHAR);" ++
-        "CREATE TABLE t AS SELECT range AS id, CAST(range % 100 AS TINYINT) AS small, CASE WHEN range % 7 > 0 THEN 'text ' || CAST(range AS VARCHAR) END AS s," ++
-        "DATE '2000-01-01' + CAST(range % 5000 AS INTEGER) AS d, CAST(range AS DOUBLE) / 8 AS x, CASE WHEN range > 200000 THEN range % 2 = 0 END AS b," ++
-        "CAST(range AS DECIMAL(15,2)) AS m, CASE WHEN range % 3 > 0 THEN CASE WHEN range % 2 = 0 THEN 'few' ELSE '' END END AS f, range * 5000000000 AS w FROM range(300000)", query);
-    try p.expectSame("INSERT INTO t (id, s, f) VALUES (300000, 'new', 'other'), (300001, NULL, NULL)", query);
-    try p.expectSame("UPDATE t SET s = 'changed', small = NULL WHERE id BETWEEN 131070 AND 131075", query);
-    try p.expectSame("DELETE FROM t WHERE id % 1000 = 999 AND id > 150000", query);
-    try p.expectSame("INSERT INTO t SELECT id + 1000000, small, s, d, x, b, m, f, w FROM t WHERE id > 100000", query);
-    try p.expectSame("DELETE FROM t WHERE id > 5; INSERT INTO e VALUES (1, NULL)", query);
-    try p.expectSame("CREATE OR REPLACE TABLE t AS SELECT id + 1 AS id, small, s, d, x, b, m, f, w FROM t; DROP TABLE e; CREATE TABLE e (a INTEGER)", query);
+    try p.expectSame(large_tables, large_query);
+    try p.expectSame("INSERT INTO t (id, s, f) VALUES (300000, 'new', 'other'), (300001, NULL, NULL)", large_query);
+    try p.expectSame("UPDATE t SET s = 'changed', small = NULL WHERE id BETWEEN 131070 AND 131075", large_query);
+}
+
+test "a database has the same content after most of it was deleted" {
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    try p.expectSame(large_tables, large_query);
+    try p.expectSame("DELETE FROM t WHERE id % 1000 = 999 AND id > 150000", large_query);
+    try p.expectSame("INSERT INTO t SELECT id + 1000000, small, s, d, x, b, m, f, w FROM t WHERE id > 100000", large_query);
+    try p.expectSame("DELETE FROM t WHERE id > 5; INSERT INTO e VALUES (1, NULL)", large_query);
+    try p.expectSame("CREATE OR REPLACE TABLE t AS SELECT id + 1 AS id, small, s, d, x, b, m, f, w FROM t; DROP TABLE e; CREATE TABLE e (a INTEGER)", large_query);
     // The space of what is gone is used again.
     const file = try p.dir.dir.openFile(testing.io, "x.db", .{});
     defer file.close(testing.io);

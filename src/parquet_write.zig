@@ -133,11 +133,25 @@ const Stored = struct {
 
     /// Bytes of a `fixed` value.
     fn width(k: Stored) usize {
-        return if (k.type.form == .interval) 12 else 16;
+        return if (k.type.form == .interval) 12 else if (k.isUnsigned()) 8 else 16;
+    }
+
+    /// UBIGINT, whose bytes are those of an INT64.
+    fn isUnsigned(k: Stored) bool {
+        return k.type.same(.unsigned);
+    }
+
+    /// What the file says.
+    fn shown(k: Stored) Physical {
+        return if (k.isUnsigned()) .int64 else k.physical;
     }
 
     /// A value of a varchar as the file has it.
     fn bytesOf(k: Stored, text: []const u8, out: *[16]u8) Error![]const u8 {
+        if (k.isUnsigned()) {
+            std.mem.writeInt(u64, out[0..8], std.math.cast(u64, boxed.wideOf(text)) orelse return error.ValueOutOfRange, .little);
+            return out[0..8];
+        }
         switch (k.type.form) {
             // The highest byte is the first.
             .wide => std.mem.writeInt(i128, out, boxed.wideOf(text), .big),
@@ -167,14 +181,14 @@ const Stored = struct {
 
     fn write(k: Stored, t: *Thrift, name: []const u8, repetition: Repetition) Allocator.Error!void {
         const before = try t.begin(null);
-        try t.int(1, @intFromEnum(k.physical));
-        if (k.physical == .fixed) try t.int(2, @intCast(k.width()));
+        try t.int(1, @intFromEnum(k.shown()));
+        if (k.shown() == .fixed) try t.int(2, @intCast(k.width()));
         try t.int(3, @intFromEnum(repetition));
         try t.text(4, name);
         const converted: ?i64 = switch (k.type.kind) {
             .varchar => switch (k.type.form) {
                 .text => 0,
-                .wide => 5,
+                .wide => if (k.isUnsigned()) 14 else 5,
                 .interval => 21,
                 else => null,
             },
@@ -678,7 +692,7 @@ const Chunk = struct {
         const before = try t.begin(null);
         try t.long(2, 0);
         const meta = try t.begin(3);
-        try t.int(1, @intFromEnum(c.kind.physical));
+        try t.int(1, @intFromEnum(c.kind.shown()));
         try t.list(2, .int, if (c.dictionary) 3 else 2);
         try t.zigzag(Encoding.plain);
         try t.zigzag(Encoding.rle);
