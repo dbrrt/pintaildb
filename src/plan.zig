@@ -76,6 +76,8 @@ pub const Engine = struct {
     now: ?i64 = null,
     /// Results of subqueries in FROM, for others that say the same.
     shared: std.ArrayList(Shared) = .empty,
+    /// What a subquery that is read at the moment can see around it.
+    outer: ?*Outer = null,
     /// Where the times go instead of stderr.
     notes: ?*std.ArrayList([]const u8) = null,
 
@@ -145,7 +147,7 @@ pub const Engine = struct {
     /// Finds the rows that fulfil a condition, and computes values for them.
     pub fn changes(e: *Engine, sources: []const Source, where: ?*const Expr, values: []const *const Expr, columns: []const table.Column) Error!Changes {
         const b = try e.arena.create(Block);
-        b.* = .{ .e = e, .names = null };
+        b.* = .{ .e = e, .names = null, .outer = e.outer };
         for (sources) |s| switch (s) {
             .from => |x| try b.addFrom(x),
             .table => |x| _ = try b.addRelation(.{ .name = x.name, .table = x.table, .kind = .inner }),
@@ -349,7 +351,7 @@ pub const Engine = struct {
 
     fn series(e: *Engine, given: @FieldType(sql.From, "series")) Error!*const Table {
         const b = try e.arena.create(Block);
-        b.* = .{ .e = e, .names = null };
+        b.* = .{ .e = e, .names = null, .outer = e.outer };
         const start_node = try b.value(given.start);
         const end_node = try b.value(given.end);
         if (given.step.* == .interval) return e.timeSeries(given, b, start_node, end_node);
@@ -645,7 +647,7 @@ pub const Engine = struct {
 
     pub fn blockOf(e: *Engine, t: *const Table) Error!*Block {
         const b = try e.arena.create(Block);
-        b.* = .{ .e = e, .names = null };
+        b.* = .{ .e = e, .names = null, .outer = e.outer };
         _ = try b.addRelation(.{ .name = "", .table = t, .kind = .inner });
         return b;
     }
@@ -689,56 +691,6 @@ pub const Engine = struct {
 
     fn pile(e: *Engine, left: *const Table, right: *const Table) Error!*const Table {
         return e.concat(left, right);
-    }
-
-    fn bindOuter(e: *Engine, b: *Block, q: *const sql.Select, row: usize) Error!*const sql.Select {
-        const copy = try e.arena.create(sql.Select);
-        copy.* = q.*;
-        const items = try e.arena.alloc(sql.SelectItem, q.items.len);
-        for (items, q.items) |*to, item| {
-            to.* = item;
-            if (item == .expr) to.expr.expr = try bindExpr(e, b, item.expr.expr, row);
-        }
-        copy.items = items;
-        if (q.where) |w| copy.where = try bindExpr(e, b, w, row);
-        return copy;
-    }
-
-    fn bindExpr(e: *Engine, b: *Block, x: *const Expr, row: usize) Error!*const Expr {
-        if (x.* == .column) {
-            const table_ = x.column.table orelse return x;
-            const known = for (b.relations.items) |r| {
-                if (std.ascii.eqlIgnoreCase(r.name, table_)) break true;
-            } else false;
-            if (!known) return x;
-            const place = try b.resolve(x.column) orelse return x;
-            const r = b.relations.items[place.relation];
-            const id: usize = if (b.settled) |s| s.ids[place.relation][row] else row;
-            try e.fetch(&r.table.columns[place.column], r.table.rows);
-            const cell = run.cellOf(&r.table.columns[place.column], id);
-            return switch (cell) {
-                .null => e.node_(.null),
-                .double => |v| e.node_(.{ .double = v }),
-                .integer => |v| if (r.table.columns[place.column].strings) |s| e.node_(.{ .string = s.items[@intCast(v)] }) else if (r.table.columns[place.column].type.kind == .date) e.node_(.{ .date = @intCast(v) }) else if (r.table.columns[place.column].type.kind == .timestamp) e.node_(.{ .timestamp = @intCast(v) }) else e.node_(.{ .number = .{ .value = @intCast(v), .scale = r.table.columns[place.column].type.scale } }),
-            };
-        }
-        const copy = try e.arena.create(Expr);
-        copy.* = x.*;
-        switch (copy.*) {
-            .binary => |*v| {
-                v.left = try bindExpr(e, b, v.left, row);
-                v.right = try bindExpr(e, b, v.right, row);
-            },
-            .not, .is_null => |*v| v.* = try bindExpr(e, b, v.*, row),
-            .cast => |*v| v.value = try bindExpr(e, b, v.value, row),
-            .call => |*v| {
-                const args = try e.arena.alloc(*const Expr, v.args.len);
-                for (args, v.args) |*to, arg| to.* = try bindExpr(e, b, arg, row);
-                v.args = args;
-            },
-            else => {},
-        }
-        return copy;
     }
 
     /// The type that holds the values of both.
@@ -917,7 +869,7 @@ pub const Engine = struct {
 
     fn open(e: *Engine, q: *const sql.Select, names: ?*const Names) Error!*Block {
         const b = try e.arena.create(Block);
-        b.* = .{ .e = e, .names = names };
+        b.* = .{ .e = e, .names = names, .outer = e.outer };
         b.where = q.where;
         for (q.from) |item| {
             try b.addFrom(item);
@@ -1454,6 +1406,154 @@ pub fn hasAggregate(e: *const Expr) bool {
     return finder.found;
 }
 
+/// The query around another one, whose names that one can use.
+const Outer = struct {
+    block: *Block,
+    rows: Rows = .probe,
+    /// Whether something has asked for a name while there was no row.
+    touched: bool = false,
+    reads: std.ArrayList(Read) = .empty,
+    /// Lives as long as the rows outside. The arena of one run does not.
+    arena: Allocator,
+
+    const Rows = union(enum) {
+        /// Nothing can be read yet: it is only asked whether something would be.
+        probe,
+        /// There is no row at all, so only the types count.
+        none,
+        row: usize,
+        /// Each row inside belongs to one of these outside.
+        all: []const u32,
+    };
+    const Read = struct { name: @FieldType(Expr, "column"), column: table.Column, node: ?NodeIndex = null };
+
+    /// Values that have no name outside have one of these tables.
+    const given = "\x00given";
+
+    /// The values of a name for all rows outside.
+    fn read(o: *Outer, name: @FieldType(Expr, "column")) Error!*Read {
+        for (o.reads.items) |*r| if (sql.equal(r.name, name)) return r;
+        const e = o.block.e;
+        const before = .{ e.arena, e.keep, e.twins, e.outer };
+        defer e.arena, e.keep, e.twins, e.outer = before;
+        e.arena = o.arena;
+        e.twins = .empty;
+        e.outer = o.block.outer;
+        const node = try o.block.value(try e.node_(.{ .column = name }));
+        return o.add(name, node);
+    }
+
+    fn add(o: *Outer, name: @FieldType(Expr, "column"), node: NodeIndex) Error!*Read {
+        const t = try o.block.evaluate(&.{node});
+        try o.reads.append(o.arena, .{ .name = name, .column = t.columns[0] });
+        return &o.reads.items[o.reads.items.len - 1];
+    }
+
+    /// The same for rows in which everything that was read is the same.
+    fn key(o: *const Outer, row: usize, out: *std.ArrayList(u8)) Allocator.Error!void {
+        out.clearRetainingCapacity();
+        for (o.reads.items) |r| {
+            const known = r.column.valid == null or table.getBit(r.column.valid.?, row);
+            const v: i64 = if (!known) 0 else switch (r.column.values) {
+                inline else => |items| items[row],
+            };
+            try out.append(o.arena, @intFromBool(known));
+            try out.appendSlice(o.arena, std.mem.asBytes(&v));
+        }
+    }
+};
+
+/// What a subquery gives for each row outside. Equal rows share one of the results.
+const Results = struct {
+    e: *Engine,
+    arena: Allocator,
+    /// Which result each row has.
+    of: []u32 = &.{},
+    /// Where the rows of each result start.
+    starts: std.ArrayList(u32) = .empty,
+    rows: usize = 0,
+    names: []const []const u8 = &.{},
+    types: []Type = &.{},
+    cells: []std.ArrayList(boxed.Cell) = &.{},
+
+    fn take(r: *Results, t: *const Table) Error!void {
+        const arena = r.arena;
+        if (r.starts.items.len == 0) {
+            const names = try arena.alloc([]const u8, t.columns.len);
+            r.types = try arena.alloc(Type, t.columns.len);
+            r.cells = try arena.alloc(std.ArrayList(boxed.Cell), t.columns.len);
+            for (names, r.types, r.cells, t.columns) |*name, *to, *list, c| {
+                name.* = try arena.dupe(u8, c.name);
+                to.* = .{ .kind = .bigint, .bits = 0 };
+                list.* = .empty;
+            }
+            r.names = names;
+        }
+        try r.starts.append(arena, @intCast(r.rows));
+        if (r.rows + t.rows >= vector.absent) return error.OutOfMemory;
+        r.rows += t.rows;
+        for (r.types, r.cells, t.columns) |*to, *list, *c| {
+            try r.e.fetch(c, t.rows);
+            // What is only NULL has no say in the type, unless nothing else has.
+            const empty = Engine.allNull(c.*, t.rows);
+            const type_ = if (empty and !to.isUnknown()) to.* else try keepType(arena, c.type);
+            if (!to.isUnknown() and !to.same(type_)) {
+                const both = try boxed.common(arena, to.*, type_) orelse return r.e.diag.fail("the subquery gives {s} for some rows and {s} for others", .{ to.word(), type_.word() });
+                for (list.items) |*cell| cell.* = if (cell.* == .null) .null else try boxed.cast(arena, to.*, both, cell.*) orelse .null;
+                to.* = both;
+            } else if (to.isUnknown()) to.* = type_;
+            for (0..t.rows) |row| {
+                const cell = boxedCell(c, row);
+                try list.append(arena, switch (cell) {
+                    .null => .null,
+                    else => own: {
+                        const x = if (c.type.same(to.*)) cell else try boxed.cast(arena, c.type, to.*, cell) orelse boxed.Cell.null;
+                        break :own if (x == .bytes) .{ .bytes = try arena.dupe(u8, x.bytes) } else x;
+                    },
+                });
+            }
+        }
+    }
+
+    fn count(r: *const Results, i: usize) usize {
+        return (if (i + 1 < r.starts.items.len) r.starts.items[i + 1] else r.rows) - r.starts.items[i];
+    }
+
+    fn tableOf(r: *const Results) Error!*const Table {
+        const t = try r.arena.create(Table);
+        t.* = .{ .name = "", .columns = try r.arena.alloc(table.Column, r.types.len), .rows = r.rows };
+        for (t.columns, r.types, r.cells, r.names) |*c, type_, list, name| {
+            c.* = try columnOf(r.arena, type_, list.items);
+            c.name = name;
+        }
+        return t;
+    }
+};
+
+/// A type whose parts live as long as the arena.
+fn keepType(arena: Allocator, t: Type) Allocator.Error!Type {
+    const from = t.parts orelse return t;
+    const parts = try arena.create(table.Parts);
+    const names = try arena.alloc([]const u8, from.names.len);
+    for (names, from.names) |*to, name| to.* = try arena.dupe(u8, name);
+    const types = try arena.alloc(Type, from.types.len);
+    for (types, from.types) |*to, x| to.* = try keepType(arena, x);
+    parts.* = from.*;
+    parts.names = names;
+    parts.types = types;
+    var result = t;
+    result.parts = parts;
+    return result;
+}
+
+fn boxedCell(c: *const table.Column, row: usize) boxed.Cell {
+    if (c.valid) |bits| if (!table.getBit(bits, row)) return .null;
+    const v: i64 = switch (c.values) {
+        inline else => |items| items[row],
+    };
+    return if (c.strings) |s| .{ .bytes = s.items[@intCast(v)] } else .{ .int = v };
+}
+
 /// The relations of one FROM clause, and the expressions over them.
 pub const Block = struct {
     /// WHERE, for files that can leave out rows it would drop.
@@ -1489,6 +1589,8 @@ pub const Block = struct {
     /// Joins the relation that was added last to the one whose lists it has.
     row_condition: ?*const Expr = null,
     busy: bool = false,
+    /// Where names are looked up that no relation has.
+    outer: ?*Outer = null,
 
     fn fail(b: *Block, comptime fmt: []const u8, args: anytype) error{Sql} {
         return b.e.diag.fail(fmt, args);
@@ -1645,13 +1747,21 @@ pub const Block = struct {
             },
             .file => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try files.read(e, item, b.where), x.columns), .kind = .inner }),
             .query => |q| {
-                const lateral = q.select.unnests and hasColumns(q.select.items[0].expr.expr);
-                if (lateral) return b.unnestNext(q.select.items[0].expr.expr.call.args[0], q.alias, q.columns);
-                if (q.select.lateral) return b.lateralJoin(q);
+                const lateral = q.select.unnests and b.relations.items.len > 0 and hasColumns(q.select.items[0].expr.expr);
+                if (lateral) {
+                    var reads: References = .{ .block = b };
+                    try reads.visit(q.select.items[0].expr.expr);
+                    if (@popCount(reads.set) != 1) return b.lateralJoin(item, null, false);
+                    return b.unnestNext(q.select.items[0].expr.expr.call.args[0], q.alias, q.columns);
+                }
+                if (b.readsBefore(item)) return b.lateralJoin(item, null, false);
                 _ = try b.addRelation(.{ .name = q.alias, .table = try e.rename(try e.subquery(q.select, b.names), q.columns), .kind = .inner });
             },
             .values => |v| _ = try b.addRelation(.{ .name = v.alias, .table = try e.rename(try e.constants(v.rows), v.columns), .kind = .inner }),
-            .series => |x| _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.series(x), x.columns), .kind = .inner }),
+            .series => |x| {
+                if (b.readsBefore(item)) return b.lateralJoin(item, null, false);
+                _ = try b.addRelation(.{ .name = x.alias, .table = try e.rename(try e.series(x), x.columns), .kind = .inner });
+            },
             .set => |x| {
                 var left = try e.query(x.left, b.names, null);
                 var right = try e.query(x.right, b.names, null);
@@ -1677,6 +1787,10 @@ pub const Block = struct {
                 if (special and j.right.* == .join) return b.fail("a join on the right side of an outer join, or one with USING, is not supported yet", .{});
                 if (near) return b.nearJoin(j, first);
                 const outer = j.kind == .right or j.kind == .full;
+                if (b.readsBefore(j.right)) {
+                    if (outer or special and j.kind != .left or j.using.len > 0 or j.natural) return b.fail("LATERAL is only supported with INNER, LEFT and CROSS JOIN, and ON", .{});
+                    return b.lateralJoin(j.right, j.on, j.kind == .left);
+                }
                 if (outer and first > 0) return b.fail("a RIGHT or FULL JOIN must come first in FROM", .{});
                 try b.addFrom(j.right);
                 var on = if (special) try b.joinCondition(j, first) else j.on;
@@ -1725,44 +1839,57 @@ pub const Block = struct {
         b.row_condition = try operation(e.arena, .eq, try b.placeOf(.{ .relation = i, .column = own }), try b.placeOf(.{ .relation = k, .column = 1 }));
     }
 
-    /// LATERAL that can give several rows: run it once for each row outside, then put the rows together.
-    fn lateralJoin(b: *Block, q: @FieldType(sql.From, "query")) Error!void {
+    /// Whether something in FROM needs the tables before it.
+    fn readsBefore(b: *const Block, item: *const sql.From) bool {
+        return b.relations.items.len > 0 and switch (item.*) {
+            .query => |q| q.select.lateral,
+            .series => |x| hasColumns(x.start) or hasColumns(x.end) or hasColumns(x.step),
+            else => false,
+        };
+    }
+
+    /// LATERAL: runs once for each different row of the tables before it. With `keep`, rows without
+    /// a partner stay.
+    fn lateralJoin(b: *Block, item: *const sql.From, on: ?*const Expr, keep: bool) Error!void {
         const e = b.e;
         const arena = e.arena;
-        try b.settle(true);
-        const outer_n = b.relations.items.len;
-        var parts: std.ArrayList(*const Table) = .empty;
-        const rows = if (b.settled) |s| s.rows else if (outer_n > 0) b.relations.items[0].table.rows else 1;
-        for (0..rows) |row| {
-            const bound = try e.bindOuter(b, q.select, row);
-            const got = try e.rename(try e.query(bound, b.names, null), q.columns);
-            if (got.rows == 0) continue;
-            var left = try arena.create(Table);
-            left.* = .{ .name = "", .columns = &.{}, .rows = got.rows };
-            if (outer_n > 0) {
-                var cols: std.ArrayList(table.Column) = .empty;
-                for (b.relations.items[0..outer_n], 0..) |r, i| {
-                    const id: u32 = if (b.settled) |s| s.ids[i][row] else @intCast(row);
-                    const one = try arena.alloc(u32, got.rows);
-                    @memset(one, id);
-                    const piece = try e.gather(r.table, one, true);
-                    try cols.appendSlice(arena, piece.columns[0..r.table.columns.len]);
-                }
-                left.columns = cols.items;
+        for (b.on.items) |x| try b.addWhere(x);
+        b.on = .empty;
+        const q = try arena.create(sql.Select);
+        q.* = .{ .items = try arena.dupe(sql.SelectItem, &.{.{ .star = null }}), .from = try arena.dupe(*const sql.From, &.{item}), .where = if (keep) on else null };
+        const results = try b.forEachRow(q, &.{});
+        const before = b.settled.?;
+        var total: usize = 0;
+        for (results.of) |i| total += @max(results.count(i), @intFromBool(keep));
+        if (total >= vector.absent) return error.OutOfMemory;
+        const n = b.relations.items.len;
+        // The query has given the columns their names.
+        const alias = switch (item.*) {
+            inline .query, .series => |x| x.alias,
+            else => "",
+        };
+        _ = try b.addRelation(.{ .name = alias, .table = try results.tableOf(), .kind = .inner, .optional = keep, .attached = true });
+        const t = try arena.create(run.JoinTable);
+        const all = try arena.alloc([]u32, before.relations.len + 1);
+        for (all) |*ids| ids.* = try arena.alloc(u32, total);
+        t.* = .{ .relations = try std.mem.concat(arena, u32, &.{ before.relations, &.{@as(u32, @intCast(n))} }), .rows = total, .ids = all };
+        var at_: usize = 0;
+        for (results.of, 0..) |i, row| {
+            const count = results.count(i);
+            for (0..@max(count, @intFromBool(keep))) |k| {
+                for (all[0..before.relations.len], before.ids[0..before.relations.len]) |to, from| to[at_] = from[row];
+                all[before.relations.len][at_] = if (count == 0) vector.absent else @intCast(results.starts.items[i] + k);
+                at_ += 1;
             }
-            try parts.append(arena, try e.beside(left, got));
         }
-        var result: *const Table = if (parts.items.len == 0) empty: {
-            const t = try arena.create(Table);
-            t.* = .{ .name = "", .columns = &.{}, .rows = 0 };
-            break :empty t;
-        } else parts.items[0];
-        for (parts.items[1..]) |p| result = try e.pile(result, p);
-        b.relations.clearRetainingCapacity();
-        b.merged.clearRetainingCapacity();
-        b.on.clearRetainingCapacity();
-        _ = try b.addRelation(.{ .name = q.alias, .table = result, .kind = .inner });
-        b.settled = null;
+        b.settled = t;
+        b.settled_set |= single(n);
+        b.in_order = false;
+        b.aligned = null;
+        // Rows are others now, so what was computed for them is not valid anymore.
+        b.nodes = .empty;
+        b.bound = .empty;
+        if (!keep) if (on) |x| try b.on.append(arena, x);
     }
 
     /// Joins that find at most one row for each row of the left side, by its number. Both sides
@@ -1821,7 +1948,7 @@ pub const Block = struct {
         if (j.kind == .positional) return b.fail("only one table can be on the left side of this join yet", .{});
         if (j.using.len > 0) return b.fail("ASOF JOIN with USING is not supported yet", .{});
         const left = try e.arena.create(Block);
-        left.* = .{ .e = e, .names = b.names };
+        left.* = .{ .e = e, .names = b.names, .outer = b.outer };
         for (b.relations.items[first..][0..left_n]) |r| _ = try left.addRelation(r);
         try left.settle(true);
         const settled = left.settled orelse return b.fail("only one table can be on the left side of this join yet", .{});
@@ -1963,6 +2090,49 @@ pub const Block = struct {
         const place = try b.resolve(of) orelse return null;
         if (!b.relations.items[place.relation].table.columns[place.column].type.is(.record)) return null;
         return try b.e.node_(.{ .call = .{ .name = "struct_extract", .args = try b.e.arena.dupe(*const Expr, &.{ try b.e.node_(.{ .column = of }), try b.e.node_(.{ .string = name.name }) }) } });
+    }
+
+    /// Whether a name is one of this query itself.
+    fn sees(b: *Block, name: @FieldType(Expr, "column")) Error!bool {
+        const own = if (b.grouping) |g| g.block else b;
+        if (own.mergedColumn(name) != null) return true;
+        return try own.resolve(name) != null or try own.fieldOf(name) != null;
+    }
+
+    /// A name of the query around this one. Null if that has no such name either.
+    fn outside(b: *Block, name: @FieldType(Expr, "column")) Error!?NodeIndex {
+        const o = b.outer orelse return null;
+        const known = for (o.reads.items) |r| {
+            if (sql.equal(r.name, name)) break true;
+        } else false;
+        if (!known and !try o.block.sees(name)) {
+            const node = try o.block.outside(name) orelse return null;
+            const n = o.block.at(node);
+            if (n.op == .constant or n.op == .null) return try b.add(n);
+        }
+        if (o.rows == .probe) {
+            o.touched = true;
+            return b.fail("{s} of the query outside cannot be used here", .{name.name});
+        }
+        const r = try o.read(name);
+        switch (o.rows) {
+            .probe => unreachable,
+            .none => return try b.nullNode(r.column.type),
+            .row => |row| return try b.cellNode(&r.column, row),
+            .all => |ids| {
+                if (r.node) |node| return node;
+                const one = try b.e.arena.create(Table);
+                one.* = .{ .name = "", .columns = try b.e.arena.dupe(table.Column, &.{r.column}), .rows = if (o.block.settled) |s| s.rows else 1 };
+                const values = try b.e.gather(one, ids, true);
+                const own = b.relations.items[0].table;
+                const more = try b.e.arena.create(Table);
+                more.* = .{ .name = own.name, .columns = try std.mem.concat(b.e.arena, table.Column, &.{ own.columns, values.columns[0..1] }), .rows = own.rows };
+                more.columns[own.columns.len].name = hidden_name;
+                b.relations.items[0].table = more;
+                r.node = try b.columnNode(0, own.columns.len);
+                return r.node.?;
+            },
+        }
     }
 
     /// The time when the query started.
@@ -2168,7 +2338,7 @@ pub const Block = struct {
                     if (c.table == null) if (try b.nowNamed(c.name)) |node| return node;
                     if (try b.fieldOf(c)) |e_| return b.value(e_);
                     const item = (if (c.table == null) namedItem(b.items, c.name) else null) orelse
-                        return b.noColumn(c);
+                        return try b.outside(c) orelse b.noColumn(c);
                     if (hasWindow(item) and !b.qualifying) return b.fail("a window function is not allowed here", .{});
                     // Names inside of the item are those of tables.
                     const items = b.items;
@@ -2238,7 +2408,7 @@ pub const Block = struct {
             .column => |c| if (try g.block.resolve(c) == null) {
                 if (try g.block.fieldOf(c)) |e_| return try b.bind(e_);
                 if (c.table == null) if (namedItem(g.items, c.name)) |item| if (!sql.equal(item, e)) return try b.bind(item);
-                return g.block.noColumn(c);
+                return try b.outside(c) orelse g.block.noColumn(c);
             },
             else => if (hasAggregate(e) or hasWindow(e)) return null,
         }
@@ -3292,7 +3462,11 @@ pub const Block = struct {
     fn call(b: *Block, name: []const u8, args: []const *const Expr) Error!NodeIndex {
         const is = std.ascii.eqlIgnoreCase;
         if (args.len == 0) if (try b.nowNamed(name)) |node| return node;
-        if (name.ptr == sql.row_in.ptr) return b.fail("(a, b) IN (SELECT ...) is only supported as a condition of WHERE, without NOT, yet", .{});
+        if (name.ptr == sql.row_in.ptr) {
+            const from = args[0].exists.from[0].query;
+            return b.value(try b.e.node_(.{ .call = .{ .name = sql.row_in_any, .args = try b.e.arena.dupe(*const Expr, &.{ try b.e.node_(.{ .scalar = from.select }), args[1] }) } }));
+        }
+        if (name.ptr == sql.row_in_any.ptr) return b.inByRow(args[0].scalar, args[1].call.args);
         if (sql.isUnnest(&.{ .call = .{ .name = name, .args = args } })) return b.e.diag.failAt(name, "unnest is only supported in the SELECT list and in FROM", .{});
         if (try b.nested(name, args)) |node| return node;
         if (args.len == 0 and is(name, "random")) return b.randomNumbers();
@@ -4977,7 +5151,7 @@ pub const Block = struct {
             if (item != .expr and in != null) break false;
             if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr))) break false;
         } else true;
-        if (c.any() and !plain) return b.fail("a correlated subquery with groups or LIMIT is not supported yet", .{});
+        if (c.any() and !plain) return b.onlyByRow();
         if (in != null and (q.items.len != 1 or (plain and q.items[0] != .expr))) return b.fail("the subquery of IN needs one column", .{});
 
         // NOT IN must still see the NULLs in the list.
@@ -5022,7 +5196,7 @@ pub const Block = struct {
             // One NULL in the list, and nothing is known to be missing from it.
             const column = relation.table.columns[0];
             if (c.outer_keys.items.len > 1 or c.rest.items.len > 0) {
-                if (column.valid != null) return b.fail("NOT IN with a correlated subquery that gives NULL is not supported yet", .{});
+                if (column.valid != null) return b.onlyByRow();
             } else if (column.valid != null) return b.conjuncts.append(arena, try b.boolean(false));
             if (relation.table.rows > 0) {
                 const v = try b.value(in.?);
@@ -5047,13 +5221,17 @@ pub const Block = struct {
         b.aliases = aliases.items;
         defer b.aliases = &.{};
         if (c.rest.items.len == 0) return;
-        for (c.rest.items) |e| if (buildsText(e)) return b.fail("text from several columns in this condition of a subquery is not supported yet", .{});
+        for (c.rest.items) |e| if (buildsText(e) or hasQuery(e)) return b.onlyByRow();
         for (c.rest.items) |e| try b.relations.items[index].residual.append(arena, try b.condition(e));
     }
 
     /// EXISTS, or IN if there is a value, as a condition that can stand anywhere. The subquery gives
     /// each key once, and a left join tells whether a row has one.
     fn membership(b: *Block, q: *const sql.Select, in: ?*const Expr) Error!NodeIndex {
+        return try b.attempt(joinedMembership, .{ q, in }) orelse if (in) |v| b.inByRow(q, &.{v}) else b.existsByRow(q);
+    }
+
+    fn joinedMembership(b: *Block, q: *const sql.Select, in: ?*const Expr) Error!NodeIndex {
         const arena = b.e.arena;
         const names = try b.e.with(q, b.names);
         const inner = try b.e.open(q, names);
@@ -5071,8 +5249,7 @@ pub const Block = struct {
                 if (item == .expr and (hasAggregate(item.expr.expr) or hasWindow(item.expr.expr))) break false;
             } else true;
             if (b.grouping == null and in == null and (!plain or c.rest.items.len > 0)) return b.markRows(q);
-            if (!plain or b.grouping != null or c.rest.items.len > 0)
-                return b.fail("this kind of correlated subquery is only supported as a condition of WHERE on its own", .{});
+            if (!plain or b.grouping != null or c.rest.items.len > 0) return b.onlyByRow();
             if (in != null and q.items.len != 1) return b.fail("the subquery of IN needs one column", .{});
             try b.reduce(inner, c, 0);
             if (in) |v| {
@@ -5100,7 +5277,7 @@ pub const Block = struct {
         const last = outers.len - 1;
         const absent_known = in == null or t.columns[last].valid == null;
         if (correlated and in != null and (!absent_known or b.at(outers[last]).nullable))
-            return b.fail("IN with a correlated subquery and NULL is only supported as a condition of WHERE on its own", .{});
+            return b.onlyByRow();
         const index = try b.addRelation(.{ .name = "", .table = t, .kind = .left, .optional = true, .visible = false });
         b.referenced |= single(index);
         for (outers, 0..) |key, i| {
@@ -5158,6 +5335,10 @@ pub const Block = struct {
 
     /// A subquery that stands for one value.
     fn scalar(b: *Block, q: *const sql.Select) Error!NodeIndex {
+        return try b.attempt(joinedScalar, .{q}) orelse b.valueByRow(q, &.{});
+    }
+
+    fn joinedScalar(b: *Block, q: *const sql.Select) Error!NodeIndex {
         const arena = b.e.arena;
         if (q.items.len != 1 or q.items[0] != .expr) return b.fail("a subquery that is a value needs one column", .{});
         const names = try b.e.with(q, b.names);
@@ -5185,7 +5366,7 @@ pub const Block = struct {
         const arena = b.e.arena;
         const item = q.items[0].expr.expr;
         if (b.grouping != null or c.rest.items.len > 0 or q.group_by.len > 0 or q.sets != null or q.having != null or q.limit != null or !hasAggregate(item))
-            return b.fail("this kind of correlated subquery is not supported yet", .{});
+            return b.onlyByRow();
         // Without any rows, a count is 0 and not NULL.
         const nothing: ?NodeIndex = if (!hasCount(item)) null else nothing: {
             const no = try arena.create(Expr);
@@ -5233,13 +5414,141 @@ pub const Block = struct {
 
     /// The first value of a table, or NULL if it is empty.
     fn constantCell(b: *Block, t: *const Table) Error!NodeIndex {
-        const column = t.columns[0];
-        const cell: run.Cell = if (t.rows == 0) .null else run.cellOf(&column, 0);
-        return switch (cell) {
+        const column = &t.columns[0];
+        try b.e.fetch(column, t.rows);
+        return if (t.rows == 0) b.nullNode(column.type) else b.cellNode(column, 0);
+    }
+
+    fn cellNode(b: *Block, column: *const table.Column, row: usize) Error!NodeIndex {
+        return switch (boxedCell(column, row)) {
             .null => b.nullNode(column.type),
-            .double => |v| b.constantNode(column.type, @bitCast(v)),
-            .integer => |v| if (column.strings) |s| b.textNode(s.items[@intCast(v)]) else b.constantNode(column.type, @intCast(v)),
+            .int => |v| b.constantNode(column.type, v),
+            .bytes => |v| if (column.type.isText()) b.textNode(v) else b.boxedNode(column.type, v),
         };
+    }
+
+    // --- Subqueries that run once for each different row outside
+
+    /// Says that only this way is left for a subquery.
+    fn onlyByRow(b: *Block) error{Sql} {
+        if (b.e.outer) |o| if (o.block == b) {
+            o.touched = true;
+        };
+        return b.fail("this kind of correlated subquery is not supported here", .{});
+    }
+
+    /// Tries `f`, which joins. If that cannot be done, everything is as it was, and the result is null.
+    fn attempt(b: *Block, comptime f: anytype, args: anytype) Error!?@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?).error_union.payload {
+        const e = b.e;
+        const saved = try b.clone();
+        var probe: Outer = .{ .block = b, .arena = e.arena };
+        const before = e.outer;
+        defer e.outer = before;
+        e.outer = &probe;
+        return @call(.auto, f, .{b} ++ args) catch |err| {
+            if (err != error.Sql or !probe.touched) return err;
+            b.* = saved.*;
+            return null;
+        };
+    }
+
+    /// Runs a query for each row outside, but only once for those in which what it reads is equal.
+    fn forEachRow(b: *Block, q: *const sql.Select, given: []const NodeIndex) Error!Results {
+        const e = b.e;
+        const arena = e.arena;
+        const rows = (try b.fixRows()).rows;
+        var o: Outer = .{ .block = b, .arena = arena };
+        for (given, 0..) |node, i| _ = try o.add(.{ .table = Outer.given, .name = try std.fmt.allocPrint(arena, "{d}", .{i}) }, node);
+        var results: Results = .{ .e = e, .arena = arena, .of = try arena.alloc(u32, rows) };
+        var known: std.StringHashMapUnmanaged(u32) = .empty;
+        var key: std.ArrayList(u8) = .empty;
+        var step: std.heap.ArenaAllocator = .init(e.gpa);
+        defer step.deinit();
+        const since = e.start();
+        var row: usize = 0;
+        while (row < @max(rows, 1)) : (row += 1) {
+            if (rows > 0) {
+                try o.key(row, &key);
+                if (known.get(key.items)) |i| {
+                    results.of[row] = i;
+                    continue;
+                }
+            }
+            const reads = o.reads.items.len;
+            o.rows = if (rows > 0) .{ .row = row } else .none;
+            _ = step.reset(.{ .retain_with_limit = 1 << 20 });
+            const before = .{ e.arena, e.keep, e.twins, e.outer };
+            defer e.arena, e.keep, e.twins, e.outer = before;
+            if (e.keep == null) e.keep = e.arena;
+            e.arena = step.allocator();
+            e.twins = .empty;
+            e.outer = &o;
+            try results.take(try e.query(q, b.names, null));
+            if (rows == 0) break;
+            results.of[row] = @intCast(results.starts.items.len - 1);
+            // Results from before do not say what they would be for other values of a new name.
+            if (o.reads.items.len != reads) known.clearRetainingCapacity();
+            try o.key(row, &key);
+            try known.put(arena, try arena.dupe(u8, key.items), results.of[row]);
+        }
+        e.note(since, "  a subquery {d} times for {d} rows", .{ results.starts.items.len, rows });
+        return results;
+    }
+
+    fn valueByRow(b: *Block, q: *const sql.Select, given: []const NodeIndex) Error!NodeIndex {
+        const results = try b.forEachRow(q, given);
+        if (results.types.len != 1) return b.fail("a subquery that is a value needs one column", .{});
+        const cells = try b.e.arena.alloc(boxed.Cell, results.of.len);
+        for (cells, results.of) |*cell, i| {
+            const n = results.count(i);
+            if (n > 1) return b.fail("a subquery that is a value gave more than one row", .{});
+            cell.* = if (n == 0) .null else results.cells[0].items[results.starts.items[i]];
+        }
+        return b.attachColumn(try columnOf(b.e.arena, results.types[0], cells));
+    }
+
+    fn existsByRow(b: *Block, q: *const sql.Select) Error!NodeIndex {
+        const results = try b.forEachRow(q, &.{});
+        const flags: table.Values = try .alloc(b.e.arena, results.of.len, 0, 1);
+        for (flags.w8, results.of) |*to, i| to.* = @intFromBool(results.count(i) > 0);
+        const flag = try b.attachColumn(.{ .name = "", .type = .{ .kind = .boolean }, .values = flags, .max = 1 });
+        return b.add(.{ .type = .{ .kind = .boolean }, .op = .{ .truth = flag }, .min = 0, .max = 1 });
+    }
+
+    /// Whether values are in what a subquery gives. Where NULL makes that unknown, the result is NULL.
+    fn inByRow(b: *Block, q: *const sql.Select, values: []const *const Expr) Error!NodeIndex {
+        const e = b.e;
+        const arena = e.arena;
+        const nodes = try arena.alloc(NodeIndex, values.len);
+        for (nodes, values) |*node, v| node.* = try b.value(v);
+        const names = try arena.alloc([]const u8, values.len);
+        var same: ?*const Expr = null;
+        for (names, 0..) |*name, i| {
+            name.* = try std.fmt.allocPrint(arena, "\x00in{d}", .{i});
+            const x = try e.node_(.{ .column = .{ .table = Outer.given, .name = try std.fmt.allocPrint(arena, "{d}", .{i}) } });
+            const one = try operation(arena, .eq, x, try e.node_(.{ .column = .{ .name = name.* } }));
+            same = if (same) |s| try operation(arena, .@"and", s, one) else one;
+        }
+        const number = struct {
+            fn of(engine: *Engine, v: i64) Error!*const Expr {
+                return engine.node_(.{ .number = .{ .value = v, .scale = 0 } });
+            }
+        }.of;
+        // The largest of 2 for equal, 1 for unknown and 0 for different.
+        const rank = try e.node_(.{ .case = .{ .operand = null, .branches = try arena.dupe(Expr.Branch, &.{
+            .{ .condition = same.?, .value = try number(e, 2) },
+            .{ .condition = try e.node_(.{ .is_null = same.? }), .value = try number(e, 1) },
+        }), .otherwise = try number(e, 0) } });
+        const best = try e.node_(.{ .aggregate = .{ .func = .max, .arg = rank } });
+        const from = try arena.create(sql.From);
+        from.* = .{ .query = .{ .select = q, .alias = "", .columns = names } };
+        const whole = try arena.create(sql.Select);
+        whole.* = .{ .items = try arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = best, .name = "", .named = false } }}), .from = try arena.dupe(*const sql.From, &.{from}) };
+        const found = try b.valueByRow(whole, nodes);
+        const nothing = try b.isNull(found);
+        var results = [4]NodeIndex{ try b.boolean(false), try b.boolean(true), try b.nullNode(.{ .kind = .boolean }), try b.boolean(false) };
+        const bigint: Type = .{ .kind = .bigint };
+        return b.case(&.{ nothing, try b.compare(.eq, found, try b.constantNode(bigint, 2)), try b.compare(.eq, found, try b.constantNode(bigint, 1)) }, &results);
     }
 
     // --- Conditions and joins
@@ -5273,8 +5582,8 @@ pub const Block = struct {
                 negated = !negated;
             }
             switch (inner.*) {
-                .exists => |q| try b.semiJoin(q, null, negated),
-                .in_query => |x| try b.semiJoin(x.query, x.value, negated),
+                .exists => |q| if (try b.attempt(semiJoin, .{ q, null, negated }) == null) try b.conjuncts.append(arena, try b.condition(c)),
+                .in_query => |x| if (try b.attempt(semiJoin, .{ x.query, x.value, negated }) == null) try b.conjuncts.append(arena, try b.condition(c)),
                 .binary => |x| if (!negated and x.op == .@"or") {
                     try b.addAlternatives(c);
                 } else try b.conjuncts.append(arena, try b.condition(c)),
@@ -7092,7 +7401,7 @@ fn group(
         try groups(e, block, &g, early.items, if (limited) q.limit.? +| q.offset else null, having.items);
 
     const after = try arena.create(Block);
-    after.* = .{ .e = e, .names = block.names, .grouping = &g };
+    after.* = .{ .e = e, .names = block.names, .grouping = &g, .outer = block.outer };
     _ = try after.addRelation(.{ .name = "", .table = t, .kind = .inner });
     const aggregates = g.aggregates.items.len;
     if (q.having) |h| try after.addWhere(h);
@@ -7120,7 +7429,7 @@ fn groups(e: *Engine, block: *Block, g: *Grouping, order: []const run.OrderKey, 
         keys[g.keys.items.len] = arg;
         const once = try grouped_(e, block, keys, &.{}, &.{}, null, &.{});
         const next = try arena.create(Block);
-        next.* = .{ .e = e, .names = null };
+        next.* = .{ .e = e, .names = null, .outer = block.outer };
         _ = try next.addRelation(.{ .name = "", .table = once, .kind = .inner });
         const outer = try arena.alloc(NodeIndex, g.keys.items.len);
         for (outer, 0..) |*k, i| k.* = try next.columnNode(0, i);
@@ -7727,7 +8036,7 @@ fn sorted(block: *Block, arg: NodeIndex) Error!NodeIndex {
 
 fn distinct(e: *Engine, t: *const Table) Error!*const Table {
     const block = try e.arena.create(Block);
-    block.* = .{ .e = e, .names = null };
+    block.* = .{ .e = e, .names = null, .outer = e.outer };
     _ = try block.addRelation(.{ .name = "", .table = t, .kind = .inner });
     if (t.columns.len > run.max_keys) return e.diag.fail("DISTINCT supports up to {d} columns", .{run.max_keys});
     const keys = try e.arena.alloc(NodeIndex, t.columns.len);

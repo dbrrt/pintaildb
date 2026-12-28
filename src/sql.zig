@@ -478,6 +478,8 @@ pub fn filtered(arena: Allocator, e: *const Expr, condition: *const Expr) Alloca
 /// A function that no query can name: whether EXISTS finds a row. It would have to be NULL where
 /// some value is, so it only stands for a condition of WHERE.
 pub const row_in = "\x00rows";
+/// The same where it is a value, with the query and the row.
+pub const row_in_any = "\x00rows_in";
 
 /// Stands for DEFAULT among the values of INSERT.
 pub const default_value = "\x00default";
@@ -700,6 +702,8 @@ pub const Parser = struct {
     conditions: std.ArrayList(*const Expr) = .empty,
     /// Tables of LATERAL, whose columns are expressions.
     laterals: std.ArrayList(Lateral) = .empty,
+    /// Whether they have to stay tables, for a `*` that says which columns it takes.
+    keep_laterals: bool = false,
     /// Makes names that no query has.
     invented: usize = 0,
     /// Whether the last call had IGNORE NULLS.
@@ -712,7 +716,7 @@ pub const Parser = struct {
 
     const Named = struct { name: []const u8, over: *Over };
     const Param = struct { name: []const u8, expr: *const Expr };
-    const Lateral = struct { alias: []const u8, columns: []const []const u8, select: *const Select, many: bool = false };
+    const Lateral = struct { alias: []const u8, columns: []const []const u8, select: *const Select };
 
     pub fn init(arena: Allocator, source: []const u8, diag: *Diagnostic) Error!Parser {
         diag.source = source;
@@ -2024,15 +2028,16 @@ pub const Parser = struct {
         }
         if (try p.accept("pivot")) return p.pivot();
         if (try p.accept("unpivot")) return p.unpivot();
-        const before = .{ p.named, p.conditions, p.laterals };
+        const before = .{ p.named, p.conditions, p.laterals, p.keep_laterals };
         p.named = .empty;
         p.conditions = .empty;
         p.laterals = .empty;
-        defer p.named, p.conditions, p.laterals = before;
+        defer p.named, p.conditions, p.laterals, p.keep_laterals = before;
         var from: std.ArrayList(*const From) = .empty;
         var items: std.ArrayList(SelectItem) = .empty;
         // FROM can come first, and * is what it shows without SELECT.
         const from_first = try p.accept("from");
+        p.keep_laterals = from_first;
         if (from_first) try p.fromList(&from);
         if (!from_first) try p.expect("select");
         var distinct = false;
@@ -2056,6 +2061,9 @@ pub const Parser = struct {
                 if (!try p.accept(",") or p.endsList()) break;
             }
         } else try items.append(p.arena, .{ .star = null });
+        for (items.items) |item| if (item == .each) {
+            p.keep_laterals = true;
+        };
         if (!from_first and try p.accept("from")) try p.fromList(&from);
         var where = if (try p.accept("where")) try p.expr() else null;
         for (p.conditions.items) |c| where = if (where) |w| try p.binary(.@"and", w, c) else c;
@@ -2109,7 +2117,7 @@ pub const Parser = struct {
     fn fromList(p: *Parser, from: *std.ArrayList(*const From)) Error!void {
         while (true) {
             if (try p.accept("lateral")) {
-                try p.lateral();
+                if (try p.lateral()) |item| try from.append(p.arena, item);
             } else try from.append(p.arena, try p.fromItem());
             if (!try p.accept(",") or p.endsList()) return;
         }
@@ -2124,41 +2132,48 @@ pub const Parser = struct {
 
     /// A subquery that reads the tables before it, if it gives one row for each of theirs. Its
     /// columns then are expressions, or subqueries that are values.
-    fn lateral(p: *Parser) Error!void {
+    fn lateral(p: *Parser) Error!?*const From {
+        if (!p.at("(")) return try p.fromItem();
         try p.expect("(");
         const parsed = try p.select();
         try p.expect(")");
         const as = try p.alias() orelse "";
         const names = try p.columnNames();
-        const query = try p.arena.create(Select);
-        query.* = parsed.*;
-        var listed: std.ArrayList(SelectItem) = .empty;
-        for (query.items) |item| switch (item) {
-            .expr => try listed.append(p.arena, item),
-            .star => {
-                if (query.from.len != 1 or query.from[0].* != .query) return p.diag.fail("* in LATERAL is not supported yet", .{});
-                for (query.from[0].query.select.items) |inner| {
-                    if (inner != .expr) return p.diag.fail("* in LATERAL is not supported yet", .{});
-                    try listed.append(p.arena, inner);
-                }
-            },
-            .each => return p.diag.fail("* in LATERAL is not supported yet", .{}),
-        };
-        query.items = listed.items;
-        if (query.from.len == 1 and query.from[0].* == .query and query.where == null and query.group_by.len == 0 and query.from[0].query.select.from.len == 0) {
-            const inner = query.from[0].query.select;
-            query.* = inner.*;
-            query.items = listed.items;
-        }
-        const grouped = for (query.items) |*item| {
+        const query = parsed;
+        const listed = for (query.items) |item| {
+            if (item != .expr) break false;
+        } else true;
+        const grouped = !listed or for (query.items) |*item| {
             if (!aggregates(item.expr.expr)) break false;
         } else query.group_by.len == 0 and query.sets == null and !query.group_all;
         const plain = query.from.len == 0 and query.where == null;
-        const one = (grouped or plain) and query.having == null and query.qualify == null and query.limit == null and query.offset == 0 and query.with.len == 0;
-        if (!one) query.lateral = true;
+        // COLUMNS and changes of `*` need to know the tables that there are.
+        const one = listed and (grouped or plain) and !p.keep_laterals and query.having == null and query.qualify == null and query.limit == null and query.offset == 0 and query.with.len == 0;
+        if (!one or p.at("left") or p.at("join") or p.at("inner") or p.at("cross")) {
+            const item = try p.arena.create(From);
+            const marked = try p.arena.create(Select);
+            marked.* = query.*;
+            marked.lateral = true;
+            item.* = .{ .query = .{ .select = marked, .alias = as, .columns = names } };
+            return item;
+        }
         const columns = try p.arena.alloc([]const u8, query.items.len);
         for (columns, query.items, 0..) |*c, item, i| c.* = if (i < names.len) names[i] else item.expr.name;
-        try p.laterals.append(p.arena, .{ .alias = as, .columns = columns, .select = query, .many = !one });
+        try p.laterals.append(p.arena, .{ .alias = as, .columns = columns, .select = query });
+        return null;
+    }
+
+    /// LATERAL (SELECT ...) behind JOIN.
+    fn lateralQuery(p: *Parser) Error!*const From {
+        const item = try p.fromPrimary();
+        if (item.* != .query) return item;
+        const marked = try p.arena.create(Select);
+        marked.* = item.query.select.*;
+        marked.lateral = !marked.unnests;
+        const result = try p.arena.create(From);
+        result.* = item.*;
+        result.query.select = marked;
+        return result;
     }
 
     fn aggregates(e: *const Expr) bool {
@@ -2174,14 +2189,6 @@ pub const Parser = struct {
     }
 
     fn inlineLaterals(p: *Parser, q: *Select) Error!void {
-        var from: std.ArrayList(*const From) = .empty;
-        try from.appendSlice(p.arena, q.from);
-        for (p.laterals.items) |l| if (l.many) {
-            const item = try p.arena.create(From);
-            item.* = .{ .query = .{ .select = l.select, .alias = l.alias, .columns = l.columns } };
-            try from.append(p.arena, item);
-        };
-        q.from = from.items;
         // `*` shows these columns too, after those of the tables.
         var items: std.ArrayList(SelectItem) = .empty;
         for (q.items) |item| {
@@ -2197,7 +2204,7 @@ pub const Parser = struct {
                 if (only != null and std.ascii.eqlIgnoreCase(only.?, l.alias)) break true;
             } else false;
             if (!mine and (q.from.len > 0)) try items.append(p.arena, item);
-            for (p.laterals.items) |l| if (!l.many and (only == null or std.ascii.eqlIgnoreCase(only.?, l.alias))) for (l.columns) |c| {
+            for (p.laterals.items) |l| if (only == null or std.ascii.eqlIgnoreCase(only.?, l.alias)) for (l.columns) |c| {
                 try items.append(p.arena, .{ .expr = .{ .expr = try p.new(.{ .column = .{ .table = if (l.alias.len > 0) l.alias else null, .name = c } }), .name = c, .named = false } });
             };
         }
@@ -2205,7 +2212,6 @@ pub const Parser = struct {
         var i = p.laterals.items.len;
         while (i > 0) {
             i -= 1;
-            if (p.laterals.items[i].many) continue;
             var inliner: Inliner = .{ .p = p, .lateral = p.laterals.items[i] };
             // Later ones can read the ones before.
             for (p.laterals.items[i + 1 ..]) |*l| l.select = try inliner.replaced(*const Select, l.select);
@@ -2670,7 +2676,7 @@ pub const Parser = struct {
                 return left;
             }
             try p.expect("join");
-            const right = try p.fromPrimary();
+            const right = if (try p.accept("lateral")) try p.lateralQuery() else try p.fromPrimary();
             var on: ?*const Expr = null;
             var using: []const []const u8 = &.{};
             if (condition) {
@@ -3167,7 +3173,7 @@ pub const Parser = struct {
             .from = try p.arena.dupe(*const From, &.{from}),
             .where = on,
         };
-        return p.callOf(row_in, &.{try p.new(.{ .exists = inner })});
+        return p.callOf(row_in, &.{ try p.new(.{ .exists = inner }), try p.callOf("row", row) });
     }
 
     fn invent(p: *Parser) Error![]const u8 {
@@ -3180,18 +3186,20 @@ pub const Parser = struct {
         if (!all_ and op == .eq) return p.new(.{ .in_query = .{ .value = x, .query = query } });
         if (all_ and op == .ne) return p.new(.{ .not = try p.new(.{ .in_query = .{ .value = x, .query = query } }) });
         const more = op == .gt or op == .ge;
-        if (!more and op != .lt and op != .le) return p.diag.fail("= ALL and <> ANY are not supported yet", .{});
+        // All are equal to x if the smallest and the largest are.
+        const both_ends = op == .eq or op == .ne;
         const name = try p.invent();
         const from = try p.arena.create(From);
         from.* = .{ .query = .{ .select = query, .alias = name, .columns = try p.arena.dupe([]const u8, &.{name}) } };
         const column = try p.new(.{ .column = .{ .name = name } });
-        const facts = [_]Expr{
+        const facts = [4]Expr{
             .{ .aggregate = .{ .func = if (more == all_) .max else .min, .arg = column } },
             .{ .aggregate = .{ .func = .count, .arg = null } },
             .{ .aggregate = .{ .func = .count, .arg = column } },
+            .{ .aggregate = .{ .func = if (more == all_) .min else .max, .arg = column } },
         };
-        var values: [3]*const Expr = undefined;
-        for (&values, facts) |*to, fact| {
+        var values: [4]*const Expr = undefined;
+        for (values[0..if (both_ends) 4 else 3], facts[0..if (both_ends) 4 else 3]) |*to, fact| {
             const one = try p.arena.create(Select);
             one.* = .{
                 .items = try p.arena.dupe(SelectItem, &.{.{ .expr = .{ .expr = try p.new(fact), .name = "", .named = false } }}),
@@ -3200,7 +3208,8 @@ pub const Parser = struct {
             to.* = try p.new(.{ .scalar = one });
         }
         const zero = try p.new(.{ .number = .{ .value = 0, .scale = 0 } });
-        const holds = try p.binary(op, x, values[0]);
+        var holds = try p.binary(op, x, values[0]);
+        if (both_ends) holds = try p.binary(if (all_) .@"and" else .@"or", holds, try p.binary(op, x, values[3]));
         const branches = try p.arena.dupe(Expr.Branch, &.{
             .{ .condition = try p.binary(.eq, values[1], zero), .value = try p.new(.{ .boolean = all_ }) },
             .{ .condition = try p.negateIf(all_, holds), .value = try p.new(.{ .boolean = !all_ }) },
