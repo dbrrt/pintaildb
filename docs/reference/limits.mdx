@@ -10,59 +10,72 @@ Each of these gives an error.
 
 | Area | Missing |
 | --- | --- |
-| Queries | `COLUMNS` in a join condition, and `*` in `LATERAL` except of a subquery without `FROM` |
-| Joins | A join in parentheses on the right side of a join with `USING` |
-| Subqueries | A correlated subquery with groups, or with a `LIMIT` above 1; `(a, b) IN (SELECT ...)` outside of `WHERE` or with `NOT`; `= ALL` and `<> ANY`; a correlated `IN` outside of `WHERE` if it can meet `NULL`; correlated subqueries in the `SELECT` list of a query with groups |
-| Window functions | `RANGE` with a distance over `DOUBLE` values |
-| Expressions | <code>\|\|</code> of several columns in the condition of an outer join |
-| Functions | All but the ones in [Expressions and functions](/reference/expressions) |
-| Changing data | `RETURNING` with `ON CONFLICT DO UPDATE` or `MERGE`, foreign keys, savepoints, `ATTACH` inside of a transaction; renaming, dropping or changing columns of a table with `CHECK`; `MERGE` with several clauses, of which one changes a key |
-| Database files | `DEFAULT`, `CHECK`, `UNIQUE` and `PRIMARY KEY`, and views, macros, sequences, named types and schemas. They work in memory |
-| Time zones | `TIME WITH TIME ZONE`, `%z` and `%Z` in `strftime`, `generate_series` of times with a zone, `time_bucket` of months for them, and the name of a zone inside of a text, other than `UTC` |
-| Types | `UBIGINT` values above 63 bits, and arrays of a fixed length |
-| Lists | `lambda` and <code>[x FOR x IN l]</code>, `unnest` of structs, inside of `unnest`, next to `QUALIFY`, or in `FROM` of a list made from several tables, `range` of dates as a list, and `list_zip` |
-| Files | Options of `read_json` other than `columns`, `filename`, `format`, `hive_partitioning` and `union_by_name`, quotes in CSV other than `"`, `OVERWRITE` for folders |
-| Columns of Arrow files | Lists, structs and maps, durations and intervals, integers above 63 bits, decimals of 256 bits, half floats, binaries of a fixed size, times with nanoseconds that are not 0, and dictionaries that a stream replaces |
-| Columns of Parquet files | Lists, structs and maps, `UUID`, `DECIMAL` above 18 digits, integers above 63 bits, times with nanoseconds that are not 0, and compression with Brotli. The other columns of such a file can be read. `INTERVAL` and `DECIMAL` above 18 digits cannot be written, and `HUGEINT` is written as `DOUBLE` |
+| Functions | All but the ones in [Expressions and functions](/reference/expressions), such as `bitstring_agg`, `histogram_exact`, and `histogram` with limits of your own |
+| Text | Collations other than `NOCASE`, `NOACCENT`, `BINARY`, `C` and `POSIX` |
+| Changing data | `DETACH` inside of a transaction, a `UNIQUE` index of an expression, `ALTER VIEW`, and a `DEFAULT` or `CHECK` that uses a macro of another database |
+| Tables | `rowid`, a temporary table with the name of another table in memory, and a schema with the name of an attached database |
+| Settings | All but `threads`, `memory_limit`, `TimeZone`, `schema` and `search_path`. `RESET`, `INSTALL`, `LOAD` and secrets do not exist, and files are read from the disk only |
+| CSV files | `comment`, `dateformat`, `decimal_separator`, `ignore_errors`, `new_line` and `null_padding`, and files that are packed with zstd |
+| Parquet files | Writing `TIMETZ`, `TIMESTAMP_NS` and `UNION`. Reading decimals above 38 digits, half floats, and pages above 2 GB |
+| Arrow files | Writing `INTERVAL`, `TIMETZ`, `TIMESTAMP_NS` and `UNION`. Reading intervals inside of lists and structs, and dictionaries of nested values |
+| `COPY ... TO` | `APPEND` for folders |
 
-The columns that a query reads have to fit in memory, and so do its groups and join tables. Only one process can open a database file for writing. The parts of a name are not split at points inside of quotes, so the name of a new table cannot contain a point.
+What a query reads from a database file can be larger than the memory if the query reads one table. It then runs on [one part after the other](/reference/tables#more-data-than-memory). In all other queries, the columns that are read have to fit in memory. Groups, join tables and results always do.
+
+Only one process can open a database file for writing. The parts of a name are not split at points inside of quotes, so the name of a new table cannot contain a point.
 
 ## Different from DuckDB
 
 These run in DuckDB with another outcome. They were checked against DuckDB 2.0.1.
 
+### Values and types
+
 | Case | scaupdb | DuckDB |
 | --- | --- | --- |
-| CSV number with more decimals than its column | An error | Rounds it |
-| Spaces around a number in CSV | An error | Ignores them |
-| `1e3` in CSV for an integer column | An error | Reads 1000 |
-| `read_csv` of dates such as `25/01/2024`, of timestamps with a time zone, of integers above 64 bits, and of numbers after a space | The column is text | Finds a type for them |
-| `read_csv` of lines with different numbers of fields, or with comments | An error | One text column, or skips the comments |
-| Objects and lists inside of a JSON file | Text in JSON, unless `columns` says something else | `STRUCT` and lists |
-| Times, `UUID`, timestamps with a time zone, and integers above 64 bits in JSON | Text | Finds a type for them |
-| `read_json` with a `format` that the file does not have | Reads the file as it is | An error |
-| `EXPLAIN` without `ANALYZE` | The parts of the query in the order in which they run, with no estimates, because the plan is made while the query runs | A plan with estimates |
-| `COPY ... TO 'x.arrow'` | Writes an Arrow file | Writes CSV, unless its extension for Arrow is loaded |
-| `parquet_metadata` and `parquet_schema` | The most used columns | More columns |
-| The time zone of a new session | UTC, on every machine | The one of the system |
-| `TRY_CAST` of `'2026-01-31 12:00:00 Asia/Tokyo'` to `TIMESTAMPTZ` | `NULL` | Knows the zone |
-| `WITH RECURSIVE` that never ends, with a `LIMIT` that is not directly on its rows | Runs until memory is full | Can stop at the limit |
-| A row that `UPDATE FROM` or `MERGE` matches several times | Gets the values of the first match | Any of them |
-| `5 // 0` and `5 % 0` of whole numbers | `NULL` | An error |
-| A call with only constants that fails, in a branch of `CASE` that is never taken | An error | Ignored |
-| `mode(x)` when several values are equally frequent | The one that comes first | Any of them |
-| `approx_unique` of `SUMMARIZE`, and its quartiles | Exact | Estimated |
-| Text such as `'1_000'` cast to a number | An error, and `NULL` for `TRY_CAST` | Reads it |
-| Timestamps in text with an offset such as `+02`, or more than 6 digits after the seconds | An error, and `NULL` for `TRY_CAST` | Reads them, and ignores the offset and the other digits |
-| Constant text and a date or timestamp in one `coalesce` or `VALUES` | The text is read as a date or timestamp | An error |
-| Intervals above 100,000 years, and adding intervals to dates further away than that | An error | Works up to year 294246 |
-| A product of decimals of up to 18 digits that needs more than 64 bits | An error. A cast of one side to `DECIMAL(38,2)` helps | Uses up to 128 bits |
-| `list(DISTINCT x)` without an order | In the order in which the values come, with `NULL` last | In any order |
-| `GROUP BY` and `DISTINCT` of intervals such as 1 month and 30 days, which are equal | Two groups | One group |
 | Arithmetic on small integers, such as `INTEGER * INTEGER` or `UTINYINT + UTINYINT` | Computes with 64 bits | An error if the result does not fit the type |
-| `avg` of decimals | Rounded once: the average of equal numbers is that number | The last digit can differ, for example if the query also has a `sum` of the same column |
-| Some queries with a `FULL JOIN` that a `WHERE` reduces, next to equal subqueries | Only rows that fulfil the condition | In two queries that we found, values of other rows |
-| Names of columns without `AS` | The text you wrote | A normalized form, such as `count_star()` |
+| `typeof(i * 2.5)` for an `INTEGER` | `DECIMAL(18,1)` | `DECIMAL(12,1)` |
+| `5 // 0` and `5 % 0` of whole numbers | `NULL` | An error, unless a setting says otherwise |
+| A call with only constants that fails, in a branch of `CASE` that is never taken | An error | Ignored |
+| Text such as `'1_000'` cast to a number | An error, and `NULL` for `TRY_CAST` | Reads it |
+| Intervals above 100,000 years | An error | Works up to year 294246 |
+| `GROUP BY` and `DISTINCT` of intervals such as 1 month and 30 days, which are equal | Two groups | One group |
+| `TRY_CAST` of JSON to a `STRUCT` with a field that the JSON does not have | `NULL` | A struct with `NULL` in this field |
+| `strftime` of a `TIMESTAMP_NS` with `%n` | Microseconds, and zeros after them | Nanoseconds |
+| The time zone of a new session | UTC, on every machine | The one of the system |
+| `hash(x)` | Other numbers | |
+| Names of columns without `AS`, and `alias(x)` | The text you wrote | A normalized form, such as `count_star()` |
+
+### Aggregates and lists
+
+| Case | scaupdb | DuckDB |
+| --- | --- | --- |
+| `approx_count_distinct`, `approx_quantile`, `approx_top_k`, and the numbers of `SUMMARIZE` | Exact | Estimated |
+| `avg` of decimals | Rounded once: the average of equal numbers is that number | The last digit can differ |
+| `quantile_cont` of intervals | Works, as `median` does | An error |
+| `median` of `TIMETZ` | One of the values | Can lie between two |
+| `histogram(x)` | Counts are `BIGINT` | Counts are `UBIGINT` |
+| `list(DISTINCT x)` and `list_distinct(l)` | In the order in which the values come | In any order |
+
+### Statements
+
+| Case | scaupdb | DuckDB |
+| --- | --- | --- |
+| `EXPLAIN` without `ANALYZE` | The parts of the query in the order in which they run, with no estimates, because the plan is made while the query runs | A plan with estimates |
+| `WITH RECURSIVE` that never ends, with a `LIMIT` that is not directly on its rows | Runs until memory is full | Can stop at the limit |
+| Rows that point to other rows of the same `INSERT` by a foreign key | Allowed | An error |
+| Deleting a row and the rows that point to it in one transaction | Allowed | An error |
+| `DROP TYPE` of a type that a table uses | The columns keep their type | An error |
+| `search_path` with several schemas | Uses the first one, and `main` | Uses all |
+| `duckdb_tables()`, `duckdb_functions()`, `parquet_metadata()` and the like | The most used columns | More columns |
+
+### Files
+
+| Case | scaupdb | DuckDB |
+| --- | --- | --- |
+| `read_csv` of dates such as `25/01/2024` or `2024-1-5`, of times such as `1:2:3`, of timestamps with a time zone, and of integers above 64 bits | The column is text | Finds a type for them |
+| `read_csv` of lines with different numbers of fields, or with comments | An error | Leaves some of the lines out |
+| A JSON column that is `NULL` in every row | `INTEGER` | `"NULL"` |
+| `COPY ... TO 'x.arrow'` | Writes an Arrow file | Writes CSV, unless its extension for Arrow is loaded |
 
 The command line and the Zig module are the native program. The [browser notes](/project/browser) say what the website shell can run.
 

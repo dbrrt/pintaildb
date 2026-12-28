@@ -25,8 +25,8 @@ Point it at a CSV file, ask a question in SQL, and get the answer in millisecond
 - ⚡ **Fast.** Ahead of DuckDB on all 22 TPC-H queries, on 1 and on 8 threads.
 - 🦎 **Zig all the way down.** One `zig build` makes the program and the library.
 - 📄 **Files are tables.** Write `FROM 'sales.csv'` or `FROM 'sales.parquet'`, with nothing to import first.
-- 🧠 **Real SQL.** Joins, subqueries, recursive `WITH`, `ROLLUP`, `CUBE`, set operations, window functions, `PIVOT`, `ASOF JOIN` and regular expressions. It answers all 22 queries of TPC-H and all 99 of TPC-DS.
-- 💾 **One file, safe writes.** Each statement is written completely or not at all, and checksums find damage.
+- 🧠 **Real SQL.** Joins, subqueries, recursive `WITH`, `ROLLUP`, `CUBE`, set operations, window functions, `PIVOT`, `ASOF JOIN`, regular expressions, lists, structs and JSON. It answers all 22 queries of TPC-H and all 99 of TPC-DS.
+- 💾 **One file, safe writes.** Each statement is written completely or not at all, and checksums find damage. A table can be larger than your memory.
 - 🎯 **No guesses.** What is not supported gives an error instead of a wrong answer.
 
 ## 🚀 Try it in a minute
@@ -52,7 +52,7 @@ zig fetch --save git+https://github.com/dbrrt/scaupdb
 
 On TPC-H in memory (scale factor 1), each query takes 0.16 to 0.80 of the time of DuckDB 2.0.1, on 1 and on 8 threads. The average at the top is the geometric mean of the 22 ratios. These numbers are provisional, from a laptop in use.
 
-On TPC-DS it is not ahead everywhere yet: 96 of the 99 queries were faster, 2 were too close to call and 1 was slower.
+On TPC-DS, 96 of the 99 queries were faster in one run. The other three were too close or slower then, and are faster since they were improved.
 
 <details>
 <summary>TPC-H in numbers</summary>
@@ -96,7 +96,7 @@ Milliseconds, and megabytes for peak memory. The DuckDB column after each thread
 
 scaupdb is young, at version 0.0.1. Good to know before you start:
 
-- The columns that a query reads have to fit in memory
+- The groups, join tables and results of a query have to fit in memory, and so do its columns if it reads more than one table
 
 [Limits](docs/reference/limits.mdx) has the full list.
 

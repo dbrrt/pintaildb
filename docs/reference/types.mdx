@@ -7,18 +7,22 @@ icon: binary
 | Type | Holds | In a query |
 | --- | --- | --- |
 | `TINYINT`, `SMALLINT`, `INTEGER` or `INT`, `BIGINT` | Whole numbers of 8, 16, 32 and 64 bits | `42` |
-| `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | Whole numbers from 0, of 8, 16, 32 and 63 bits | `42::UINTEGER` |
-| `HUGEINT` | Whole numbers of 128 bits | `10000000000000000000` |
+| `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | Whole numbers from 0, of 8, 16, 32 and 64 bits | `42::UINTEGER` |
+| `HUGEINT`, `UHUGEINT` | Whole numbers of 128 bits, and the same from 0 | `100000000000000000000` |
+| `BIGNUM` | Whole numbers of any size | `'1000000000000000000000000000000000000000000'::BIGNUM` |
 | `DECIMAL(p,s)` | Exact numbers of `p` digits, `s` of them after the point. `p` goes from 1 to 38 | `1.50` |
 | `FLOAT` or `REAL`, `DOUBLE` | Floating-point numbers of 32 and 64 bits | `1.5e3` |
 | `BOOLEAN` | True or false | `TRUE` |
 | `DATE` | Days, from year 1 to 9999 | `DATE '2026-01-31'` |
 | `TIMESTAMP` | A date with a time, to the microsecond, without a time zone | `TIMESTAMP '2026-01-31 12:30:00'` |
 | `TIMESTAMPTZ` | A moment, to the microsecond. It is shown as the clocks of the session's [time zone](#time-zones) show it | `TIMESTAMPTZ '2026-01-31 12:30:00+01'` |
-| `TIME` | A time of the day, to the microsecond | `TIME '12:30:00'` |
+| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | The same as `TIMESTAMP`, to the second, the millisecond or the nanosecond | `'2026-01-31 12:30:00.123456789'::TIMESTAMP_NS` |
+| `TIME`, `TIMETZ` | A time of the day, to the microsecond, without and with an offset | `TIME '12:30:00'` |
 | `INTERVAL` | Months, days and microseconds | `INTERVAL '1 month 2 days'` |
 | `VARCHAR` or `TEXT` | Text of any length | `'Bern'` |
+| `JSON` | Text that is JSON | `'{"a": 1}'::JSON` |
 | `BLOB` or `BYTEA` | Bytes | `'\xAA'::BLOB` |
+| `BIT` | Bits | `'0101'::BIT` |
 | `UUID` | An identifier of 128 bits | `gen_random_uuid()` |
 | `ENUM('a', 'b')` | One of the texts in the list, ordered as in the list | `'a'::ENUM('a', 'b')` |
 
@@ -39,8 +43,10 @@ Numbers of up to 18 digits fit in 64 bits. `HUGEINT` and decimals above 18 digit
 | Type | Holds | In a query |
 | --- | --- | --- |
 | `INTEGER[]`, and `[]` after any other type | A list of any length | `[1, 2, 3]` |
+| `INTEGER[3]` | An array, which always has so many elements | `[1, 2, 3]::INTEGER[3]` |
 | `STRUCT(a INTEGER, b VARCHAR)` | Values with names | `{'a': 1, 'b': 'x'}` |
 | `MAP(VARCHAR, INTEGER)` | A value for each key | `MAP {'x': 1}` |
+| `UNION(n INTEGER, s VARCHAR)` | A value of one of several types | `union_value(n := 1)` |
 
 They can be inside of each other. `l[1]` is the first element, `l[-1]` the last one, `l[2:3]` a part of the list, `s.a` a field, and `m['x']` the value of a key. What is not there gives `NULL`.
 
@@ -50,6 +56,8 @@ They can be inside of each other. `l[1]` is the first element, `l[-1]` the last 
 SELECT id, unnest(tags) AS tag FROM posts;
 SELECT p.id, t.tag FROM posts p, unnest(p.tags) AS t(tag) WHERE t.tag <> 'draft';
 ```
+
+`unnest` of a struct gives a column for each field, and `unnest(l, recursive := true)` goes on inside of lists of lists. `unnest(l) WITH ORDINALITY` in `FROM` adds the position.
 
 In the other direction, `list(x ORDER BY y)` makes a list of the values of a group. The [functions of lists](/reference/expressions#lists-structs-and-maps) do the rest.
 

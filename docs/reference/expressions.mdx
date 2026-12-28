@@ -43,7 +43,7 @@ Integers and decimals are computed exactly with 64 bits, and with 128 bits if on
 | `a IS DISTINCT FROM b`, `a IS NOT DISTINCT FROM b` | The same as `<>` and `=`, but `NULL` equals `NULL` |
 | `x BETWEEN a AND b` | The same. Both ends count |
 | `x IN (1, 2, 3)` | A list. [Subqueries](/reference/select#subqueries) work too |
-| `x LIKE 'B%'` | A string and a constant pattern. `%` stands for any text, `_` for one character |
+| `x LIKE 'B%'` | A string and a pattern. `%` stands for any text, `_` for one character |
 | `x ILIKE 'b%'` | The same without a difference between `b` and `B`, for the letters of all languages |
 | `x LIKE '10!%' ESCAPE '!'` | The same, where `!` makes the next `%` or `_` an ordinary character |
 | `x GLOB 'B*'` | A pattern with `*`, `?` and `[a-z]` |
@@ -52,6 +52,7 @@ Integers and decimals are computed exactly with 64 bits, and with 128 bits if on
 | `(a, b) = (1, 2)` | Rows of values. Inside of them `NULL` equals `NULL` |
 | `x IS TRUE`, `x IS FALSE` | Conditions, also with `NOT` |
 | `x IS NULL`, `x IS NOT NULL` | Anything |
+| `x COLLATE NOCASE = 'bern'` | The same as `=` without a difference between small and capital letters. `NOACCENT` ignores accents |
 | `AND`, `OR`, `NOT` | Conditions |
 
 `BETWEEN`, `IN` and `LIKE` can have `NOT` in front. A comparison with `NULL` is neither true nor false, so `WHERE` drops the row.
@@ -66,11 +67,13 @@ A string next to a date, a timestamp or a number is read as one: `day = '2026-01
 | `coalesce(a, b, ...)` | The first value that is not `NULL` |
 | `CAST(x AS type)`, `x::type` | The value as another type, such as text as a number or a date as text |
 | `TRY_CAST(x AS type)` | The same, but `NULL` where `CAST` is an error |
+| `TRY(x)` | The value of any expression, but `NULL` where it is an error |
+| `typeof(x)`, `error('text')` | The name of its type, and an error of your own |
 | `extract(year FROM t)`, `year(t)`, `date_part('year', t)` | A part of a date or timestamp: `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `dow`, `isodow`, `doy` or `epoch` |
 | `date_trunc('month', t)` | The start of the month, or of another unit, as a timestamp |
 | `date_diff('day', a, b)` | How many times a new day, or another unit, starts between `a` and `b`. For weeks, it is the number of days divided by 7. `date_sub` counts only whole units |
 | `last_day(t)`, `dayname(t)`, `monthname(t)` | The last day of the month, and names in English |
-| `strftime(t, '%d.%m.%Y')` | Text by a pattern of `%Y %y %m %d %H %I %p %M %S %f %g %j %u %w %a %A %b %B %n %%`. `%-d` and the like have no leading zero |
+| `strftime(t, '%d.%m.%Y')` | Text by a pattern of `%Y %y %m %d %H %I %p %M %S %f %g %j %u %w %a %A %b %B %n %z %Z %c %x %X %U %W %V %G %%`. `%-d` and the like have no leading zero |
 | <code>a \|\| b</code> | Both as one text. Numbers and dates are written as text. `NULL` if one of them is |
 | `concat(a, b, ...)` | The same, but `NULL` counts as nothing |
 | `substring(x, 1, 2)`, `substring(x FROM 1 FOR 2)` | Part of a string, counted in characters from 1, or from the end if the start is negative. A negative length takes that many characters before the start. `substr` is the same |
@@ -91,11 +94,13 @@ A string next to a date, a timestamp or a number is read as one: `day = '2026-01
 | `lpad(x, 5, '0')`, `rpad(x, 5, '.')`, `repeat(x, 3)` | The string filled up to a length, or several times |
 | `split_part(x, '-', 2)`, `translate(x, 'ab', 'xy')`, `strip_accents(x)` | One of the parts, other characters, and letters without accents |
 | `concat_ws(', ', a, b)` | The texts that are not `NULL`, with something in between |
+| `format('{} of {}', a, b)`, `printf('%05.2f', x)` | A text with values in it |
 | `ascii(x)`, `chr(n)`, `hex(x)`, `bin(n)`, `to_base(n, 16)` | Codes of characters, and numbers in other systems |
 | `md5(x)`, `sha1(x)`, `sha256(x)` | A checksum as text |
 | `levenshtein(a, b)`, `damerau_levenshtein(a, b)`, `hamming(a, b)`, `jaccard(a, b)`, `jaro_similarity(a, b)`, `jaro_winkler_similarity(a, b)` | How different or alike two strings are |
 | `url_encode(x)`, `url_decode(x)`, `parse_filename(x)`, `parse_dirname(x)`, `parse_dirpath(x)` | Parts of addresses and paths |
 | `strlen(x)`, `bit_length(x)` | The size in bytes and in bits |
+| `format_bytes(n)`, `bar(x, 0, 100, 20)` | A size such as `1.2 KiB`, and a bar of blocks |
 
 Regular expressions have the syntax of RE2, without classes such as `\p{Greek}`. The time they take grows with the length of the text only, whatever the pattern.
 
@@ -112,16 +117,23 @@ Regular expressions have the syntax of RE2, without classes such as `\p{Greek}`.
 
 | Function | Returns |
 | --- | --- |
+| `list_transform(l, lambda x: x + 1)`, `list_filter(l, lambda x: x > 1)`, `list_reduce(l, lambda a, x: a + x)` | A function of your own for each element. A second name is the position |
+| `[x + 1 FOR x IN l IF x > 1]` | The same in one |
+| `list_zip(a, b)`, `list_intersect(a, b)`, `list_where(l, b)`, `list_select(l, i)`, `list_resize(l, n)`, `list_grade_up(l)` | Pairs, common elements, chosen elements, another length, and the order of the elements |
+| `list_distance(a, b)`, `list_cosine_similarity(a, b)`, `list_inner_product(a, b)` | How far apart two lists of numbers are. `array_distance` and the like take arrays |
 | `len(l)`, `l[i]`, `l[a:b]`, `l[a:b:step]` | The number of elements, one of them, and a part. Positions start at 1, and negative ones count from the end |
 | `x IN l`, `x = ANY(l)`, `list_contains(l, x)`, `list_position(l, x)` | Whether `x` is in the list, and where |
 | `list_has_any(a, b)`, `list_has_all(a, b)` | Whether `a` has any or all elements of `b` |
 | <code>a \|\| b</code>, `list_concat(a, b)`, `list_append(l, x)`, `list_prepend(x, l)`, `flatten(l)` | Longer lists |
 | `list_sort(l, 'DESC')`, `list_reverse(l)`, `list_distinct(l)`, `list_unique(l)` | The list in order, backwards, without duplicates, and the number of different values |
 | `list_sum(l)`, `list_avg(l)`, `list_min(l)`, `list_max(l)`, `list_product(l)`, `list_count(l)`, `list_first(l)`, `list_last(l)`, `list_aggregate(l, 'sum')` | One value from all elements |
-| `range(a, b, step)`, `generate_series(a, b, step)` | Whole numbers, without and with the end |
+| `range(a, b, step)`, `generate_series(a, b, step)` | Whole numbers or times, without and with the end |
 | `string_split(x, ',')`, `regexp_split_to_array(x, p)`, `regexp_extract_all(x, p, group)`, `array_to_string(l, ',')` | Text to a list, and back |
 | `struct_pack(a := 1)`, `row(1, 'x')`, `struct_extract(s, 'a')` | A struct with or without names, and a field |
-| `map(keys, values)`, `map_keys(m)`, `map_values(m)`, `map_entries(m)`, `map_contains(m, k)`, `cardinality(m)` | A map, and what is in it |
+| `struct_insert(s, b := 2)`, `struct_update(s, a := 2)`, `struct_concat(s, t)`, `struct_keys(s)` | Structs with more or other fields, and the names |
+| `map(keys, values)`, `map_keys(m)`, `map_values(m)`, `map_entries(m)`, `map_contains(m, k)`, `map_concat(m, n)`, `map_from_entries(l)`, `cardinality(m)` | A map, and what is in it |
+| `union_tag(u)`, `union_extract(u, 'n')` | Which type a `UNION` has, and its value |
+| `enum_range(NULL::mood)`, `enum_code(x)` | The values of an `ENUM`, and the position of one |
 
 Most of them have the other names of DuckDB too, such as `array_append` and `list_has`.
 
@@ -167,7 +179,11 @@ JSON is kept as text. A path is `$.name.list[0]`, `/name/list/0`, or just a name
 | `json_value(j, path)` | The same, but `NULL` for objects and lists |
 | `json_exists(j, path)`, `json_valid(j)` | Whether the part is there, and whether `j` is JSON |
 | `json_type(j)`, `json_array_length(j)` | The type such as `OBJECT`, and the number of elements. Both also take a path |
-| `json(j)` | `j` without spaces |
+| `json(j)`, `json_pretty(j)` | `j` without spaces, and with one line for each member |
+| `to_json(x)`, `json_object('a', 1)`, `json_array(1, 2)`, `json_group_array(x)`, `json_group_object(k, x)` | JSON from values, and from the rows of a group |
+| `json_keys(j)`, `json_structure(j)`, `json_contains(j, k)`, `json_merge_patch(j, k)` | The names, the types, whether `k` is in `j`, and `j` changed by `k` |
+| `from_json(j, '{"a": "INTEGER"}')`, `j::STRUCT(a INTEGER)` | Structs and lists from JSON |
+| `FROM json_each(j)`, `FROM json_tree(j)` | A row for each member, and for everything inside of them too |
 
 ## Aggregates
 
@@ -181,8 +197,10 @@ JSON is kept as text. A path is `$.name.list[0]`, `/name/list/0`, or just a name
 | `stddev_pop(x)`, `var_pop(x)` | Numbers | The same for all values there are |
 | `bool_and(x)`, `bool_or(x)` | Conditions | Whether all of them are true, and whether any is |
 | `min(x)`, `max(x)` | Numbers, dates, timestamps, strings | The type of `x` |
-
-| `median(x)`, `quantile_cont(x, 0.9)`, `quantile_disc(x, 0.9)` | Numbers, dates | The value in the middle, or at another place. `quantile_cont` can lie between two values. They are exact |
+| `median(x)`, `quantile_cont(x, 0.9)`, `quantile_disc(x, 0.9)` | Numbers, dates | The value in the middle, or at another place. `quantile_cont` can lie between two values. They are exact. A list such as `[0.25, 0.5]` gives several at once |
+| `approx_count_distinct(x)`, `approx_quantile(x, 0.5)`, `approx_top_k(x, 3)` | Anything | The same as the exact functions, for queries that use these names |
+| `max(x, 3)`, `min(x, 3)`, `arg_max(x, y, 3)`, `arg_min(x, y, 3)` | Anything | A list of the best values |
+| `histogram(x)`, `weighted_avg(x, w)` | Anything, numbers | How often there is each value, and an average with weights |
 | `mode(x)`, `any_value(x)`, `first(x)`, `last(x)` | Anything | The most frequent value, any that is not `NULL`, and the first and last row, also if it is `NULL` |
 | `arg_max(x, y)`, `arg_min(x, y)` | Anything | `x` of the row with the largest or smallest `y` |
 | `string_agg(x, ', ')` | Anything | All values as one text |

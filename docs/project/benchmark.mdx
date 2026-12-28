@@ -12,7 +12,7 @@ scaupdb 1ec4a38 against DuckDB 2.0.1, on TPC-H data (scale factor 1, 6 million r
 
 ## TPC-DS
 
-scaupdb is not yet faster on all 99 queries of TPC-DS. In a provisional run of 7b0647a on a laptop in use (scale factor 1, 8 threads), it was clearly faster in 96 of them, 2 were too close to call (Q4 and Q21), and it was slower in 1: Q37 (1.13 times the time of DuckDB), which reads two months of a table with five years. The queries that were close in 3 rounds were measured again with 10. In the geometric mean it took 0.37 of the time of DuckDB. To run it yourself: `uv run bench/run.py --suite tpcds`.
+In a provisional run of 7b0647a on a laptop in use (scale factor 1, 8 threads), scaupdb was clearly faster in 96 of the 99 queries of TPC-DS, 2 were too close to call (Q4 and Q21), and it was slower in 1, Q37. The queries that were close in 3 rounds were measured again with 10. These three were measured again with 232c06a, and are now clearly faster: Q4 took 0.82 of the time of DuckDB (0.75 to 0.89), Q21 0.50, and Q37 0.33. The other 96 have not been measured again since. In the geometric mean it took 0.37 of the time of DuckDB. To run it yourself: `uv run bench/run.py --suite tpcds`.
 
 ## Parquet files
 
@@ -35,7 +35,7 @@ TPC-H at scale factor 1 in a file, on the same laptop in use, 8 threads, with fi
 | Open, and count the rows of a table | 2.0 | 14.8 | 0.14 |
 | Open, and find one order | 18.2 | 18.5 | 0.98 |
 | Open, and all 22 queries | 355 | 692 | 0.51 |
-| One of 50 small commits | 2.02 | 1.63 | 1.24 |
+| One of 50 small commits, measured again with 232c06a | 0.37 | 1.44 | 0.26 |
 | Size, MB | 245 | 293 | 0.84 |
 
 Half of the file is text, here mostly comments. It is compressed when it is written, which is a part of the time to load.

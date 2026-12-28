@@ -41,7 +41,7 @@ ORDER BY revenue DESC;
 </Columns>
 
 <Warning>
-  scaupdb is at version 0.0.1. It answers all 22 queries of TPC-H and all 99 of TPC-DS, and can keep its tables in a database file. The columns that a query reads have to fit in memory. [Limits](/reference/limits) lists what else is missing.
+  scaupdb is at version 0.0.1. It answers all 22 queries of TPC-H and all 99 of TPC-DS, and can keep its tables in a database file. The groups, join tables and results of a query have to fit in memory, and so do its columns if it reads more than one table. [Limits](/reference/limits) lists what else is missing.
 </Warning>
 
 ## What it aims for

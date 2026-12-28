@@ -22,13 +22,20 @@ flowchart LR
 | `src/run.zig` | Pipelines: scans, joins, groups and sorting |
 | `src/table.zig` | Columns in memory, and the parsing of decimals and dates |
 | `src/store.zig` | Database files |
+| `src/parts.zig` | Queries on a table that is larger than the memory, one part after the other |
+| `src/change.zig` | `INSERT`, `UPDATE`, `DELETE` and `MERGE`, with keys and checks |
+| `src/define.zig` | Views, macros, sequences, types and schemas |
+| `src/system.zig` | The tables about tables, columns, functions and settings |
 | `src/symbol.zig` | Compression of the strings in them |
 | `src/pack.zig` | Integers in as few bits as possible, for those files |
 | `src/csv.zig` | The CSV loader |
+| `src/json.zig`, `src/shape.zig`, `src/document.zig` | JSON files, the types in them, and the functions for JSON |
+| `src/function.zig`, `src/aggregate.zig`, `src/window.zig` | Functions, aggregates and windows |
+| `src/boxed.zig`, `src/kind.zig`, `src/list.zig` | Values that do not fit in 64 bits, among them lists and structs |
 | `src/parquet.zig` | The Parquet reader |
 | `src/arrow.zig` | Arrow files and streams, both ways |
 | `src/zone.zig` | Time zones |
-| `src/codec.zig` | Snappy, LZ4, zstd and gzip, for reading |
+| `src/codec.zig`, `src/brotli.zig` | Snappy, LZ4, zstd, gzip and Brotli, for reading |
 | `src/pool.zig`, `src/memory.zig` | Threads and large blocks of memory, both used again |
 | `src/main.zig` | The command line |
 
@@ -59,7 +66,7 @@ The standard library can decompress zstd and gzip too, but needs a large buffer 
 
 ## Database files
 
-A file consists of blocks of 4 KiB. The first two hold the same header, which leads to the catalog: the tables, their columns, and where the segments of each column are. A segment has the values of up to 131,072 rows, or some strings. If all values are equal, the catalog has the value and there is no segment.
+A file consists of blocks of 4 KiB. The first two hold a header, which leads to the catalog: the tables, their columns, and where the segments of each column are. A segment has the values of up to 131,072 rows, or some strings. If all values are equal, the catalog has the value and there is no segment.
 
 Values are packed in blocks of 1024. A block has its smallest value and the distance of each value from it, all with the same number of bits. If the distances from one value to the next need fewer bits, as in a sorted column, the block has those instead. The value behind a `NULL` is that of the row before, which takes no space.
 
@@ -67,7 +74,9 @@ Strings are compressed about 1 MB at a time. Up to 255 pieces of 1 to 8 bytes th
 
 The catalog has the range of each segment. If a condition compares a column with a constant, a query starts at the first segment that can fulfil it, and ends at the last. In a table sorted by date, a query for one year reads only that year. Once such queries have read as much of a column as it has, it is read as a whole, and stays in memory.
 
-Nothing that the header leads to is ever overwritten. A statement writes the segments that it changed to free blocks, then a new catalog, and waits until both are on the disk. Then it writes the headers, one after the other. A crash leaves the old header or the new one, and each leads to complete data. If a statement fails, the tables are read again from what the file has.
+Nothing that the header leads to is ever overwritten. A statement writes the segments that it changed to free blocks, then a new catalog, and waits until both are on the disk. Then it writes the headers, one after the other. A crash leaves the old header or the new one, and each leads to complete data.
+
+A change of up to 1 MiB waits only once. It writes one header together with the data, and this header has a list of the pieces that came with it, with their checksums. After a crash, a piece can be missing. Then the header does not count, and the other one still leads to the data from before. When the file is closed, both headers are the same again. If a statement fails, the tables are read again from what the file has.
 
 Free blocks are not written down: they are what the catalog does not use. Every pointer also has a checksum of what it points to, so a damaged file gives an error. Even a file with correct checksums is not trusted: sizes, ranges and positions are checked before they are used.
 
@@ -80,6 +89,7 @@ Planning and running take turns. Subqueries and the small sides of joins run fir
 - `EXISTS` and `IN` with a subquery become joins.
 - Whether another row with the same key has another value follows from the smallest and the largest value of the key. So a self join that asks this becomes a `GROUP BY`.
 - A correlated subquery reads only the keys that the query around it still has.
+- A scan of a large table notes the smallest and the largest key of each 16,384 rows. The next join by this key skips pieces that have none of the keys it looks for. In a table in the order of its dates, a query for one month reads only that month.
 - A condition on a string, such as `LIKE`, is decided once for each stored string, not for each row. That saves the most when strings repeat.
 
 ## Running a query

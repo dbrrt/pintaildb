@@ -61,7 +61,7 @@ Each item is an expression, `*`, or `t.*` for the columns of one table. `AS` nam
 
 A table can get another name with `AS`, also with new names for its columns: `sales AS s (place, day)`. The order in which you write inner joins does not matter for speed: scaupdb scans the largest table and looks up the others.
 
-A query can join up to 64 tables. The right side of an outer join must be one table or subquery, not another join.
+A query can join up to 64 tables. A join in parentheses can stand on either side of another one.
 
 ## Subqueries
 
@@ -71,9 +71,10 @@ A query can join up to 64 tables. The right side of an outer join must be one ta
 | In a list | `WHERE city IN (SELECT city FROM shops)`, also with `NOT IN` |
 | As a test | `WHERE EXISTS (SELECT 1 FROM shops WHERE shops.city = sales.city)`, also with `NOT EXISTS` |
 | Compared with all rows | `WHERE sold > ALL (SELECT ...)`, `WHERE sold > ANY (SELECT ...)` |
-| For several values | `WHERE (city, day) IN (SELECT city, day FROM closed)`, only as a condition of `WHERE` and without `NOT` |
+| For several values | `WHERE (city, day) IN (SELECT city, day FROM closed)`, also with `NOT` |
+| As a list | `SELECT ARRAY(SELECT day FROM closed ORDER BY day)` |
 
-A subquery can use columns of the query around it, as the last example does. If such a subquery stands for a value, it must give at most one row for each row outside. An aggregate does, such as the average of each city, and so does `LIMIT 1`:
+A subquery can use columns of the query around it, as the last example does. If such a subquery stands for a value, it must give at most one row for each row outside. An aggregate does, such as the average of each city, and so does `LIMIT 1`. It can have groups, `HAVING`, `ORDER BY` and `OFFSET`, and columns from two or more queries further out:
 
 ```sql
 SELECT city, sold
@@ -109,7 +110,9 @@ WITH RECURSIVE counter AS (
 SELECT * FROM counter;
 ```
 
-`UNION` drops rows that were found before, so it also ends in graphs with cycles. `UNION ALL` keeps them. The columns have the types of the first part.
+`UNION` drops rows that were found before, so it also ends in graphs with cycles. `UNION ALL` keeps them. The columns have the types of the first part. With `WITH RECURSIVE t(k, n) USING KEY (k) AS ...`, a new row replaces the one with the same key.
+
+`WITH` can also stand in front of `INSERT`, `UPDATE`, `DELETE` and `MERGE`.
 
 ## GROUP BY and HAVING
 
@@ -146,7 +149,7 @@ SELECT city, day, sold,
 FROM sales;
 ```
 
-`PARTITION BY` splits the rows, and `ORDER BY` puts each part in order. A frame limits which rows count, by `ROWS`, `GROUPS` or `RANGE`: `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`. With `ORDER BY` and no frame, it reaches from the start of the part to the current row and those equal to it.
+`PARTITION BY` splits the rows, and `ORDER BY` puts each part in order. A frame limits which rows count, by `ROWS`, `GROUPS` or `RANGE`: `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`, or `RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW`. The distance can be another one for each row. With `ORDER BY` and no frame, it reaches from the start of the part to the current row and those equal to it.
 
 `QUALIFY` keeps only some rows by the result. This gives the best day of each city:
 
@@ -157,7 +160,7 @@ QUALIFY row_number() OVER (PARTITION BY city ORDER BY sold DESC) = 1;
 
 `EXCLUDE CURRENT ROW`, `GROUP` or `TIES` after a frame leaves rows out. `lag(x IGNORE NULLS)` and the like skip `NULL`.
 
-Several functions can share a window with a name: `sum(sold) OVER w ... WINDOW w AS (PARTITION BY city)`. [Window functions](/reference/expressions#window-functions) lists them.
+Several functions can share a window with a name: `sum(sold) OVER w ... WINDOW w AS (PARTITION BY city)`. `OVER (w ORDER BY day)` builds on it. [Window functions](/reference/expressions#window-functions) lists them.
 
 ## UNION, INTERSECT and EXCEPT
 
@@ -189,4 +192,4 @@ UNPIVOT months ON jan, feb, mar INTO NAME month VALUE sold;
 
 Without `ORDER BY`, the rows come in any order, which can change between runs.
 
-`LIMIT 10 OFFSET 20` skips 20 rows and returns the next 10. Both take whole numbers, also as constant calculations. `LIMIT 10%` returns a tenth of the rows, and `FETCH FIRST 10 ROWS ONLY` is another way to write `LIMIT 10`.
+`LIMIT 10 OFFSET 20` skips 20 rows and returns the next 10. Both take whole numbers, also as calculations or subqueries. `LIMIT 10%` returns a tenth of the rows, and `FETCH FIRST 10 ROWS ONLY` is another way to write `LIMIT 10`.

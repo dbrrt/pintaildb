@@ -24,7 +24,9 @@ Names of tables and columns are not case-sensitive. They start with a letter or 
 
 `CREATE TEMP TABLE` makes a table in memory, also when a database file is in use. `CREATE TABLE copy AS SELECT ... WITH NO DATA` takes only the columns.
 
-`SHOW TABLES` lists the tables and views, and `DESCRIBE sales` the columns of one. `information_schema.tables`, `information_schema.columns`, `duckdb_tables()` and `pragma_table_info('sales')` give the same as tables for queries.
+`SHOW TABLES` lists the tables and views, and `DESCRIBE sales` the columns of one. `information_schema.tables`, `information_schema.columns` and `pragma_table_info('sales')` give the same as tables for queries. So do `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_indexes()`, `duckdb_sequences()`, `duckdb_constraints()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_types()`, `duckdb_functions()` and `duckdb_settings()`.
+
+`COMMENT ON TABLE sales IS 'one row for each sale'` notes something about a table, a view or a column (`COMMENT ON COLUMN sales.city IS ...`), which these functions show.
 
 ### Defaults, keys and checks
 
@@ -38,7 +40,17 @@ CREATE TABLE stock (
 
 A row that breaks one of them is an error, and the statement changes nothing. Keys and checks can have several columns: `PRIMARY KEY (a, b)`. Keys are compared by joining the new rows with the table, so each `INSERT` into a table with a key reads the key columns. Put many rows in one statement.
 
-For now, these work for tables in memory, and not in database files.
+A foreign key says that a value has to be in another table, and a generated column computes its value from the others:
+
+```sql
+CREATE TABLE lines (
+  item  INTEGER REFERENCES stock (item),
+  net   DECIMAL(10,2),
+  gross DECIMAL(10,2) AS (net * 1.081)
+);
+```
+
+A row of `stock` cannot be deleted while `lines` has its key. `CREATE UNIQUE INDEX one_code ON stock (code)` adds a key later. Other indexes are accepted, but no query is faster with them.
 
 ### ALTER TABLE
 
@@ -52,7 +64,7 @@ ALTER TABLE orders ALTER city TYPE INTEGER USING length(city);
 ALTER TABLE orders ALTER day SET NOT NULL;
 ```
 
-`SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL` work too.
+`SET DEFAULT`, `DROP DEFAULT`, `DROP NOT NULL` and `ADD PRIMARY KEY (city)` work too.
 
 ## INSERT, UPDATE and DELETE
 
@@ -86,10 +98,11 @@ INSERT INTO stock VALUES (1, 'a', 5)
 
 MERGE INTO stock USING delivery AS d ON stock.item = d.item
   WHEN MATCHED THEN UPDATE SET count = stock.count + d.count
-  WHEN NOT MATCHED THEN INSERT (item, count) VALUES (d.item, d.count);
+  WHEN NOT MATCHED THEN INSERT (item, count) VALUES (d.item, d.count)
+  WHEN NOT MATCHED BY SOURCE THEN DELETE;
 ```
 
-`INSERT OR IGNORE` and `INSERT OR REPLACE` are short forms. With several keys, as here, `DO UPDATE` has to name the one it is about, so `OR REPLACE` is only for tables with one key. `MERGE` needs no key.
+`INSERT OR IGNORE` and `INSERT OR REPLACE` are short forms. With several keys, as here, `DO UPDATE` has to name the one it is about, so `OR REPLACE` is only for tables with one key. `MERGE` needs no key. Its clauses can have conditions, as in `WHEN MATCHED AND d.count = 0 THEN DELETE`, and the first one that fits a row counts. `RETURNING` works with both, and `merge_action` says there what `MERGE` did.
 
 ## Transactions
 
@@ -110,12 +123,13 @@ A table in memory is copied before a transaction first changes it, which takes a
 CREATE VIEW busy AS SELECT city, sum(sold) AS sold FROM sales GROUP BY city;
 CREATE MACRO with_tax(x, rate := 0.081) AS x * (1 + rate);
 CREATE MACRO top(n) AS TABLE SELECT * FROM busy ORDER BY sold DESC LIMIT n;
+CREATE MACRO area(a) AS a * a, (a, b) AS a * b;
 CREATE SEQUENCE ids START 100;
 SELECT with_tax(price), nextval('ids') FROM sales;
 SELECT * FROM top(3);
 ```
 
-Views and macros are put into the query as if you had written them there. `CREATE OR REPLACE`, `IF NOT EXISTS` and `DROP` work as for tables. `CREATE SCHEMA shop` allows names such as `shop.sales`.
+Views and macros are put into the query as if you had written them there. `CREATE OR REPLACE`, `IF NOT EXISTS` and `DROP` work as for tables. A macro can have several forms, with different numbers of arguments. `CREATE SCHEMA shop` allows names such as `shop.sales`, and after `USE shop` names without a schema are looked for there first.
 
 ```sql
 PREPARE by_city AS SELECT * FROM sales WHERE city = $1 AND sold > $2;
@@ -124,7 +138,7 @@ SET VARIABLE least = 5;
 SELECT * FROM sales WHERE sold > getvariable('least');
 ```
 
-All of these last as long as the session. They are not stored in database files yet.
+Views, macros, sequences, types and schemas are stored in the database file that is in use. Prepared statements and variables last as long as the session.
 
 ## COPY from a file
 
@@ -138,6 +152,7 @@ COPY sales FROM 'sales.csv' (HEADER, DELIMITER ';');
 | `DELIMITER 'x'` | The byte between fields. The default is a comma, or `;`, <code>\|</code> or a tab if only that gives the right number of fields. Letters, digits, `-`, `.`, `"` and line breaks are refused |
 | `NULL 'x'` | The text that means `NULL`, or a list of them. The default is an empty field |
 | `SKIP n` | Leaves out the first lines |
+| `QUOTE 'x'`, `ESCAPE 'x'` | The byte around fields, and the one in front of a quote inside of them. Both are `"` |
 
 <Warning>
 If all columns of the table are text, a file without a header loses its first line, as in DuckDB. Say `HEADER false` for such files.
@@ -154,8 +169,8 @@ A relative path starts at the folder you run the program from. A second `COPY` a
 - A field can be in double quotes. It may then contain delimiters and line breaks, and a quote inside is doubled: `"say ""hi"""`.
 - An empty field is `NULL`, with quotes or without.
 - Dates are written `YYYY-MM-DD`, and timestamps `YYYY-MM-DD HH:MM:SS`, with up to 6 digits after the seconds.
-- A decimal has no more digits after the point than its column.
-- There are no spaces around numbers and dates.
+- A decimal with more digits after the point than its column is rounded.
+- Spaces around numbers do no harm.
 
 When a line does not fit, the error names the line and the column, and no row of the file is added:
 
@@ -177,7 +192,7 @@ A query reads only the columns that it needs. `read_parquet` is for files whose 
 
 If `WHERE` compares a column with a constant, groups of rows are left out when the footer shows that none of their rows can match. `--profile` and `EXPLAIN ANALYZE` say how many.
 
-Files can be uncompressed or use Snappy, gzip, zstd or LZ4. [Limits](/reference/limits#not-supported-yet) lists the columns that cannot be read yet. `parquet_schema('sales.parquet')` shows the columns of a file, and `parquet_metadata('sales.parquet')` its groups of rows with their sizes and ranges.
+Files can be uncompressed or use Snappy, gzip, zstd, LZ4 or Brotli. Lists, structs and maps are read and written too. `read_parquet('sales.parquet', file_row_number = true)` adds the number of each row. [Limits](/reference/limits#not-supported-yet) lists the columns that cannot be read yet. `parquet_schema('sales.parquet')` shows the columns of a file, and `parquet_metadata('sales.parquet')` its groups of rows with their sizes and ranges.
 
 ## Arrow files
 
@@ -200,7 +215,9 @@ SELECT data ->> '$.user.name' FROM events;
 
 A file can have one value after the other, such as an object on each line, or one array with all rows. The members of the objects are the columns. Their types come from all values: numbers, booleans, dates, timestamps or text. `columns` says which ones to read, and their types.
 
-Objects and lists inside of a row are read as text, in JSON. [Functions for JSON](/reference/expressions) get values out of them.
+Objects and lists inside of a row become structs and lists, so `SELECT user.name FROM 'events.json'` works. If they are too different from row to row, they are `JSON`, and the [functions for JSON](/reference/expressions#json) get values out of them.
+
+`read_json` has `format`, `columns`, `maximum_depth`, `sample_size`, `records`, `ignore_errors`, `dateformat` and `timestampformat`.
 
 ## Several files
 
@@ -216,7 +233,7 @@ SELECT sum(sold) FROM 'sales/**/*.parquet' WHERE year = 2024;
 | `filename` | Adds a column with the path. Give a text to name the column |
 | `hive_partitioning` | Adds columns for folders such as `year=2024`. This happens without the option if all paths have the same ones |
 
-`read_csv` also has `header`, `delim`, `skip`, `nullstr`, `names`, `types`, `columns` and `all_varchar`.
+`read_csv` also has `header`, `delim`, `quote`, `escape`, `skip`, `nullstr`, `names`, `types`, `columns` and `all_varchar`. `sniff_csv('sales.csv')` shows what scaupdb finds out about a file. `read_text` and `read_blob` give whole files, one in each row, and `glob('sales/*')` their names.
 
 ## COPY to a file
 
@@ -237,10 +254,10 @@ COPY sales TO 'by_year' (FORMAT parquet, PARTITION_BY (year, month));
 
 | Option | What it does |
 | --- | --- |
-| `COMPRESSION` | For Parquet `snappy` (the default), `zstd`, `gzip`, `lz4` or `uncompressed`. For Arrow `zstd`, `lz4` or `none`, which is the default. For the other formats `gzip` or `none` |
+| `COMPRESSION` | For Parquet `snappy` (the default), `zstd`, `gzip`, `lz4`, `brotli` or `uncompressed`. For Arrow `zstd`, `lz4` or `none`, which is the default. For the other formats `gzip` or `none` |
 | `ROW_GROUP_SIZE n` | Rows in each group of a Parquet file, or in each batch of an Arrow file. The default is 122,880 |
 | `ARRAY` | Writes one JSON array. Without it, each row is one line |
-| `PARTITION_BY` | Writes a folder for each value of these columns, such as `year=2024`. The folder has to be empty, unless you say `OVERWRITE_OR_IGNORE`, which replaces files of the same name and keeps all others |
+| `PARTITION_BY` | Writes a folder for each value of these columns, such as `year=2024`. The folder has to be empty, unless you say `OVERWRITE_OR_IGNORE`, which replaces files of the same name and keeps all others, or `OVERWRITE`, which first deletes what is there |
 
 ## All tables at once
 
@@ -266,6 +283,16 @@ SELECT count(*) FROM shop.sales;
 A statement has written everything to disk when it ends. If it fails, or if the computer stops in the middle, the file has nothing of it. Many small changes are slow for this reason: put them in one [transaction](#transactions), put many rows in one `INSERT`, or load them with `COPY`.
 
 Opening a file reads only the list of its tables. Columns are read when a query needs them, and then stay in memory.
+
+### More data than memory
+
+```sql
+SET memory_limit = '8GB';
+```
+
+If the columns that a query needs would take more than this, together with those that are in memory already, the query reads the table in parts. Each part is gone before the next one is read, and the result is the same. The limit is 80% of the computer's memory unless you set another, and `'none'` means no limit.
+
+This works for queries that read one table. Groups with `count`, `sum`, `avg`, `min` and `max`, `DISTINCT`, and `ORDER BY` with a `LIMIT` need little memory for each part. Others, such as `median` or a window function, first collect the columns and rows that they need, so these have to fit. So do the columns of queries with joins or subqueries, and results.
 
 One process can have a file open for writing. Several can read it, with `ATTACH 'shop.db' (READ_ONLY)`.
 
