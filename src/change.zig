@@ -5,6 +5,7 @@ const sql = @import("sql.zig");
 const table = @import("table.zig");
 const plan = @import("plan.zig");
 const root = @import("root.zig");
+const lastPart = @import("define.zig").lastPart;
 const Database = root.Database;
 const Result = root.Result;
 const Table = table.Table;
@@ -77,12 +78,18 @@ fn pick(arena: Allocator, t: *const Table, at: []const usize) Allocator.Error!*c
 /// DEFAULT of a column, or NULL.
 fn defaultOf(db: *Database, arena: Allocator, t: *const Table, column: usize) !*const Expr {
     const text = t.rules.defaultOf(t.columns[column].name) orelse return node(arena, .null);
-    return sql.parseExpr(arena, &db.diag, &db.definitions, text);
+    const home = db.homeOf(t);
+    return sql.parseExpr(arena, &db.diag, &home, text);
 }
 
 /// NOT NULL and CHECK, for whole rows.
 fn checkRows(db: *Database, e: *Engine, t: *const Table, rows: *const Table) !void {
     for (t.columns, rows.columns) |c, new| if (c.not_null) try db.checkNoNull(c.name, new.valid, rows.rows);
+    // Names in CHECK mean what they mean where the table is.
+    var home = db.homeOf(t);
+    const before = e.definitions;
+    e.definitions = &home;
+    defer e.definitions = before;
     for (t.rules.checks) |text| if (try e.breaks(t.name, rows, text)) return db.diag.fail("a row of {s} breaks CHECK ({s})", .{ t.name, text });
 }
 
@@ -328,11 +335,6 @@ pub fn change(db: *Database, arena: Allocator, c: @FieldType(sql.Statement, "cha
     return result;
 }
 
-/// `k` of the table `sales.k`.
-fn lastPart(name: []const u8) []const u8 {
-    return if (std.mem.indexOfScalar(u8, name, '.')) |i| name[i + 1 ..] else name;
-}
-
 pub fn merge(db: *Database, arena: Allocator, m: sql.Merge) !void {
     const at = db.position(m.name) orelse return db.noTable(m.name);
     const t = &db.tables.items[at];
@@ -409,7 +411,7 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
             const point = std.mem.indexOfScalar(u8, t.name, '.');
             const full = if (point) |p| try std.mem.concat(arena, u8, &.{ t.name[0 .. p + 1], to }) else to;
             for (db.tables.items, 0..) |x, i| if (i != at and x.store == t.store and same(x.name, full)) return db.diag.fail("the table {s} exists already", .{full});
-            if (t.store == null and db.definitions.find(.view, full) != null) return db.diag.fail("there is a view {s} already", .{full});
+            if (db.definitions.at(.view, t.store, full) != null) return db.diag.fail("there is a view {s} already", .{full});
             const own = try gpa.dupe(u8, full);
             errdefer gpa.free(own);
             try db.touch(arena, at);
@@ -437,8 +439,8 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
             const own = try gpa.dupe(u8, x.to);
             errdefer gpa.free(own);
             try db.touch(arena, at);
-            try setRules(db, t, .{ .defaults = defaults, .checks = t.rules.checks, .keys = keys });
             try db.changing(t.store);
+            try setRules(db, t, .{ .defaults = defaults, .checks = t.rules.checks, .keys = keys });
             gpa.free(t.columns[i].name);
             t.columns[i].name = own;
         },
@@ -454,18 +456,22 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
         },
         .default => |x| {
             _ = try find(db, arena, t, x.column);
-            if (t.store != null) return db.diag.fail("DEFAULT is not supported in database files yet", .{});
             var defaults: std.ArrayList(table.Rules.Default) = .empty;
             for (t.rules.defaults) |d| if (!same(d.column, x.column)) try defaults.append(arena, d);
-            if (x.text) |text| try defaults.append(arena, .{ .column = x.column, .text = text });
+            if (x.text) |text| {
+                try defaults.append(arena, .{ .column = x.column, .text = text });
+                try db.checkRules(arena, t, .{ .defaults = defaults.items[defaults.items.len - 1 ..] });
+            }
             try db.touch(arena, at);
+            try db.changing(t.store);
             try setRules(db, t, .{ .defaults = defaults.items, .checks = t.rules.checks, .keys = t.rules.keys });
         },
         // The others make all rows new.
         .add => |x| {
             if (t.find(x.column.name) != null) return if (x.if_missing) {} else db.diag.fail("the column {s} exists already", .{x.column.name});
-            if (x.default != null and t.store != null) return db.diag.fail("DEFAULT is not supported in database files yet", .{});
-            const value = if (x.default) |text| try sql.parseExpr(arena, &db.diag, &db.definitions, text) else try node(arena, .null);
+            const home = db.homeOf(t);
+            const value = if (x.default) |text| try sql.parseExpr(arena, &db.diag, &home, text) else try node(arena, .null);
+            if (x.default) |text| try db.checkRules(arena, t, .{ .defaults = &.{.{ .column = x.column.name, .text = text }} });
             var rules = t.rules;
             if (x.default) |text| rules.defaults = try std.mem.concat(arena, table.Rules.Default, &.{ t.rules.defaults, &.{.{ .column = x.column.name, .text = text }} });
             const values = try arena.alloc(*const Expr, t.columns.len + 1);

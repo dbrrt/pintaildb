@@ -2,7 +2,9 @@
 //!
 //! The file consists of blocks. The first two hold the same header, which says where the catalog
 //! is. The catalog lists the tables, and for each column its segments: the values of up to
-//! `group_rows` rows, or some of its strings. Nothing that the header leads to is ever overwritten.
+//! `group_rows` rows, or some of its strings. Tables and columns also have a list of properties,
+//! such as a DEFAULT or a key, and after the tables come views, macros and so on. All of these
+//! expressions and queries are SQL. Nothing that the header leads to is ever overwritten.
 //! A statement writes what it changed to free blocks, then a new catalog, and then the headers, one
 //! after the other. So if it is interrupted, the file still has all of the old or all of the new
 //! content. What is free is not written down: it is what the catalog does not use.
@@ -13,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sql = @import("sql.zig");
 const table = @import("table.zig");
+const define = @import("define.zig");
 const Pool = @import("pool.zig").Pool;
 const packing = @import("pack.zig");
 const symbol = @import("symbol.zig");
@@ -24,9 +27,9 @@ const Error = sql.Error;
 
 const magic = "scaupdb\n";
 /// Goes up with every change of the format.
-const version = 5;
+const version = 6;
 /// The oldest one that can still be read. It has no types with a form. Up to 4, strings are not
-/// compressed.
+/// compressed. Up to 5, there are only tables, whose only rule is NOT NULL.
 const oldest = 2;
 const block_size = 4096;
 /// A multiple of 64, so that a segment starts with a whole word of `valid`.
@@ -255,7 +258,7 @@ pub const Store = struct {
     /// Makes an empty database out of an empty file.
     fn create(s: *Store) !void {
         errdefer s.file.setLength(s.io, 0) catch {};
-        s.catalog = try s.gpa.dupe(u8, &@as([4]u8, @splat(0)));
+        s.catalog = try s.gpa.dupe(u8, &@as([8]u8, @splat(0)));
         s.catalog_block = 2;
         s.end = 3;
         try s.write(2 * block_size, s.catalog);
@@ -318,19 +321,28 @@ pub const Store = struct {
         return s.end;
     }
 
-    /// The tables of the file. Their values are read when somebody needs them.
-    pub fn tables(s: *Store, diag: *Diagnostic) Error![]Table {
-        const gpa = s.gpa;
-        var list: std.ArrayList(Table) = .empty;
-        errdefer {
-            for (list.items) |*t| t.deinit(gpa);
-            list.deinit(gpa);
+    /// What the catalog has.
+    pub const Content = struct {
+        tables: std.ArrayList(Table) = .empty,
+        definitions: define.Definitions = .{},
+
+        pub fn deinit(c: *Content, gpa: Allocator) void {
+            for (c.tables.items) |*t| t.deinit(gpa);
+            c.tables.deinit(gpa);
+            c.definitions.deinit(gpa);
         }
-        s.decode(&list) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else s.damaged(diag);
-        s.findFree(list.items) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else s.damaged(diag);
+    };
+
+    /// The tables and definitions of the file. Values are read when somebody needs them.
+    pub fn content(s: *Store, diag: *Diagnostic) Error!Content {
+        const gpa = s.gpa;
+        var result: Content = .{};
+        errdefer result.deinit(gpa);
+        s.decode(&result) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else s.damaged(diag);
+        s.findFree(result.tables.items) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else s.damaged(diag);
         const size = s.file.length(s.io) catch return s.damaged(diag);
         if (s.end > blocksFor(size)) return s.damaged(diag);
-        return list.toOwnedSlice(gpa);
+        return result;
     }
 
     /// Notes which blocks no table uses.
@@ -361,9 +373,9 @@ pub const Store = struct {
         s.end = end;
     }
 
-    /// Writes what changed in the tables. If this fails, the file is as before, and the tables have
-    /// to be read again.
-    pub fn commit(s: *Store, all: []Table, pool: *Pool, diag: *Diagnostic) Error!void {
+    /// Writes what changed in the tables, and all definitions. If this fails, the file is as before,
+    /// and both have to be read again.
+    pub fn commit(s: *Store, all: []Table, definitions: *const define.Definitions, pool: *Pool, diag: *Diagnostic) Error!void {
         const gpa = s.gpa;
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
@@ -381,7 +393,7 @@ pub const Store = struct {
         pool.parallel(Saver, savers, Saver.run);
         for (savers) |x| if (x.err) |e| return s.failed(diag, e);
 
-        const bytes = try s.encode(all);
+        const bytes = try s.encode(all, definitions);
         const block = s.allocate(bytes.len);
         {
             errdefer gpa.free(bytes);
@@ -420,7 +432,7 @@ pub const Store = struct {
         };
     }
 
-    fn encode(s: *Store, all: []const Table) Allocator.Error![]u8 {
+    fn encode(s: *Store, all: []const Table, definitions: *const define.Definitions) Allocator.Error![]u8 {
         const gpa = s.gpa;
         var out: Out = .{ .gpa = gpa };
         errdefer out.bytes.deinit(gpa);
@@ -457,13 +469,24 @@ pub const Store = struct {
                     try out.int(u64, x.block);
                     try out.int(u64, x.hash);
                 }
+                try encodeColumnProperties(&out, &t, c.name);
             }
+            try encodeTableProperties(&out, &t);
         };
+        count = 0;
+        for (definitions.list.items) |d| count += @intFromBool(d.store == s);
+        try out.int(u32, count);
+        for (definitions.list.items) |*d| if (d.store == s) try encodeDefinition(&out, d);
         return out.bytes.toOwnedSlice(gpa);
     }
 
-    fn decode(s: *Store, list: *std.ArrayList(Table)) error{ OutOfMemory, Damaged }!void {
+    fn decode(s: *Store, to: *Content) error{ OutOfMemory, Damaged }!void {
         const gpa = s.gpa;
+        const list = &to.tables;
+        // Only until everything is copied.
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var in: In = .{ .bytes = s.catalog };
         for (0..try in.int(u32)) |_| {
             const name = try in.text();
@@ -481,13 +504,24 @@ pub const Store = struct {
             @memset(columns, .{ .name = "", .type = .{ .kind = .bigint } });
             // From here on, the list owns the table.
             list.appendAssumeCapacity(.{ .name = own_name, .columns = columns, .rows = rows, .store = s });
+            var rules: RuleLists = .{};
             for (columns, 0..) |*c, i| {
                 const column_name = try in.text();
                 for (columns[0..i]) |other| if (std.ascii.eqlIgnoreCase(other.name, column_name)) return error.Damaged;
                 c.name = try gpa.dupe(u8, column_name);
                 try s.decodeColumn(&in, c, rows);
+                if (s.version > 5) try decodeColumnProperties(&in, arena, c.name, &rules);
             }
+            if (s.version < 6) continue;
+            try decodeTableProperties(&in, arena, columns, &rules);
+            const own = try rules.finish().copy(gpa);
+            list.items[list.items.len - 1].rules = own;
         }
+        if (s.version > 5) for (0..try in.int(u32)) |_| {
+            const d = try decodeDefinition(&in, arena, s);
+            if (to.definitions.at(d.kind, s, d.name) != null) return error.Damaged;
+            try to.definitions.put(gpa, d);
+        };
         if (in.bytes.len > 0) return error.Damaged;
     }
 
@@ -985,6 +1019,165 @@ fn decodeType(in: *In, arena: Allocator, from: u32, depth: usize) error{ OutOfMe
     return t;
 }
 
+/// What a column has besides its name, type and values. These numbers are in files, and must not
+/// change. A new one needs a new version of the format, since older programs refuse the file then.
+const ColumnProperty = enum(u8) { default = 1 };
+
+/// The same for a table.
+const TableProperty = enum(u8) { check = 1, primary_key = 2, unique = 3 };
+
+/// The same for views, macros and so on.
+const DefinitionProperty = enum(u8) { text = 1, names = 2, defaults = 3, sequence = 4 };
+
+fn encodeColumnProperties(out: *Out, t: *const Table, column: []const u8) Allocator.Error!void {
+    if (t.rules.defaultOf(column)) |text| {
+        const at = try out.begin(ColumnProperty.default);
+        try out.text(text);
+        out.end(at);
+    }
+    try out.int(u8, 0);
+}
+
+fn encodeTableProperties(out: *Out, t: *const Table) Allocator.Error!void {
+    for (t.rules.checks) |text| {
+        const at = try out.begin(TableProperty.check);
+        try out.text(text);
+        out.end(at);
+    }
+    for (t.rules.keys) |k| {
+        const at = try out.begin(if (k.primary) TableProperty.primary_key else .unique);
+        try out.texts(k.columns);
+        out.end(at);
+    }
+    try out.int(u8, 0);
+}
+
+fn encodeDefinition(out: *Out, d: *const define.Definition) Allocator.Error!void {
+    try out.int(u8, definitionCode(d.kind));
+    try out.text(d.name);
+    if (d.text.len > 0) {
+        const at = try out.begin(DefinitionProperty.text);
+        try out.text(d.text);
+        out.end(at);
+    }
+    for ([_]DefinitionProperty{ .names, .defaults }, [_][]const []const u8{ d.names, d.defaults }) |tag, list| if (list.len > 0) {
+        const at = try out.begin(tag);
+        try out.texts(list);
+        out.end(at);
+    };
+    if (d.kind == .sequence) {
+        const at = try out.begin(DefinitionProperty.sequence);
+        for ([_]?i64{ d.next, d.last }) |v| {
+            try out.int(u8, @intFromBool(v != null));
+            try out.int(i64, v orelse 0);
+        }
+        try out.int(i64, d.step);
+        try out.int(i64, d.end);
+        out.end(at);
+    }
+    try out.int(u8, 0);
+}
+
+/// The rules of a table while its properties are read.
+const RuleLists = struct {
+    defaults: std.ArrayList(table.Rules.Default) = .empty,
+    checks: std.ArrayList([]const u8) = .empty,
+    keys: std.ArrayList(table.Rules.Key) = .empty,
+
+    fn finish(r: *const RuleLists) table.Rules {
+        return .{ .defaults = r.defaults.items, .checks = r.checks.items, .keys = r.keys.items };
+    }
+};
+
+fn decodeColumnProperties(in: *In, arena: Allocator, column: []const u8, rules: *RuleLists) error{ OutOfMemory, Damaged }!void {
+    var seen = false;
+    while (try in.property(ColumnProperty)) |given| {
+        var p = given;
+        switch (p.tag) {
+            .default => {
+                if (seen) return error.Damaged;
+                seen = true;
+                try rules.defaults.append(arena, .{ .column = column, .text = try p.content.text() });
+            },
+        }
+        if (p.content.bytes.len > 0) return error.Damaged;
+    }
+}
+
+fn decodeTableProperties(in: *In, arena: Allocator, columns: []const Column, rules: *RuleLists) error{ OutOfMemory, Damaged }!void {
+    while (try in.property(TableProperty)) |given| {
+        var p = given;
+        switch (p.tag) {
+            .check => try rules.checks.append(arena, try p.content.text()),
+            .primary_key, .unique => {
+                const primary = p.tag == .primary_key;
+                const names = try p.content.texts(arena);
+                if (names.len == 0) return error.Damaged;
+                for (rules.keys.items) |k| if (primary and k.primary) return error.Damaged;
+                for (names, 0..) |name, i| {
+                    for (names[0..i]) |other| if (std.ascii.eqlIgnoreCase(other, name)) return error.Damaged;
+                    const c = for (columns) |*c| {
+                        if (std.ascii.eqlIgnoreCase(c.name, name)) break c;
+                    } else return error.Damaged;
+                    if (primary and !c.not_null) return error.Damaged;
+                }
+                try rules.keys.append(arena, .{ .columns = names, .primary = primary });
+            },
+        }
+        if (p.content.bytes.len > 0) return error.Damaged;
+    }
+}
+
+/// What it has is still in the bytes of the catalog, or on `arena`.
+fn decodeDefinition(in: *In, arena: Allocator, s: *Store) error{ OutOfMemory, Damaged }!define.Definition {
+    const code = try in.int(u8);
+    const kind = for (std.enums.values(define.Kind)) |k| {
+        if (code != 0 and definitionCode(k) == code) break k;
+    } else return error.Damaged;
+    var d: define.Definition = .{ .kind = kind, .name = try in.text(), .store = s };
+    if (d.name.len == 0) return error.Damaged;
+    var has_values = false;
+    while (try in.property(DefinitionProperty)) |given| {
+        var p = given;
+        switch (p.tag) {
+            .text => d.text = try p.content.text(),
+            .names => d.names = try p.content.texts(arena),
+            .defaults => d.defaults = try p.content.texts(arena),
+            .sequence => {
+                has_values = true;
+                for ([_]*?i64{ &d.next, &d.last }) |to| {
+                    const there = try p.content.flag();
+                    const v = try p.content.int(i64);
+                    to.* = if (there) v else null;
+                }
+                d.step = try p.content.int(i64);
+                d.end = try p.content.int(i64);
+                if (d.step == 0) return error.Damaged;
+                if (d.next) |n| if (if (d.step > 0) n > d.end else n < d.end) return error.Damaged;
+            },
+        }
+        if (p.content.bytes.len > 0) return error.Damaged;
+    }
+    if (has_values != (kind == .sequence)) return error.Damaged;
+    // Each parameter has a default, which is nothing if there is none.
+    if (d.defaults.len != if (kind == .macro or kind == .table_macro) d.names.len else 0) return error.Damaged;
+    d.kept = .{ d.next, d.last };
+    return d;
+}
+
+/// These numbers are in files, and must not change. 0 for what belongs to the session.
+fn definitionCode(kind: define.Kind) u8 {
+    return switch (kind) {
+        .schema => 1,
+        .type => 2,
+        .sequence => 3,
+        .macro => 4,
+        .table_macro => 5,
+        .view => 6,
+        .prepared, .variable => 0,
+    };
+}
+
 const Out = struct {
     gpa: Allocator,
     bytes: std.ArrayList(u8) = .empty,
@@ -996,6 +1189,22 @@ const Out = struct {
     fn text(o: *Out, t: []const u8) Allocator.Error!void {
         try o.int(u32, @intCast(t.len));
         try o.bytes.appendSlice(o.gpa, t);
+    }
+
+    fn texts(o: *Out, list: []const []const u8) Allocator.Error!void {
+        try o.int(u32, @intCast(list.len));
+        for (list) |t| try o.text(t);
+    }
+
+    /// Starts a property: its number, how many bytes it takes, and then those. A 0 ends the list.
+    fn begin(o: *Out, tag: anytype) Allocator.Error!usize {
+        try o.int(u8, @intFromEnum(tag));
+        try o.int(u32, 0);
+        return o.bytes.items.len;
+    }
+
+    fn end(o: *Out, start: usize) void {
+        std.mem.writeInt(u32, o.bytes.items[start - 4 ..][0..4], @intCast(o.bytes.items.len - start), .little);
     }
 };
 
@@ -1014,6 +1223,24 @@ const In = struct {
 
     fn text(in: *In) error{Damaged}![]const u8 {
         return in.take(try in.int(u32));
+    }
+
+    fn texts(in: *In, arena: Allocator) error{ OutOfMemory, Damaged }![]const []const u8 {
+        const n = try in.int(u32);
+        // Each takes some bytes.
+        if (n > in.bytes.len) return error.Damaged;
+        const list = try arena.alloc([]const u8, n);
+        for (list) |*to| to.* = try in.text();
+        return list;
+    }
+
+    /// The next property, or null at the end of the list. One that is not known is an error: to
+    /// ignore a rule would let wrong rows in.
+    fn property(in: *In, comptime Tag: type) error{Damaged}!?struct { tag: Tag, content: In } {
+        const code = try in.int(u8);
+        if (code == 0) return null;
+        const tag = std.enums.fromInt(Tag, code) orelse return error.Damaged;
+        return .{ .tag = tag, .content = .{ .bytes = try in.text() } };
     }
 
     fn flag(in: *In) error{Damaged}!bool {
@@ -1052,6 +1279,34 @@ const Place = struct {
         defer out.deinit();
         try runAll(&db, text, &out.writer);
         return out.toOwnedSlice();
+    }
+
+    /// Opens the file, and compares what the last statement gives, or the first error.
+    fn expectScript(p: *Place, script: []const u8, expected: []const u8) !void {
+        var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = 2 };
+        defer db.deinit();
+        try db.attach(p.path(), null, false);
+        try db.use("x");
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var parser = try db.parser(a, script);
+        while (parser.next() catch |e| failed: {
+            out.clearRetainingCapacity();
+            if (e != error.Sql) return e;
+            try out.writer.writeAll(db.diag.message);
+            break :failed null;
+        }) |statement| {
+            out.clearRetainingCapacity();
+            const result = db.execute(a, statement) catch |e| {
+                if (e != error.Sql) return e;
+                try out.writer.writeAll(db.diag.message);
+                break;
+            };
+            if (result) |r| try r.writeCsv(&out.writer);
+        }
+        try testing.expectEqualStrings(expected, out.written());
     }
 
     fn expectSame(p: *Place, change: []const u8, query: []const u8) !void {
@@ -1136,13 +1391,16 @@ test "a database has the same content after it was closed" {
 }
 
 test "a statement that is interrupted at any write has done all or nothing" {
-    const query = "SELECT * FROM t ORDER BY a; SHOW TABLES";
+    const query = "SELECT * FROM t ORDER BY a; SHOW TABLES; SELECT table_name, column_name, column_default FROM information_schema.columns";
     const changes = [_][]const u8{
         "INSERT INTO t VALUES (3, 'three'), (4, NULL)",
         "UPDATE t SET s = 'x' WHERE a = 1",
         "DELETE FROM t WHERE a = 2",
         "CREATE OR REPLACE TABLE t AS SELECT a + 1 AS a, s FROM t",
         "CREATE TABLE u (a BIGINT)",
+        "CREATE VIEW v AS SELECT 1",
+        "ALTER TABLE t ALTER s SET DEFAULT 'z'",
+        "BEGIN; CREATE SCHEMA c; CREATE TABLE c.t (i INTEGER PRIMARY KEY); INSERT INTO c.t VALUES (1); DROP TABLE t; CREATE VIEW t AS SELECT i AS a FROM c.t; COMMIT",
     };
     for (changes) |change| {
         var stopped = true;
@@ -1194,23 +1452,92 @@ const small_tables = "CREATE TABLE t AS SELECT range AS a, 'text ' || CAST(range
     "CREATE TABLE u (b BOOLEAN, m DECIMAL(9,2), x DOUBLE, i SMALLINT, k VARCHAR); INSERT INTO u VALUES (true, 1.5, 0.1, 7, 'a'), (false, NULL, NULL, -300, 'b'), (NULL, 2, 3, NULL, 'a');" ++
     "CREATE TABLE v (h HUGEINT, d DECIMAL(30,2), i INTERVAL, b BLOB, g UUID, f FLOAT, t TIME, n UINTEGER, m ENUM('x', 'y'), l INTEGER[], r STRUCT(p INTEGER, q VARCHAR));" ++
     "INSERT INTO v VALUES (1, 2.5, '1 day', 'ab', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 0.1, '10:00', 4000000000, 'y', '[1, 2]', '{''p'': 1, ''q'': z}'), (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);";
+const small_definitions = "CREATE TABLE w (i INTEGER PRIMARY KEY, j INTEGER DEFAULT f(3) CHECK (j <> 13), n INTEGER DEFAULT nextval('q'), UNIQUE (j, n), CHECK (n < i + 1000));";
+const before_definitions = "CREATE SEQUENCE q START 5 INCREMENT 2 MAXVALUE 900; CREATE SEQUENCE shop.q; CREATE MACRO f(a, b := 4) AS a * b; CREATE MACRO g(n) AS TABLE SELECT * FROM range(n) r(v); CREATE TYPE mood AS ENUM ('sad', 'ok');";
+const all_definitions = "CREATE SCHEMA shop;" ++ before_definitions ++ small_definitions ++ "CREATE TABLE shop.k (m mood DEFAULT 'ok', i INTEGER); CREATE VIEW o AS SELECT i, n FROM w; CREATE VIEW shop.o(a, b) AS FROM k;" ++
+    "INSERT INTO w (i) VALUES (1), (2); INSERT INTO shop.k (i) VALUES (7);";
+const definitions_query = "FROM w ORDER BY i; FROM o ORDER BY i; FROM shop.o; SELECT f(2), 'sad'::mood; FROM g(2); SELECT currval('q'); SHOW TABLES; SELECT * FROM information_schema.columns";
+const definitions_change = "INSERT INTO w (i) VALUES (3) RETURNING *; SELECT currval('q'), nextval('shop.q')";
 const small_query = "SELECT * FROM v; SELECT h + 1, d * 2, i + i, f * 2, t + INTERVAL 1 HOUR, m > 'x' FROM v; SELECT * FROM t; SELECT * FROM u; SELECT k, count(*), min(i), sum(m) FROM u GROUP BY k ORDER BY k; SELECT year(d), max(s) FROM t WHERE d > DATE '2020-01-05' GROUP BY ALL";
 
-test "a flipped byte in a database is noticed, or changes nothing" {
+test "definitions and rules stay in the file" {
     var p: Place = .{ .dir = testing.tmpDir(.{}) };
     defer p.dir.cleanup();
-    const wanted = try p.run(testing.allocator, 1, small_tables ++ small_query);
-    defer testing.allocator.free(wanted);
+    try p.expectScript(all_definitions, "");
+    const again = "two rows of w would have the same ";
+    inline for (.{
+        .{ "FROM w ORDER BY i", "i,j,n\n1,12,5\n2,12,7\n" },
+        .{ "INSERT INTO w VALUES (1, 1, 1)", again ++ "i" },
+        .{ "INSERT INTO w VALUES (9, 12, 7)", again ++ "j, n" },
+        .{ "INSERT INTO w VALUES (9, 13, 1)", "a row of w breaks CHECK (j <> 13)" },
+        .{ "INSERT INTO w VALUES (NULL, 1, 1)", "i must not be NULL" },
+        // The value is gone, although the statement failed.
+        .{ "SELECT nextval('q'), nextval('shop.q')", "nextval('q'),nextval('shop.q')\n9,1\n" },
+        .{ "INSERT INTO w (i) VALUES (3); FROM w WHERE i = 3", "i,j,n\n3,12,11\n" },
+        .{ "BEGIN; SELECT nextval('q'); DROP VIEW o; DROP TABLE w; CREATE VIEW w AS SELECT 1 AS z; CREATE OR REPLACE MACRO f(a) AS 0; DROP SCHEMA shop CASCADE; ROLLBACK", "" },
+        .{ "SELECT nextval('q')", "nextval('q')\n15\n" },
+        .{ "FROM o ORDER BY i DESC LIMIT 1", "i,n\n3,11\n" },
+        .{ "INSERT INTO shop.k (i) VALUES (8); FROM shop.o ORDER BY b", "a,b\nok,7\nok,8\n" },
+        .{ "SELECT f(2) AS x, f(2, b := 1) AS y, 'sad'::mood AS z", "x,y,z\n8,2,sad\n" },
+        .{ "SELECT 'glad'::mood", "'glad' cannot be cast to ENUM('sad', 'ok')" },
+        .{ "FROM g(2)", "v\n0\n1\n" },
+        .{ "ALTER TABLE w ADD COLUMN s VARCHAR DEFAULT 'new'; ALTER TABLE w ALTER j SET DEFAULT 1; ALTER TABLE w RENAME TO w2; CREATE OR REPLACE VIEW o AS FROM w2", "" },
+        .{ "INSERT INTO w2 (i) VALUES (4); FROM o WHERE i = 4", "i,j,n,s\n4,1,17,new\n" },
+        .{ "INSERT INTO w2 VALUES (4, 1, 1, '')", "two rows of w2 would have the same i" },
+        .{ "INSERT INTO w2 VALUES (5, 13, 1, '')", "a row of w2 breaks CHECK (j <> 13)" },
+        .{ "DROP SCHEMA shop", "the schema shop has tables. DROP SCHEMA shop CASCADE drops them too" },
+        .{ "DROP SCHEMA shop CASCADE; DROP VIEW o; DROP TYPE mood; DROP TABLE w2; DROP MACRO f; DROP SEQUENCE q", "" },
+        .{ "SHOW TABLES", "name\n" },
+        .{ "SELECT f(1)", "the function f is not supported" },
+        .{ "SELECT nextval('q')", "there is no sequence q" },
+        .{ "CREATE TABLE shop.k (i INTEGER)", "there is no database shop" },
+    }) |c| try p.expectScript(c[0], c[1]);
+}
+
+test "a file of the version before is read, and written as a new one" {
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = @embedFile("testdata/version5.db") });
+    try p.expectScript("FROM t", "a,s,m\n1,one,x\n2,NULL,y\n");
+    try p.expectScript("INSERT INTO t VALUES (NULL, 'a', 'x')", "a must not be NULL");
+    try p.expectScript("CREATE VIEW v AS SELECT max(a) AS n FROM t; ALTER TABLE t ALTER s SET DEFAULT 'later'", "");
+    try p.expectScript("INSERT INTO t (a) VALUES (3); SELECT s, n FROM t, v WHERE a = n", "s,n\nlater,3\n");
+}
+
+// In parts, which can run at the same time.
+test "a flipped byte in a database is noticed, or changes nothing: 1" {
+    try flipBytes(0);
+}
+
+test "a flipped byte in a database is noticed, or changes nothing: 2" {
+    try flipBytes(1);
+}
+
+test "a flipped byte in a database is noticed, or changes nothing: 3" {
+    try flipBytes(2);
+}
+
+test "a flipped byte in a database is noticed, or changes nothing: 4" {
+    try flipBytes(3);
+}
+
+fn flipBytes(part: usize) !void {
+    var p: Place = .{ .dir = testing.tmpDir(.{}) };
+    defer p.dir.cleanup();
+    testing.allocator.free(try p.run(testing.allocator, 1, small_tables ++ all_definitions));
+    const both = small_query ++ ";" ++ definitions_query;
     const bytes = try p.dir.dir.readFileAlloc(testing.io, "x.db", testing.allocator, .unlimited);
     defer testing.allocator.free(bytes);
+    const wanted = try p.run(testing.allocator, 1, both);
+    defer testing.allocator.free(wanted);
     var noticed: usize = 0;
     for (0..bytes.len) |i| {
         // Most of the file is empty space behind small pieces.
-        if (bytes[i] == 0 and i % 41 != 0) continue;
+        if (i % 4 != part or (bytes[i] == 0 and i % 41 != 0)) continue;
         bytes[i] ^= 0x41;
         defer bytes[i] ^= 0x41;
         try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = bytes });
-        if (p.run(testing.allocator, 1, small_query)) |got| {
+        if (p.run(testing.allocator, 1, both)) |got| {
             defer testing.allocator.free(got);
             try testing.expectEqualStrings(wanted, got);
         } else |e| {
@@ -1218,13 +1545,13 @@ test "a flipped byte in a database is noticed, or changes nothing" {
             noticed += 1;
         }
     }
-    try testing.expect(noticed > 500);
+    try testing.expect(noticed > 125);
 }
 
 test "a damaged catalog with the right checksums does not crash" {
     var p: Place = .{ .dir = testing.tmpDir(.{}) };
     defer p.dir.cleanup();
-    testing.allocator.free(try p.run(testing.allocator, 1, small_tables));
+    testing.allocator.free(try p.run(testing.allocator, 1, small_tables ++ all_definitions));
     const bytes = try p.dir.dir.readFileAlloc(testing.io, "x.db", testing.allocator, .unlimited);
     defer testing.allocator.free(bytes);
     var h = try Header.read(bytes[0..block_size]);
@@ -1246,10 +1573,10 @@ test "a damaged catalog with the right checksums does not crash" {
         for (0..2) |i| h.write(bytes[i * block_size ..][0..block_size]);
         try p.dir.dir.writeFile(testing.io, .{ .sub_path = "x.db", .data = bytes });
         var failing: LimitedAllocator = .{ .backing = testing.allocator };
-        if (p.run(failing.allocator(), 1, small_query)) |got| testing.allocator.free(got) else |e| switch (e) {
+        for ([_][]const u8{ small_query, definitions_query, definitions_change }) |query| if (p.run(failing.allocator(), 1, query)) |got| testing.allocator.free(got) else |e| switch (e) {
             error.Sql, error.OutOfMemory => {},
             else => return e,
-        }
+        };
     }
 }
 
@@ -1298,6 +1625,34 @@ test "running out of memory leaves a database as it was" {
             testing.allocator.free(try p.run(gpa, 1, "SELECT count(s) FROM t"));
         }
     }.f, .{});
+}
+
+test "running out of memory leaves definitions whole" {
+    const gpa = testing.allocator;
+    const scripts = [_][]const u8{
+        "BEGIN; CREATE SEQUENCE r; CREATE SCHEMA c; CREATE TABLE c.k (i INTEGER DEFAULT nextval('r') CHECK (i > 0), UNIQUE (i)); CREATE VIEW c.v AS FROM k; COMMIT; FROM v",
+        "INSERT INTO k DEFAULT VALUES; CREATE OR REPLACE VIEW v AS SELECT i FROM k; FROM v",
+        "BEGIN; INSERT INTO k DEFAULT VALUES; DROP VIEW v; CREATE SCHEMA c; ROLLBACK; FROM v",
+        "ALTER TABLE k ALTER i SET DEFAULT 7; CREATE MACRO f(a) AS a + 1; DROP MACRO f; FROM v",
+    };
+    for (scripts) |script| {
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            var p: Place = .{ .dir = testing.tmpDir(.{}) };
+            defer p.dir.cleanup();
+            gpa.free(try p.run(gpa, 1, "CREATE SEQUENCE q; CREATE TABLE k (i INTEGER DEFAULT nextval('q')); INSERT INTO k DEFAULT VALUES; CREATE VIEW v AS FROM k"));
+            // Not every failure is an error: a commit does not need the list of free blocks, and
+            // ROLLBACK not the values that a sequence gave.
+            var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = index });
+            if (p.run(failing.allocator(), 1, script)) |got| gpa.free(got) else |e| switch (e) {
+                error.OutOfMemory, error.Sql => {},
+                else => return e,
+            }
+            try p.expectScript("SELECT min(i) AS i, currval('q') >= max(i) AS moved FROM v", "i,moved\n1,true\n");
+            if (!failing.has_induced_failure) break;
+        }
+        try testing.expect(index > 20);
+    }
 }
 
 test "what cannot be opened is refused" {

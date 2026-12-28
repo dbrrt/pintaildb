@@ -197,7 +197,7 @@ fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!v
             const next = d.next orelse d.end;
             const other = if (d.step > 0) @min(1, next) else @max(-1, next);
             try w.writeAll("CREATE SEQUENCE ");
-            try writeName(w, d.name);
+            try writeTableName(w, d.name);
             try w.print(" INCREMENT BY {d} MINVALUE {d} MAXVALUE {d} START {d}", .{ d.step, if (d.step > 0) other else d.end, if (d.step > 0) d.end else other, next });
         },
         .view => {
@@ -208,7 +208,7 @@ fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!v
         },
         .macro, .table_macro => {
             try w.writeAll("CREATE MACRO ");
-            try writeName(w, d.name);
+            try writeTableName(w, d.name);
             try w.writeByte('(');
             for (d.names, 0..) |name, i| {
                 if (i > 0) try w.writeAll(", ");
@@ -219,7 +219,7 @@ fn writeDefinition(w: *Io.Writer, d: *const define.Definition) Io.Writer.Error!v
         },
         .type => {
             try w.writeAll("CREATE TYPE ");
-            try writeName(w, d.name);
+            try writeTableName(w, d.name);
             try w.print(" AS {s}", .{d.text});
         },
         .prepared, .variable => return,
@@ -233,12 +233,12 @@ pub fn writeSchema(db: *Database, arena: Allocator, w: *Io.Writer) !void {
     for (kinds) |kind| {
         // Defaults of tables can use what comes before them, and views read tables.
         if (kind == .view) for (db.tables.items) |*t| if (t.store == db.current and !t.temporary) try writeTable(w, arena, t);
-        if (db.current == null) for (db.definitions.list.items) |*d| if (d.kind == kind) try writeDefinition(w, d);
+        for (db.definitions.list.items) |*d| if (d.kind == kind and d.store == db.current and !d.temporary) try writeDefinition(w, d);
     }
 }
 
 pub fn exportAll(db: *Database, arena: Allocator, path: []const u8, format: sql.Format) !void {
-    if (db.current == null) for (db.definitions.list.items) |d| if (d.kind == .sequence and d.next == null) return db.diag.fail("the sequence {s} has no more values, which cannot be written", .{d.name});
+    for (db.definitions.list.items) |d| if (d.kind == .sequence and d.store == db.current and d.next == null) return db.diag.fail("the sequence {s} has no more values, which cannot be written", .{d.name});
     const cwd = Io.Dir.cwd();
     cwd.createDirPath(db.io, path) catch |e| return db.diag.fail("cannot make the folder {s}: {s}", .{ path, @errorName(e) });
     const folder = std.mem.trimEnd(u8, path, "/");

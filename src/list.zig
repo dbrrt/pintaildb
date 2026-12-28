@@ -424,7 +424,8 @@ const run = struct {
     fn times(c: *Context, a: []const Value) Error!Value {
         const cells = try cellsOf(c, 0, a[0]);
         const n: usize = @intCast(@max(a[1].int, 0));
-        if (cells.len > 0 and n > most_elements / cells.len) return c.refuse("a list of this length is not supported");
+        if (cells.len == 0) return listResult(c, cells);
+        if (n > most_elements / cells.len) return c.refuse("a list of this length is not supported");
         const out = try c.arena.alloc(Cell, cells.len * n);
         for (0..n) |i| if (cells.len > 0) @memcpy(out[i * cells.len ..][0..cells.len], cells);
         return listResult(c, out);
@@ -895,9 +896,10 @@ test "any bytes and values give a result" {
     const inner = [_]Type{ whole, .{ .kind = .double }, text, .huge, try listOf(arena, whole), try recordOf(arena, &.{"a"}, &.{text}) };
     var random: std.Random.DefaultPrng = .init(7);
     const r = random.random();
+    var round: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer round.deinit();
     for (0..4000) |_| {
-        var round: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer round.deinit();
+        _ = round.reset(.retain_capacity);
         const t = inner[r.uintLessThan(usize, inner.len)];
         const list = try listOf(round.allocator(), t);
         const map = try mapOf(round.allocator(), t, whole);

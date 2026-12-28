@@ -57,8 +57,8 @@ pub const Database = struct {
     stores: std.ArrayList(*Store) = .empty,
     /// Where names without a database are looked for. Null for the one in memory.
     current: ?*Store = null,
-    /// The database that the statement has changed, and that must be written at its end.
-    changed: ?*Store = null,
+    /// The databases that the statement has changed, and that must be written at its end.
+    changed: std.ArrayList(*Store) = .empty,
     /// Views, macros, sequences, variables and prepared statements.
     definitions: define.Definitions = .{},
     /// Types of columns that have parts, which live as long as the database.
@@ -79,6 +79,9 @@ pub const Database = struct {
         saved: std.ArrayList(table.Table) = .empty,
         definitions: define.Definitions,
         stores: std.ArrayList(*Store) = .empty,
+        /// The database files that were opened since then, and the current database before.
+        opened: std.ArrayList(*Store) = .empty,
+        current: ?*Store,
         /// After an error, only ROLLBACK is left.
         failed: bool = false,
 
@@ -88,6 +91,7 @@ pub const Database = struct {
             t.saved.deinit(gpa);
             t.definitions.deinit(gpa);
             t.stores.deinit(gpa);
+            t.opened.deinit(gpa);
         }
 
         fn needs(t: *const Transaction, x: *const table.Table) bool {
@@ -111,7 +115,7 @@ pub const Database = struct {
         };
         // On its own line, so that a failure does not leave half of a transaction.
         const definitions = try db.definitions.copy(gpa);
-        db.transaction = .{ .order = order, .definitions = definitions };
+        db.transaction = .{ .order = order, .definitions = definitions, .current = db.current };
     }
 
     pub fn commit(db: *Database) !void {
@@ -124,10 +128,43 @@ pub const Database = struct {
         defer {
             db.transaction.?.deinit(gpa);
             db.transaction = null;
+            db.changed.clearRetainingCapacity();
         }
-        // Each file is written as a whole. Several cannot be written as one.
-        for (t.stores.items, 0..) |s, i| s.commit(db.tables.items, try db.workers(), &db.diag) catch |e| {
-            for (t.stores.items[i..]) |x| db.restore(x);
+        try db.save(t.stores.items);
+    }
+
+    /// Writes database files. Each one is written as a whole, but several cannot be written as one.
+    /// If one fails, it and those after it go back to what they had.
+    fn save(db: *Database, stores: []*Store) !void {
+        // Those with sequences go first. If the next one fails, some values are lost, but none is
+        // used twice.
+        var first: usize = 0;
+        for (stores) |*s| if (for (db.definitions.list.items) |*d| {
+            if (d.store == s.* and d.hasMoved()) break true;
+        } else false) {
+            std.mem.swap(*Store, s, &stores[first]);
+            first += 1;
+        };
+        const pool = db.workers() catch |e| {
+            for (stores) |s| db.restore(s);
+            return e;
+        };
+        for (stores, 0..) |s, i| {
+            s.commit(db.tables.items, &db.definitions, pool, &db.diag) catch |e| {
+                for (stores[i..]) |x| db.restore(x);
+                return e;
+            };
+            for (db.definitions.list.items) |*d| if (d.store == s) {
+                d.kept = .{ d.next, d.last };
+            };
+        }
+    }
+
+    /// Notes the database files whose sequences gave values. That changes them, also in a SELECT.
+    fn noteSequences(db: *Database) !void {
+        for (db.definitions.list.items) |*d| if (d.hasMoved()) db.changing(d.store) catch |e| {
+            // This file will never have it.
+            d.next, d.last = d.kept;
             return e;
         };
     }
@@ -150,9 +187,16 @@ pub const Database = struct {
         db.tables.deinit(gpa);
         db.tables = tables;
         std.mem.swap(define.Definitions, &db.definitions, &t.definitions);
-        for (t.stores.items) |s| db.restore(s);
+        db.definitions.moveOn(&t.definitions);
+        for (t.stores.items) |s| if (std.mem.indexOfScalar(*Store, t.opened.items, s) == null) db.restore(s);
+        // A file that was new stays, without any tables.
+        for (t.opened.items) |s| {
+            if (db.current == s) db.current = t.current;
+            db.close(s);
+        }
         t.deinit(gpa);
         db.transaction = null;
+        db.changed.clearRetainingCapacity();
     }
 
     /// Has to come before a change to the rows or the names of a table.
@@ -192,6 +236,7 @@ pub const Database = struct {
         db.tables.deinit(db.allocator());
         if (db.transaction) |*t| t.deinit(db.allocator());
         db.definitions.deinit(db.allocator());
+        db.changed.deinit(db.allocator());
         for (db.stores.items) |s| s.close();
         db.stores.deinit(db.allocator());
         db.types.deinit(db.allocator());
@@ -218,39 +263,65 @@ pub const Database = struct {
     /// the file has nothing of it.
     pub fn execute(db: *Database, arena: Allocator, statement: sql.Statement) !?Result {
         db.closeFiles();
-        db.changed = null;
+        db.changed.clearRetainingCapacity();
         if (db.transaction) |t| if (t.failed and statement != .rollback and statement != .commit)
             return db.diag.fail("the transaction had an error. Only ROLLBACK can end it", .{});
-        const result = db.run(arena, statement) catch |e| {
-            if (db.transaction) |*t| t.failed = true else if (db.changed) |s| db.restore(s);
+        const result = db.runAndNote(arena, statement) catch |e| {
+            if (db.transaction) |*t| t.failed = true else for (db.changed.items) |s| db.restore(s);
             return e;
         };
         if (db.transaction != null) return result;
-        if (db.changed) |s| s.commit(db.tables.items, try db.workers(), &db.diag) catch |e| {
-            db.restore(s);
+        db.save(db.changed.items) catch |e| {
+            // Only sequences can have changed. What they gave is written with the next change.
+            if (statement == .rollback) return result;
             return e;
         };
+        for (db.definitions.list.items) |*d| d.fresh = false;
+        return result;
+    }
+
+    fn runAndNote(db: *Database, arena: Allocator, statement: sql.Statement) !?Result {
+        const result = try db.run(arena, statement);
+        db.noteSequences() catch |e| if (statement != .rollback) return e;
         return result;
     }
 
     /// Goes back to what the file has.
     fn restore(db: *Database, s: *Store) void {
         var ignored: Diagnostic = .{};
-        const tables = s.tables(&ignored) catch {
+        const gpa = db.allocator();
+        var content = s.content(&ignored) catch {
             s.broken = true;
             return;
         };
-        defer db.allocator().free(tables);
-        db.tables.ensureUnusedCapacity(db.allocator(), tables.len) catch {
-            for (tables) |*t| t.deinit(db.allocator());
+        defer content.deinit(gpa);
+        content.definitions.moveOn(&db.definitions);
+        db.take(s, &content) catch {
             s.broken = true;
-            return;
         };
-        db.forget(s);
-        db.tables.appendSliceAssumeCapacity(tables);
     }
 
-    /// Drops the tables of a database file from memory.
+    /// Puts what a file has in the place of what is known of it. If this fails, nothing changes.
+    fn take(db: *Database, s: *Store, content: *Store.Content) Allocator.Error!void {
+        const gpa = db.allocator();
+        const tables = &content.tables;
+        const definitions = &content.definitions.list;
+        try db.tables.ensureUnusedCapacity(gpa, tables.items.len);
+        try db.definitions.list.ensureUnusedCapacity(gpa, definitions.items.len);
+        db.forget(s);
+        db.tables.appendSliceAssumeCapacity(tables.items);
+        db.definitions.list.appendSliceAssumeCapacity(definitions.items);
+        tables.clearRetainingCapacity();
+        definitions.clearRetainingCapacity();
+    }
+
+    fn close(db: *Database, s: *Store) void {
+        db.forget(s);
+        _ = db.stores.orderedRemove(std.mem.indexOfScalar(*Store, db.stores.items, s).?);
+        s.close();
+    }
+
+    /// Drops the tables and definitions of a database file from memory.
     fn forget(db: *Database, s: *Store) void {
         var i: usize = 0;
         while (i < db.tables.items.len) if (db.tables.items[i].store == s) {
@@ -259,6 +330,7 @@ pub const Database = struct {
         } else {
             i += 1;
         };
+        db.definitions.removeStore(db.allocator(), s);
     }
 
     /// Opens a database file, or makes one if there is none.
@@ -268,13 +340,22 @@ pub const Database = struct {
         if (try db.database(as) != null) return db.diag.fail("there is a database {s} already", .{as});
         const gpa = db.allocator();
         try db.stores.ensureUnusedCapacity(gpa, 1);
+        if (db.transaction) |*t| try t.opened.ensureUnusedCapacity(gpa, 1);
+        // `x.k` would mean two things.
+        for (db.definitions.list.items) |d| if (d.kind == .schema and std.ascii.eqlIgnoreCase(d.name, as)) return db.diag.fail("there is a schema {s} already. ATTACH '...' AS name gives the database another name", .{as});
         const s = try Store.open(gpa, db.io, &db.diag, as, path, read_only);
         errdefer s.close();
-        const tables = try s.tables(&db.diag);
-        defer gpa.free(tables);
-        errdefer for (tables) |*t| t.deinit(gpa);
-        try db.tables.appendSlice(gpa, tables);
+        var content = try s.content(&db.diag);
+        defer content.deinit(gpa);
+        for (content.definitions.list.items) |d| if (d.kind == .schema) {
+            const taken = std.ascii.eqlIgnoreCase(d.name, as) or for (db.stores.items) |x| {
+                if (std.ascii.eqlIgnoreCase(d.name, x.name)) break true;
+            } else false;
+            if (taken) return db.diag.fail("{s} has a schema {s}, which is the name of a database too", .{ path, d.name });
+        };
+        try db.take(s, &content);
         db.stores.appendAssumeCapacity(s);
+        if (db.transaction) |*t| t.opened.appendAssumeCapacity(s);
     }
 
     /// Names without a database mean this one from now on.
@@ -291,20 +372,40 @@ pub const Database = struct {
         return null;
     }
 
-    /// The database for a new table, and its name there.
+    /// The database for something new, and its name there.
     fn target(db: *Database, name: []const u8) !struct { ?*Store, []const u8 } {
-        const point = std.mem.indexOfScalar(u8, name, '.') orelse return .{ db.current, name };
-        if (db.current == null and db.definitions.find(.schema, name[0..point]) != null) return .{ null, name };
-        const store = try db.database(name[0..point]) orelse return db.diag.fail("there is no database {s}", .{name[0..point]});
-        return .{ store, name[point + 1 ..] };
+        db.link();
+        const store, const rest = db.definitions.split(name) orelse {
+            const first = define.schemaOf(name);
+            if (try db.database(first) == null) return db.diag.fail("there is no database {s}", .{first});
+            return db.diag.fail("there is no schema {s} in {s}", .{ define.schemaOf(name[first.len + 1 ..]), first });
+        };
+        return .{ store, rest };
     }
 
-    /// Has to come before the first change to a table of this database.
+    /// Definitions look at tables too.
+    fn link(db: *Database) void {
+        db.definitions.database = db;
+    }
+
+    /// The definitions as the DEFAULT and CHECK of a table see them.
+    pub fn homeOf(db: *Database, t: *const table.Table) define.Definitions {
+        db.link();
+        return db.definitions.within(.{ .store = t.store, .schema = define.schemaOf(t.name) });
+    }
+
+    /// The table with exactly this name in a database.
+    fn tableAt(db: *const Database, store: ?*const Store, name: []const u8) ?usize {
+        for (db.tables.items, 0..) |t, i| if (t.store == store and std.ascii.eqlIgnoreCase(t.name, name)) return i;
+        return null;
+    }
+
+    /// Has to come before the first change to something of this database.
     pub fn changing(db: *Database, store: ?*Store) !void {
         const s = store orelse return;
         if (s.read_only) return db.diag.fail("the database {s} is open for reading only", .{s.name});
         if (s.broken) return db.diag.fail("writing to {s} failed before. DETACH and ATTACH it again to see what it has", .{s.path});
-        db.changed = s;
+        if (std.mem.indexOfScalar(*Store, db.changed.items, s) == null) try db.changed.append(db.allocator(), s);
         if (db.transaction) |*t| if (std.mem.indexOfScalar(*Store, t.stores.items, s) == null) try t.stores.append(db.allocator(), s);
     }
 
@@ -318,12 +419,12 @@ pub const Database = struct {
     /// A statement without the end of its transaction.
     pub fn run(db: *Database, arena: Allocator, statement: sql.Statement) !?Result {
         switch (statement) {
-            .create_table => |c| if (try db.makeRoom(c.name, c.exists)) try db.createTable(c.name, c.columns, c.rules, c.temporary),
+            .create_table => |c| if (try db.makeRoom(c.name, c.exists, c.temporary)) try db.createTable(arena, c.name, c.columns, c.rules, c.temporary),
             .begin => try db.begin(),
             .commit => try db.commit(),
             .rollback => try db.rollback(),
             .define => |d| try db.makeDefinition(arena, d.what, d.exists),
-            .forget => |f| try db.dropDefinition(f.kind, f.name, f.if_exists, f.cascade),
+            .forget => |f| try db.dropDefinition(arena, f.kind, f.name, f.if_exists, f.cascade),
             .set_variable => |v| {
                 var e = try db.engine(arena);
                 const q = try arena.create(sql.Select);
@@ -346,7 +447,6 @@ pub const Database = struct {
             .alter => |a| try change.alter(db, arena, a.name, a.if_exists, a.what),
             .merge => |m| try change.merge(db, arena, m),
             .attach => |a| {
-                if (db.transaction != null) return db.diag.fail("ATTACH is not supported inside of a transaction", .{});
                 const name = a.name orelse std.fs.path.stem(a.path);
                 if (a.if_missing and try db.database(name) != null) return null;
                 try db.attach(a.path, a.name, a.read_only);
@@ -356,9 +456,7 @@ pub const Database = struct {
                 const found = try db.database(d.name) orelse return if (d.if_exists) null else db.diag.fail("there is no database {s}", .{d.name});
                 const s = found orelse return db.diag.fail("the database in memory cannot be detached", .{});
                 if (s == db.current) return db.diag.fail("{s} is the current database. USE another one before", .{d.name});
-                db.forget(s);
-                _ = db.stores.orderedRemove(std.mem.indexOfScalar(*Store, db.stores.items, s).?);
-                s.close();
+                db.close(s);
             },
             .use => |name| try db.use(name),
             // Every statement writes all that it changes.
@@ -413,7 +511,7 @@ pub const Database = struct {
                 if (before != null and c.exists != .replace) return db.diag.fail("the table {s} exists already", .{c.name});
                 if (c.columns.len > defs.len) return db.diag.fail("there are more names than columns", .{});
                 for (defs[0..c.columns.len], c.columns) |*d, name| d.name = name;
-                try db.createTable(c.name, defs, .{}, c.temporary);
+                try db.createTable(arena, c.name, defs, .{}, c.temporary);
                 errdefer {
                     var t = db.tables.pop().?;
                     t.deinit(db.allocator());
@@ -474,66 +572,150 @@ pub const Database = struct {
     }
 
     pub fn engine(db: *Database, arena: Allocator) !plan.Engine {
-        return .{ .gpa = db.allocator(), .io = db.io, .files = &db.files, .arena = arena, .pool = try db.workers(), .diag = &db.diag, .catalog = db.catalog(), .definitions = &db.definitions, .zones = &db.zones, .profile = if (db.profile) db.io else null };
+        const pool = try db.workers();
+        db.link();
+        return .{ .gpa = db.allocator(), .io = db.io, .files = &db.files, .arena = arena, .pool = pool, .diag = &db.diag, .catalog = db.catalog(), .definitions = &db.definitions, .zones = &db.zones, .profile = if (db.profile) db.io else null };
     }
 
     fn catalog(db: *const Database) table.Catalog {
         return .{ .tables = db.tables.items, .current = db.current };
     }
 
-    fn makeDefinition(db: *Database, arena: Allocator, d: define.Definition, exists: sql.IfExists) !void {
-        const own = d.kind == .prepared;
-        if (!own and db.current != null) return db.diag.fail("a {s} in a database file is not supported yet. USE memory makes one for this session", .{@tagName(d.kind)});
+    fn makeDefinition(db: *Database, arena: Allocator, given: define.Definition, exists: sql.IfExists) !void {
+        db.link();
+        var d = given;
+        d.fresh = true;
+        if (d.kind != .prepared and !d.temporary) d.store, d.name = try db.target(d.name);
+        if (d.kind == .schema) {
+            if (std.mem.indexOfScalar(u8, d.name, '.') != null) return db.diag.fail("a schema cannot be in another one", .{});
+            for ([_][]const u8{ "main", "memory", "temp", "information_schema" }) |name| if (std.ascii.eqlIgnoreCase(name, d.name)) return db.diag.fail("the schema {s} exists already", .{d.name});
+            // `x.k` would mean two things.
+            if (try db.database(d.name) != null) return db.diag.fail("there is a database {s} already", .{d.name});
+        }
         const other: ?define.Kind = if (d.kind == .macro) .table_macro else if (d.kind == .table_macro) .macro else null;
-        const found = db.definitions.find(d.kind, d.name) != null or (other != null and db.definitions.find(other.?, d.name) != null);
+        const found = db.definitions.at(d.kind, d.store, d.name) != null or (other != null and db.definitions.at(other.?, d.store, d.name) != null);
         if (found) switch (exists) {
             .fail => return db.diag.fail("the {s} {s} exists already", .{ @tagName(d.kind), d.name }),
             .keep => return,
             .replace => {},
         };
-        if (d.kind == .view and db.position(d.name) != null) return db.diag.fail("there is a table {s} already", .{d.name});
-        if (d.kind == .schema) for ([_][]const u8{ "main", "memory", "temp", "information_schema" }) |name| if (std.ascii.eqlIgnoreCase(name, d.name)) return db.diag.fail("the schema {s} exists already", .{d.name});
-        if (d.kind == .schema and try db.database(d.name) != null) return db.diag.fail("there is a database {s} already", .{d.name});
+        if (d.kind == .view and db.tableAt(d.store, d.name) != null) return db.diag.fail("there is a table {s} already", .{d.name});
+        try db.changing(d.store);
         if (d.kind == .view) {
-            // Whatever is wrong with it should be said now. The rows do not matter.
+            // Whatever is wrong with it should be said now.
+            const home = db.definitions.within(.{ .store = d.store, .schema = d.schema() });
             var p = try db.parser(arena, d.text);
+            p.definitions = &home;
             const q = (try p.next()).?.select;
-            const none = try arena.create(sql.Select);
             const from = try arena.create(sql.From);
             from.* = .{ .query = .{ .select = q, .alias = "", .columns = &.{} } };
-            none.* = .{ .items = &.{.{ .star = null }}, .from = try arena.dupe(*const sql.From, &.{from}), .limit = 0 };
-            var e = try db.engine(arena);
-            // It must not move sequences on.
-            var before = try db.definitions.copy(db.allocator());
-            defer before.deinit(db.allocator());
-            defer std.mem.swap(define.Definitions, &before, &db.definitions);
-            _ = try e.select(none);
+            try db.tryQuery(arena, home, &.{.{ .star = null }}, from);
         }
         try db.definitions.put(db.allocator(), d);
-        if (other) |o| _ = db.definitions.remove(db.allocator(), o, d.name);
+        if (other) |o| db.definitions.remove(db.allocator(), o, d.store, d.name);
     }
 
-    fn dropDefinition(db: *Database, kind: define.Kind, name: []const u8, if_exists: bool, cascade: bool) !void {
-        if (kind == .schema and db.definitions.find(.schema, name) != null) {
+    /// Runs a query only for its errors. The rows do not matter.
+    fn tryQuery(db: *Database, arena: Allocator, home: define.Definitions, items: []const sql.SelectItem, from: ?*const sql.From) !void {
+        const q = try arena.create(sql.Select);
+        q.* = .{ .items = try arena.dupe(sql.SelectItem, items), .from = if (from) |x| try arena.dupe(*const sql.From, &.{x}) else &.{}, .limit = 0 };
+        var e = try db.engine(arena);
+        // It must not move sequences on.
+        var copy = try home.copy(db.allocator());
+        defer copy.deinit(db.allocator());
+        e.definitions = &copy;
+        _ = try e.select(q);
+    }
+
+    /// Whether the DEFAULT and CHECK of a table can be computed. In a database file they can only
+    /// use what the file has too, since the rest is not there when it is opened again.
+    pub fn checkRules(db: *Database, arena: Allocator, t: *table.Table, rules: table.Rules) !void {
+        db.tryRules(arena, t, rules, db.homeOf(t), t.store != null) catch |e| {
+            if (e != error.Sql or t.store == null) return e;
+            const message = try arena.dupe(u8, db.diag.message);
+            try db.tryRules(arena, t, rules, db.homeOf(t), false);
+            return db.diag.fail("DEFAULT and CHECK of a table in {s} can only use what is in this database: {s}", .{ t.store.?.name, message });
+        };
+    }
+
+    fn tryRules(db: *Database, arena: Allocator, t: *table.Table, rules: table.Rules, given: define.Definitions, only: bool) !void {
+        if (rules.defaults.len == 0 and rules.checks.len == 0) return;
+        var home = given;
+        home.home.?.only = only;
+        if (rules.defaults.len > 0) {
+            const items = try arena.alloc(sql.SelectItem, rules.defaults.len);
+            for (items, rules.defaults) |*to, d| to.* = .{ .expr = .{ .expr = try sql.parseExpr(arena, &db.diag, &home, d.text), .name = "", .named = false } };
+            try db.tryQuery(arena, home, items, null);
+        }
+        if (rules.checks.len == 0) return;
+        var e = try db.engine(arena);
+        e.definitions = &home;
+        // No row is needed, so nothing is read from a file.
+        var empty: table.Table = .{ .name = t.name, .columns = try arena.alloc(table.Column, t.columns.len) };
+        for (empty.columns, t.columns) |*to, c| to.* = .{ .name = c.name, .type = c.type };
+        const none = try e.whole(&empty);
+        for (rules.checks) |text| _ = try e.changes(&.{.{ .table = .{ .name = define.lastPart(t.name), .table = none } }}, try sql.parseExpr(arena, &db.diag, &home, text), &.{}, &.{});
+    }
+
+    /// A sequence or macro that the rules of a table use has to stay.
+    fn checkUnused(db: *Database, arena: Allocator, kind: define.Kind, store: ?*const Store, name: []const u8) !void {
+        var without = try db.definitions.copy(db.allocator());
+        defer without.deinit(db.allocator());
+        without.remove(db.allocator(), kind, store, name);
+        for (db.tables.items) |*t| if (t.store == store) {
+            const home = without.within(db.homeOf(t).home.?);
+            for (t.rules.defaults) |d| try db.checkText(arena, t, .{ .defaults = &.{d} }, d.text, home, kind, name);
+            for (t.rules.checks) |text| try db.checkText(arena, t, .{ .checks = &.{text} }, text, home, kind, name);
+        };
+    }
+
+    fn checkText(db: *Database, arena: Allocator, t: *table.Table, rule: table.Rules, text: []const u8, home: define.Definitions, kind: define.Kind, name: []const u8) !void {
+        if (std.ascii.indexOfIgnoreCase(text, define.lastPart(name)) == null) return;
+        db.tryRules(arena, t, rule, home, t.store != null) catch |e| {
+            if (e != error.Sql) return e;
+            return db.diag.fail("a rule of the table {s} uses the {s} {s}: {s}", .{ t.name, @tagName(kind), name, text });
+        };
+    }
+
+    fn dropDefinition(db: *Database, arena: Allocator, kind: define.Kind, name: []const u8, if_exists: bool, cascade: bool) !void {
+        db.link();
+        const found = db.definitions.find(kind, name) orelse
+            return if (if_exists) {} else db.diag.fail("there is no {s} {s}", .{ @tagName(kind), name });
+        const store = found.store;
+        const own = try arena.dupe(u8, found.name);
+        if (kind == .sequence or kind == .macro) try db.checkUnused(arena, kind, store, own);
+        try db.changing(store);
+        if (kind == .schema) {
+            const inside = struct {
+                fn f(schema: []const u8, x: anytype) bool {
+                    return std.ascii.eqlIgnoreCase(define.schemaOf(x.name), schema);
+                }
+            }.f;
             var i = db.tables.items.len;
             while (i > 0) {
                 i -= 1;
                 const t = &db.tables.items[i];
-                const point = std.mem.indexOfScalar(u8, t.name, '.') orelse continue;
-                if (t.store != null or !std.ascii.eqlIgnoreCase(t.name[0..point], name)) continue;
+                if (t.store != store or !inside(own, t)) continue;
                 if (!cascade) return db.diag.fail("the schema {s} has tables. DROP SCHEMA {s} CASCADE drops them too", .{ name, name });
                 try db.dropTable(i);
             }
+            i = db.definitions.list.items.len;
+            while (i > 0) {
+                i -= 1;
+                const d = &db.definitions.list.items[i];
+                if (d.store != store or !inside(own, d) or d.kind == .prepared or d.kind == .variable) continue;
+                if (!cascade) return db.diag.fail("the schema {s} has a {s}. DROP SCHEMA {s} CASCADE drops it too", .{ name, @tagName(d.kind), name });
+                db.definitions.removeAt(db.allocator(), i);
+            }
         }
-        if (db.definitions.remove(db.allocator(), kind, name)) return;
-        if (!if_exists) return db.diag.fail("there is no {s} {s}", .{ @tagName(kind), name });
+        db.definitions.remove(db.allocator(), kind, store, own);
     }
 
-    /// The tables of the current database, and all views.
+    /// The tables and views of the current database.
     pub fn tableNames(db: *const Database, arena: Allocator) Allocator.Error![]const []const u8 {
         var names: std.ArrayList([]const u8) = .empty;
         for (db.tables.items) |t| if (t.store == db.current or t.temporary) try names.append(arena, t.name);
-        for (db.definitions.list.items) |d| if (d.kind == .view) try names.append(arena, d.name);
+        for (db.definitions.list.items) |d| if (d.kind == .view and (d.store == db.current or d.temporary)) try names.append(arena, d.name);
         return names.items;
     }
 
@@ -544,6 +726,7 @@ pub const Database = struct {
 
     pub fn parser(db: *Database, arena: Allocator, text: []const u8) !sql.Parser {
         var p: sql.Parser = try .init(arena, text, &db.diag);
+        db.link();
         p.definitions = &db.definitions;
         return p;
     }
@@ -606,9 +789,10 @@ pub const Database = struct {
     }
 
     /// Whether a new table should be created. Drops the one that it replaces.
-    fn makeRoom(db: *Database, name: []const u8, exists: sql.IfExists) !bool {
-        if (db.current == null and db.definitions.find(.view, name) != null) return db.diag.fail("there is a view {s} already", .{name});
-        const at = db.position(name) orelse return true;
+    fn makeRoom(db: *Database, name: []const u8, exists: sql.IfExists, temporary: bool) !bool {
+        const store, const own = if (temporary) .{ null, name } else try db.target(name);
+        if (db.definitions.at(.view, store, own) != null) return db.diag.fail("there is a view {s} already", .{own});
+        const at = (if (temporary) db.position(name) else db.tableAt(store, own)) orelse return true;
         switch (exists) {
             .fail => return db.diag.fail("the table {s} exists already", .{name}),
             .keep => return false,
@@ -620,21 +804,22 @@ pub const Database = struct {
         return true;
     }
 
-    fn createTable(db: *Database, full_name: []const u8, defs: []const sql.ColumnDef, rules: table.Rules, temporary: bool) !void {
+    fn createTable(db: *Database, arena: Allocator, full_name: []const u8, defs: []const sql.ColumnDef, rules: table.Rules, temporary: bool) !void {
         for (defs, 0..) |a, i| for (defs[0..i]) |b| if (std.ascii.eqlIgnoreCase(a.name, b.name))
             return db.diag.fail("the column {s} is there twice", .{a.name});
         const store, const name = if (temporary) .{ null, full_name } else try db.target(full_name);
-        if (store == null and db.definitions.find(.view, name) != null) return db.diag.fail("there is a view {s} already", .{name});
+        if (db.definitions.at(.view, store, name) != null) return db.diag.fail("there is a view {s} already", .{name});
         try db.changing(store);
         try db.tables.ensureUnusedCapacity(db.allocator(), 1);
         var t = try db.newTable(name, defs, rules, store);
+        errdefer t.deinit(db.allocator());
         t.temporary = temporary;
+        try db.checkRules(arena, &t, rules);
         db.tables.appendAssumeCapacity(t);
     }
 
     /// A table without rows that is not in the list of tables yet.
     pub fn newTable(db: *Database, name: []const u8, defs: []const sql.ColumnDef, rules: table.Rules, store: ?*Store) !table.Table {
-        if (store != null and !rules.isEmpty()) return db.diag.fail("DEFAULT, CHECK, UNIQUE and PRIMARY KEY are not supported in database files yet", .{});
         const gpa = db.allocator();
         const owned_name = try gpa.dupe(u8, name);
         errdefer gpa.free(owned_name);
@@ -889,27 +1074,30 @@ test "UPDATE, DELETE and DROP" {
 
 /// Runs statements and compares what the last one gives, or the first error.
 fn expectScript(script: []const u8, expected: []const u8) !void {
-    for ([_]usize{ 1, 3 }) |threads| {
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = threads };
-        defer db.deinit();
-        var out: std.Io.Writer.Allocating = .init(a);
-        var p = try db.parser(a, script);
-        while (p.next() catch |e| failed: {
+    for ([_]usize{ 1, 3 }) |threads| try expectScriptOn(threads, script, expected);
+}
+
+fn expectScriptOn(threads: usize, script: []const u8, expected: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db: Database = .{ .gpa = testing.allocator, .io = testing.io, .threads = threads };
+    defer db.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var p = try db.parser(a, script);
+    while (p.next() catch |e| failed: {
+        out.clearRetainingCapacity();
+        try explain(&db, e, &out.writer);
+        break :failed null;
+    }) |statement| {
+        out.clearRetainingCapacity();
+        const result = db.execute(a, statement) catch |e| {
             try explain(&db, e, &out.writer);
-            break :failed null;
-        }) |statement| {
-            const result = db.execute(a, statement) catch |e| {
-                try explain(&db, e, &out.writer);
-                break;
-            };
-            out.clearRetainingCapacity();
-            if (result) |r| try r.writeCsv(&out.writer);
-        }
-        try testing.expectEqualStrings(expected, out.written());
+            break;
+        };
+        if (result) |r| try r.writeCsv(&out.writer);
     }
+    try testing.expectEqualStrings(expected, out.written());
 }
 
 test "window functions" {
@@ -1099,6 +1287,62 @@ test "keys, checks and defaults" {
         .{ "DELETE FROM k WHERE i IN (SELECT i FROM k WHERE j = 1) RETURNING s", "s\na\n" },
         .{ "ALTER TABLE k ALTER s TYPE INTEGER USING length(s); SELECT s FROM k", "changing types in a table with CHECK is not supported yet" },
     }) |c| try expectScript(kept ++ c[0], c[1]);
+}
+
+test "names in two database files, and in the session" {
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    var buffer: [512]u8 = undefined;
+    const start = try std.fmt.bufPrint(&buffer, "ATTACH '.zig-cache/tmp/{0s}/a.db' AS a; ATTACH '.zig-cache/tmp/{0s}/b.db' AS b;", .{dir.sub_path});
+    const make = "CREATE TABLE k AS SELECT 'memory' AS w; CREATE TABLE a.k AS SELECT 'a' AS w; CREATE TABLE b.k AS SELECT 'b' AS w;" ++
+        "CREATE VIEW a.v AS FROM k; CREATE VIEW b.v AS FROM k; CREATE TYPE a.m AS ENUM ('a1', 'a2'); CREATE TYPE b.m AS ENUM ('b1');" ++
+        "CREATE TABLE a.t (m m DEFAULT 'a2', i INTEGER DEFAULT nextval('q')); ";
+    try expectWith(start, "CREATE SEQUENCE a.q; CREATE SEQUENCE b.q START 50;" ++ make ++ "INSERT INTO a.t DEFAULT VALUES; FROM a.t", "m,i\na2,1\n");
+    inline for (.{
+        .{ "SELECT x.w AS x, y.w AS y FROM a.v x, b.v y", "x,y\na,b\n" },
+        .{ "USE b; SELECT x.w AS x, y.w AS y FROM a.v x, v y", "x,y\na,b\n" },
+        // Names from WITH do not get into a view.
+        .{ "WITH k AS (SELECT 'with' AS w) SELECT v.w, k.w AS other FROM a.v, k", "w,other\na,with\n" },
+        .{ "SELECT 'b1'::b.m AS x, 'a1'::a.m AS y", "x,y\nb1,a1\n" },
+        .{ "SELECT 'b1'::a.m AS x", "'b1' cannot be cast to ENUM('a1', 'a2')" },
+        .{ "SELECT nextval('b.q') AS x, nextval('a.main.q') AS y", "x,y\n50,2\n" },
+        .{ "SELECT nextval('q')", "there is no sequence q" },
+        .{ "USE b; INSERT INTO a.t (m) VALUES (DEFAULT); SELECT max(i) AS i FROM a.t", "i\n3\n" },
+        .{ "DROP SEQUENCE a.q", "a rule of the table t uses the sequence q: nextval('q')" },
+        .{ "FROM v", "there is no table v" },
+        .{ "CREATE SCHEMA a.b", "there is a database b already" },
+        .{ "CREATE TABLE a.none.t (i INTEGER)", "there is no schema none in a" },
+        .{ "CREATE MACRO mine(x) AS x; CREATE TABLE a.z (i INTEGER DEFAULT mine(1))", "DEFAULT and CHECK of a table in a can only use what is in this database: the function mine is not supported" },
+        .{ "DROP VIEW a.v; DROP TYPE a.m; FROM b.v", "w\nb\n" },
+        .{ "FROM a.v", "there is no table a.v" },
+    }) |c| try expectWith(start, c[0], c[1]);
+}
+
+/// Runs a script after some other statements.
+fn expectWith(start: []const u8, script: []const u8, expected: []const u8) !void {
+    const all = try std.mem.concat(testing.allocator, u8, &.{ start, script });
+    defer testing.allocator.free(all);
+    try expectScriptOn(2, all, expected);
+}
+
+test "ATTACH in a transaction" {
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    var buffer: [512]u8 = undefined;
+    const attach = try std.fmt.bufPrint(&buffer, "ATTACH '.zig-cache/tmp/{s}/a.db' AS a;", .{dir.sub_path});
+    inline for (.{
+        .{ "BEGIN;", "CREATE TABLE a.k (i INTEGER); USE a; ROLLBACK; CREATE TABLE k AS SELECT 5 AS i; FROM memory.k", "i\n5\n" },
+        // The file is there, and has nothing of it.
+        .{ "", "FROM a.k", "there is no table a.k" },
+        .{ "BEGIN;", "CREATE TABLE a.k AS SELECT 1 AS i; COMMIT; FROM a.k", "i\n1\n" },
+        .{ "BEGIN;", "INSERT INTO a.k VALUES (2); ROLLBACK; FROM a.k", "there is no table a.k" },
+        .{ "CREATE TABLE z (i INTEGER); BEGIN;", "INSERT INTO a.k VALUES (2); INSERT INTO z FROM a.k; SELECT sum(i) AS i FROM z", "i\n3\n" },
+        .{ "", "FROM a.k", "i\n1\n" },
+    }) |c| {
+        const all = try std.mem.concat(testing.allocator, u8, &.{ c[0], attach, c[1] });
+        defer testing.allocator.free(all);
+        try expectScriptOn(1, all, c[2]);
+    }
 }
 
 test "transactions" {
