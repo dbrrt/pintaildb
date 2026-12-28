@@ -5,7 +5,8 @@ const sql = @import("sql.zig");
 const table = @import("table.zig");
 const plan = @import("plan.zig");
 const root = @import("root.zig");
-const lastPart = @import("define.zig").lastPart;
+const define = @import("define.zig");
+const lastPart = define.lastPart;
 const Database = root.Database;
 const Result = root.Result;
 const Table = table.Table;
@@ -33,12 +34,15 @@ const Pending = struct {
     updates: std.ArrayList(Update) = .empty,
     gone: []const u32 = &.{},
     added: std.ArrayList(*const Table) = .empty,
+    /// Whether keys are checked at the end, because several clauses change them.
+    keys_later: bool = false,
 
     fn apply(p: *const Pending, db: *Database, arena: Allocator, at: usize) !void {
         var rows: usize = p.gone.len;
         for (p.updates.items) |u| rows += u.ids.len;
         for (p.added.items) |t| rows += t.rows;
         if (rows == 0) return;
+        try checkForeign(db, arena, at, p);
         const t = &db.tables.items[at];
         if (p.gone.len == 0 and p.added.items.len == 0) {
             for (p.updates.items) |u| try db.fetch(t, u.targets);
@@ -80,6 +84,176 @@ fn defaultOf(db: *Database, arena: Allocator, t: *const Table, column: usize) !*
     const text = t.rules.defaultOf(t.columns[column].name) orelse return node(arena, .null);
     const home = db.homeOf(t);
     return sql.parseExpr(arena, &db.diag, &home, text);
+}
+
+/// Whether a text of an expression reads a column.
+pub fn reads(db: *Database, arena: Allocator, t: *const Table, text: []const u8, column: []const u8) !bool {
+    for (try columnsIn(db, arena, t, text)) |name| if (same(name, column)) return true;
+    return false;
+}
+
+fn columnsIn(db: *Database, arena: Allocator, t: *const Table, text: []const u8) ![]const []const u8 {
+    const home = db.homeOf(t);
+    var finder: struct {
+        arena: Allocator,
+        names: std.ArrayList([]const u8) = .empty,
+        fn visit(f: *@This(), e: *const Expr) Error!void {
+            if (e.* == .column) try f.names.append(f.arena, e.column.name) else try plan.walk(e, f, visit);
+        }
+    } = .{ .arena = arena };
+    try finder.visit(try sql.parseExpr(arena, &db.diag, &home, text));
+    return finder.names.items;
+}
+
+/// Computes the columns of whole rows whose values come from others.
+fn withGenerated(db: *Database, e: *Engine, t: *const Table, rows: *const Table) !*const Table {
+    if (t.rules.generated.len == 0) return rows;
+    const arena = e.arena;
+    var home = db.homeOf(t);
+    const before = e.definitions;
+    e.definitions = &home;
+    defer e.definitions = before;
+    var result = rows;
+    for (t.rules.generated) |g| {
+        const at = t.find(g.column).?;
+        const value = try sql.parseExpr(arena, &db.diag, &home, g.text);
+        const new = (try e.changes(&.{.{ .table = .{ .name = lastPart(t.name), .table = result } }}, null, &.{value}, t.columns[at .. at + 1])).new;
+        const next = try arena.create(Table);
+        next.* = .{ .name = result.name, .columns = try arena.dupe(table.Column, result.columns), .rows = result.rows };
+        next.columns[at] = new.columns[0];
+        next.columns[at].name = t.columns[at].name;
+        result = next;
+    }
+    return result;
+}
+
+/// Finds out in which order generated columns can be computed, and their types if they have none.
+pub fn settleGenerated(db: *Database, arena: Allocator, name: []const u8, store: @FieldType(Table, "store"), defs: []sql.ColumnDef, given: []const table.Rules.Default) ![]const table.Rules.Default {
+    if (given.len == 0) return given;
+    if (given.len == defs.len) return db.diag.fail("a table needs a column that is not generated", .{});
+    var empty: Table = .{ .name = name, .store = store, .columns = try arena.alloc(table.Column, defs.len) };
+    for (empty.columns, defs) |*to, d| to.* = .{ .name = d.name, .type = d.type };
+    var home = db.homeOf(&empty);
+    home.home.?.only = store != null;
+    var e = try db.engine(arena);
+    e.definitions = &home;
+    const done = try arena.alloc(bool, given.len);
+    @memset(done, false);
+    var result: std.ArrayList(table.Rules.Default) = .empty;
+    while (result.items.len < given.len) {
+        const before = result.items.len;
+        next: for (given, done) |g, *d| {
+            if (d.*) continue;
+            for (try columnsIn(db, arena, &empty, g.text)) |x| for (given, done) |other, there| if (!there and same(other.column, x)) continue :next;
+            const value = try sql.parseExpr(arena, &db.diag, &home, g.text);
+            const row = try e.returning(lastPart(name), try e.whole(&empty), &.{.{ .expr = .{ .expr = value, .name = "", .named = false } }});
+            const at = empty.find(g.column).?;
+            if (defs[at].type.isUnknown()) defs[at].type = row.columns[0].declaredType();
+            empty.columns[at].type = defs[at].type;
+            d.* = true;
+            try result.append(arena, g);
+        }
+        if (result.items.len == before) return db.diag.fail("the generated columns of {s} need each other", .{name});
+    }
+    return result.items;
+}
+
+/// Finds the tables and keys that REFERENCES means.
+pub fn settleForeign(db: *Database, arena: Allocator, name: []const u8, store: @FieldType(Table, "store"), temporary: bool, defs: []const sql.ColumnDef, rules: table.Rules) ![]const table.Rules.Foreign {
+    const result = try arena.alloc(table.Rules.Foreign, rules.foreign.len);
+    for (result, rules.foreign) |*to, f| {
+        const place, const other = if (temporary) .{ null, f.table } else try db.target(f.table);
+        if (place != store) return db.diag.fail("a foreign key cannot refer to another database", .{});
+        const itself = same(other, name);
+        const parent = if (itself) null else &db.tables.items[db.tableAt(store, other) orelse return db.noTable(f.table)];
+        const keys: []const []const u8 = if (f.keys.len > 0) f.keys else for (if (parent) |p| p.rules.keys else rules.keys) |k| {
+            if (k.primary) break k.columns;
+        } else return db.diag.fail("{s} has no PRIMARY KEY, so REFERENCES has to name columns", .{f.table});
+        if (keys.len != f.columns.len) return db.diag.fail("the key of {s} has {d} columns, and not {d}", .{ f.table, keys.len, f.columns.len });
+        const unique = for (if (parent) |p| p.rules.keys else rules.keys) |k| {
+            if (k.name.len == 0 and k.columns.len == keys.len and for (keys) |x| {
+                for (k.columns) |y| {
+                    if (same(x, y)) break;
+                } else break false;
+            } else true) break true;
+        } else false;
+        if (!unique) return db.diag.fail("{s} has no PRIMARY KEY or UNIQUE of the columns that a foreign key refers to", .{f.table});
+        for (f.columns, keys) |own, key| {
+            const mine = for (defs) |d| {
+                if (same(d.name, own)) break d.type;
+            } else return db.diag.failAt(own, "there is no column {s} for the foreign key", .{own});
+            const theirs = if (parent) |p| p.columns[p.find(key).?].type else for (defs) |d| {
+                if (same(d.name, key)) break d.type;
+            } else unreachable;
+            if (!mine.same(theirs)) return db.diag.fail("{s} and {s}, which it refers to, have different types", .{ own, key });
+        }
+        to.* = .{ .columns = f.columns, .table = if (parent) |p| p.name else name, .keys = keys };
+    }
+    return result;
+}
+
+/// A table that refers to this one, other than itself. Those in the schema `except` do not count.
+pub fn referrer(db: *const Database, t: *const Table, except: ?[]const u8) ?*const Table {
+    for (db.tables.items) |*other| if (other != t and other.store == t.store and other.temporary == t.temporary) {
+        if (except) |s| if (same(define.schemaOf(other.name), s)) continue;
+        for (other.rules.foreign) |f| if (same(f.table, t.name)) return other;
+    };
+    return null;
+}
+
+fn touches(targets: []const usize, columns: []const usize) bool {
+    for (columns) |c| if (std.mem.indexOfScalar(usize, targets, c) != null) return true;
+    return false;
+}
+
+/// For each row of `rows`, whether a row of `others` has the same values.
+fn matched(e: *Engine, others: *const Table, rows: *const Table) ![]const bool {
+    const result = try e.arena.alloc(bool, rows.rows);
+    @memset(result, false);
+    if (rows.rows == 0 or others.rows == 0) return result;
+    const all = try e.arena.alloc(usize, rows.columns.len);
+    for (all, 0..) |*to, i| to.* = i;
+    const pairs = try partners(e, others, rows, all);
+    if (pairs.ids) |ids| {
+        for (ids[1]) |id| result[id] = true;
+    } else @memset(result, true);
+    return result;
+}
+
+/// Foreign keys of this table and of those that refer to it.
+fn checkForeign(db: *Database, arena: Allocator, at: usize, p: *const Pending) !void {
+    const t = &db.tables.items[at];
+    var e = try db.engine(arena);
+    for (t.rules.foreign) |f| {
+        const own = try columnsOf(db, arena, t, f.columns);
+        const to = &db.tables.items[db.tableAt(t.store, f.table) orelse return db.noTable(f.table)];
+        const keys = try pick(arena, try stored(&e, to), try columnsOf(db, arena, to, f.keys));
+        var new: std.ArrayList(*const Table) = .empty;
+        for (p.added.items) |rows| try new.append(arena, try pick(arena, rows, own));
+        for (p.updates.items) |u| if (touches(u.targets, own)) try new.append(arena, try pick(arena, try overlay(&e, try stored(&e, t), u.targets, u.new, u.ids, u.ids), own));
+        for (new.items) |rows| for (try matched(&e, keys, rows), 0..) |there, i| if (!there) {
+            const missing = for (rows.columns) |c| {
+                if (c.valid) |v| if (!table.getBit(v, i)) break false;
+            } else true;
+            if (missing) return db.diag.fail("a row of {s} refers to a {s} that is not in {s}", .{ t.name, try std.mem.join(arena, ", ", f.keys), f.table });
+        };
+    }
+    for (db.tables.items) |*other| if (other.store == t.store and other.temporary == t.temporary) for (other.rules.foreign) |f| if (same(f.table, t.name)) {
+        const keys = try columnsOf(db, arena, t, f.keys);
+        const theirs = try pick(arena, try stored(&e, other), try columnsOf(db, arena, other, f.columns));
+        const own = try pick(arena, try stored(&e, t), keys);
+        var old: std.ArrayList([]const u32) = .empty;
+        try old.append(arena, p.gone);
+        for (p.updates.items) |u| if (touches(u.targets, keys)) try old.append(arena, u.ids);
+        for (old.items) |ids| for (try matched(&e, theirs, try e.rowsAt(own, ids))) |there| {
+            if (there) return db.diag.fail("a row of {s} is still referred to by {s}", .{ t.name, other.name });
+        };
+    };
+}
+
+/// The rows of a table that is there, whatever its name means elsewhere.
+fn stored(e: *Engine, t: *const Table) !*const Table {
+    return e.stored(try define.Definitions.full(e.arena, t.store, t.name));
 }
 
 /// NOT NULL and CHECK, for whole rows.
@@ -164,7 +338,7 @@ fn addRows(db: *Database, e: *Engine, name: []const u8, t: *const Table, given: 
         if (left.items.len < rows.rows) rows = try e.rowsAt(rows, left.items);
     }
     try checkRows(db, e, t, rows);
-    if (conflict == null or t.rules.keys.len > 1) for (t.rules.keys) |key| {
+    if (!pending.keys_later and (conflict == null or t.rules.keys.len > 1)) for (t.rules.keys) |key| {
         const at = try columnsOf(db, arena, t, key.columns);
         for (try e.repeated(try pick(arena, rows, at))) |again| if (again) return repeatedKey(db, arena, t, key);
         const pairs = try partners(e, before, rows, at);
@@ -175,10 +349,11 @@ fn addRows(db: *Database, e: *Engine, name: []const u8, t: *const Table, given: 
 }
 
 /// New values for the rows that fulfil a condition. Gives the rows as they will be.
-fn setRows(db: *Database, e: *Engine, name: []const u8, t: *const Table, sources: []const Engine.Source, where: ?*const Expr, names: []const []const u8, given: []const *const Expr, pending: *Pending) !struct { ids: []const u32, rows: *const Table } {
+fn setRows(db: *Database, e: *Engine, name: []const u8, t: *const Table, sources: []const Engine.Source, where: ?*const Expr, names: []const []const u8, given: []const *const Expr, pending: *Pending) !struct { ids: []const u32, rows: *const Table, targets: []const usize } {
     const arena = e.arena;
-    const targets = try columnsOf(db, arena, t, names);
-    const columns = try arena.alloc(table.Column, targets.len);
+    var targets = try columnsOf(db, arena, t, names);
+    for (names) |n| if (t.rules.generatedOf(n) != null) return db.diag.fail("{s} is a generated column, which cannot be set", .{n});
+    var columns = try arena.alloc(table.Column, targets.len);
     const values = try arena.alloc(*const Expr, targets.len);
     for (columns, values, targets, given) |*c, *v, i, x| {
         c.* = t.columns[i];
@@ -201,27 +376,37 @@ fn setRows(db: *Database, e: *Engine, name: []const u8, t: *const Table, sources
         if (own.items.len < ids.len and targets.len > 0) new = try e.rowsAt(new, first.items);
         ids = own.items;
     }
+    if (t.rules.generated.len > 0 and targets.len > 0 and ids.len > 0) {
+        const full = try withGenerated(db, e, t, try overlay(e, try e.stored(name), targets, new, ids, ids));
+        const more = try arena.alloc(usize, t.rules.generated.len);
+        for (more, t.rules.generated) |*to, g| to.* = t.find(g.column).?;
+        targets = try std.mem.concat(arena, usize, &.{ targets, more });
+        const own = try arena.create(Table);
+        own.* = .{ .name = "", .columns = try std.mem.concat(arena, table.Column, &.{ new.columns, (try pick(arena, full, more)).columns }), .rows = ids.len };
+        new = own;
+        columns = try arena.alloc(table.Column, targets.len);
+        for (columns, targets) |*to, i| to.* = t.columns[i];
+    }
     // Only a table with rules, or RETURNING, needs whole rows.
     for (columns, new.columns) |to, from| if (to.not_null) try db.checkNoNull(to.name, from.valid, ids.len);
     if (targets.len > 0 and ids.len > 0) {
-        if (t.rules.checks.len > 0) try checkRows(db, e, t, try overlay(e, name, targets, new, ids, ids));
-        for (t.rules.keys) |key| {
+        if (t.rules.checks.len > 0) try checkRows(db, e, t, try overlay(e, try e.stored(name), targets, new, ids, ids));
+        if (!pending.keys_later) for (t.rules.keys) |key| {
             const at = try columnsOf(db, arena, t, key.columns);
             for (at) |k| {
                 if (std.mem.indexOfScalar(usize, targets, k) != null) break;
             } else continue;
-            const all = try overlay(e, name, targets, new, ids, try allRows(arena, t.rows));
+            const all = try overlay(e, try e.stored(name), targets, new, ids, try allRows(arena, t.rows));
             for (try e.repeated(try pick(arena, all, at))) |again| if (again) return repeatedKey(db, arena, t, key);
-        }
+        };
     }
     if (targets.len > 0) try pending.updates.append(arena, .{ .targets = targets, .new = new, .ids = ids });
-    return .{ .ids = ids, .rows = new };
+    return .{ .ids = ids, .rows = new, .targets = targets };
 }
 
 /// Rows of a table, some of them with new values.
-fn overlay(e: *Engine, name: []const u8, targets: []const usize, new: *const Table, ids: []const u32, wanted: []const u32) !*const Table {
+fn overlay(e: *Engine, before: *const Table, targets: []const usize, new: *const Table, ids: []const u32, wanted: []const u32) !*const Table {
     const arena = e.arena;
-    const before = try e.stored(name);
     const place = try arena.alloc(u32, before.rows);
     // First all rows as they are, and then the new ones after them.
     for (place, 0..) |*p, i| p.* = @intCast(i);
@@ -244,8 +429,10 @@ pub fn insert(db: *Database, arena: Allocator, i: sql.Insert) !?Result {
     var pending: Pending = .{};
     const rows = try newRows(db, &e, i, &db.tables.items[at], &pending);
     const result: ?Result = if (i.returning.len > 0) returning: {
-        if (i.conflict != null and i.conflict.?.action != .nothing) return db.diag.fail("RETURNING with ON CONFLICT DO UPDATE is not supported yet", .{});
-        break :returning .{ .table = try e.returning(db.tables.items[at].name, rows, i.returning) };
+        // What was updated comes first.
+        var all = rows;
+        for (pending.updates.items) |u| all = try e.joined(try overlay(&e, try e.stored(i.name), u.targets, u.new, u.ids, u.ids), all);
+        break :returning .{ .table = try e.returning(lastPart(db.tables.items[at].name), all, i.returning) };
     } else null;
     try pending.apply(db, arena, at);
     return result;
@@ -254,6 +441,7 @@ pub fn insert(db: *Database, arena: Allocator, i: sql.Insert) !?Result {
 fn newRows(db: *Database, e: *Engine, i: sql.Insert, t: *const Table, pending: *Pending) !*const Table {
     const arena = e.arena;
     var names = i.columns;
+    if (names.len == 0 and !i.by_name and i.select != null) names = try plainColumns(arena, t);
     var given: *const Table = &.{ .name = "", .columns = &.{}, .rows = 1 };
     if (i.select) |select| {
         const q = try fillDefaults(db, arena, t, names, select);
@@ -265,6 +453,7 @@ fn newRows(db: *Database, e: *Engine, i: sql.Insert, t: *const Table, pending: *
             given = result;
         } else given = try e.select(q);
     }
+    for (names) |n| if (t.rules.generatedOf(n) != null) return db.diag.fail("{s} is a generated column, which cannot be set", .{n});
     const targets = if (i.select == null) &.{} else if (names.len > 0) try columnsOf(db, arena, t, names) else targets: {
         const all = try arena.alloc(usize, t.columns.len);
         for (all, 0..) |*to, k| to.* = k;
@@ -278,7 +467,16 @@ fn newRows(db: *Database, e: *Engine, i: sql.Insert, t: *const Table, pending: *
         for (values, 0..) |*v, k| v.* = if (std.mem.indexOfScalar(usize, targets, k)) |from| try node(arena, .{ .place = .{ .relation = 0, .column = from } }) else try defaultOf(db, arena, t, k);
         rows = (try e.changes(&.{.{ .table = .{ .name = "", .table = rows } }}, null, values, t.columns)).new;
     }
+    rows = try withGenerated(db, e, t, rows);
     return addRows(db, e, i.name, t, rows, targets, i.conflict, pending);
+}
+
+/// The columns that INSERT without names means. None if it is all of them.
+pub fn plainColumns(arena: Allocator, t: *const Table) Allocator.Error![]const []const u8 {
+    if (t.rules.generated.len == 0) return &.{};
+    var names: std.ArrayList([]const u8) = .empty;
+    for (t.columns) |c| if (t.rules.generatedOf(c.name) == null) try names.append(arena, c.name);
+    return names.items;
 }
 
 /// The type of the column that a value is for, if that is a union.
@@ -330,6 +528,7 @@ pub fn change(db: *Database, arena: Allocator, c: @FieldType(sql.Statement, "cha
     const at = db.position(c.name) orelse return db.noTable(c.name);
     const t = &db.tables.items[at];
     var e = try db.engine(arena);
+    try e.nameQueries(c.with);
     const sources = try arena.alloc(Engine.Source, 1 + c.from.len);
     sources[0] = .{ .table = .{ .name = c.alias orelse lastPart(t.name), .table = try e.stored(c.name) } };
     for (sources[1..], c.from) |*to, from| to.* = .{ .from = from };
@@ -337,7 +536,7 @@ pub fn change(db: *Database, arena: Allocator, c: @FieldType(sql.Statement, "cha
     const found = try setRows(db, &e, c.name, t, sources, c.where, c.columns, c.values, &pending);
     var result: ?Result = null;
     if (c.returning.len > 0) {
-        const rows = if (c.columns.len == 0) try e.rowsAt(try e.stored(c.name), found.ids) else try overlay(&e, c.name, pending.updates.items[0].targets, found.rows, found.ids, found.ids);
+        const rows = if (c.columns.len == 0) try e.rowsAt(try e.stored(c.name), found.ids) else try overlay(&e, try e.stored(c.name), found.targets, found.rows, found.ids, found.ids);
         result = .{ .table = try e.returning(c.alias orelse lastPart(t.name), rows, c.returning) };
     }
     if (c.columns.len == 0) pending = .{ .gone = found.ids };
@@ -345,65 +544,243 @@ pub fn change(db: *Database, arena: Allocator, c: @FieldType(sql.Statement, "cha
     return result;
 }
 
-pub fn merge(db: *Database, arena: Allocator, m: sql.Merge) !void {
+/// The name of what MERGE reads.
+fn sourceName(db: *Database, from: *const sql.From) ![]const u8 {
+    const name = switch (from.*) {
+        .table => |x| if (x.alias.len > 0) lastPart(x.alias) else lastPart(x.name),
+        inline .query, .values, .series, .file => |x| x.alias,
+        else => "",
+    };
+    return if (name.len > 0) name else db.diag.fail("MERGE needs a name for its source here", .{});
+}
+
+/// SELECT 1 FROM x WHERE condition
+fn anyOf(arena: Allocator, from: *const sql.From, condition: *const Expr) !*const Expr {
+    const q = try arena.create(sql.Select);
+    const one = try node(arena, .{ .number = .{ .value = 1, .scale = 0 } });
+    q.* = .{ .items = try arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = one, .name = "", .named = false } }}), .from = try arena.dupe(*const sql.From, &.{from}), .where = condition };
+    return node(arena, .{ .exists = q });
+}
+
+/// Rows that a clause of MERGE took, for RETURNING.
+fn marked(arena: Allocator, t: *const Table, rows: *const Table, action: usize) !*const Table {
+    const names = [_][]const u8{ "UPDATE", "DELETE", "INSERT" };
+    const strings = try arena.create(table.Strings);
+    strings.* = .{ .items = try arena.dupe([]const u8, names[action .. action + 1]) };
+    const codes = try arena.alloc(i64, rows.rows);
+    @memset(codes, 0);
+    const result = try arena.create(Table);
+    result.* = .{ .name = t.name, .columns = try arena.alloc(table.Column, t.columns.len + 1), .rows = rows.rows };
+    @memcpy(result.columns[0..t.columns.len], rows.columns[0..t.columns.len]);
+    for (result.columns[0..t.columns.len], t.columns) |*c, own| c.name = own.name;
+    result.columns[t.columns.len] = .{ .name = "merge_action", .type = .{ .kind = .varchar }, .values = .{ .w64 = codes }, .strings = strings };
+    return result;
+}
+
+pub fn merge(db: *Database, arena: Allocator, m: sql.Merge) !?Result {
     const at = db.position(m.name) orelse return db.noTable(m.name);
     const t = &db.tables.items[at];
     var e = try db.engine(arena);
+    try e.nameQueries(m.with);
     const alias = if (m.alias.ptr == m.name.ptr) lastPart(t.name) else m.alias;
-    const sources: []const Engine.Source = &.{ .{ .table = .{ .name = alias, .table = try e.stored(m.name) } }, .{ .from = m.source } };
+    const before_rows = try e.stored(m.name);
+    const sources: []const Engine.Source = &.{ .{ .table = .{ .name = alias, .table = before_rows } }, .{ .from = m.source } };
+    const on = m.on orelse on: {
+        const name = try sourceName(db, m.source);
+        var all: ?*const Expr = null;
+        for (m.using) |c| all = try and_(arena, all, try plan.operation(arena, .eq, try node(arena, .{ .column = .{ .table = alias, .name = c } }), try node(arena, .{ .column = .{ .table = name, .name = c } })));
+        break :on all.?;
+    };
     var pending: Pending = .{};
     const gone = try arena.alloc(bool, t.rows);
     @memset(gone, false);
-    // Rows that a clause has taken do not get to the next one.
-    var before = [2]?*const Expr{ null, null };
-    const outside = try arena.create(sql.Select);
-    const one = try node(arena, .{ .number = .{ .value = 1, .scale = 0 } });
     const target = try arena.create(sql.From);
     target.* = .{ .table = .{ .name = m.name, .alias = alias, .columns = &.{} } };
-    outside.* = .{ .items = try arena.dupe(sql.SelectItem, &.{.{ .expr = .{ .expr = one, .name = "", .named = false } }}), .from = try arena.dupe(*const sql.From, &.{target}), .where = m.on };
-    const alone = try node(arena, .{ .not = try node(arena, .{ .exists = outside }) });
-    for (m.clauses) |c| {
-        const side = @intFromBool(c.matched);
-        var where: *const Expr = if (c.matched) m.on else alone;
-        if (before[side]) |b| where = try and_(arena, where, b);
+    const alone = try node(arena, .{ .not = try anyOf(arena, target, on) });
+    const missing = try node(arena, .{ .not = try anyOf(arena, m.source, on) });
+
+    // What the clauses without columns mean.
+    const clauses = try arena.dupe(sql.Merge.Clause, m.clauses);
+    for (clauses) |*c| if (c.all) {
+        const q = try arena.create(sql.Select);
+        q.* = .{ .items = &.{.{ .star = null }}, .from = try arena.dupe(*const sql.From, &.{m.source}), .limit = 0 };
+        const found = try e.select(q);
+        const names = try arena.alloc([]const u8, found.columns.len);
+        for (names, found.columns) |*to, x| to.* = x.name;
+        if (c.by_name) c.columns = names;
+        if (c.action != .update) continue;
+        if (!c.by_name) {
+            const plain = try plainColumns(arena, t);
+            const own = try arena.alloc([]const u8, if (plain.len > 0) plain.len else t.columns.len);
+            for (own, 0..) |*to, i| to.* = if (plain.len > 0) plain[i] else t.columns[i].name;
+            if (own.len != names.len) return db.diag.fail("{s} has {d} columns, but there are {d} values", .{ t.name, own.len, names.len });
+            c.columns = own;
+        }
+        const from = try sourceName(db, m.source);
+        const values = try arena.alloc(*const Expr, names.len);
+        for (values, names) |*to, name| to.* = try node(arena, .{ .column = .{ .table = from, .name = name } });
+        c.values = values;
+    };
+    if (clauses.len > 1) for (clauses) |c| if (c.action == .update) for (t.rules.keys) |key| for (key.columns) |x| for (c.columns) |y| if (same(x, y)) {
+        pending.keys_later = true;
+    };
+
+    // Rows that a clause has taken do not get to the next one.
+    var before: std.EnumArray(@FieldType(sql.Merge.Clause, "side"), ?*const Expr) = .initFill(null);
+    var shown: ?*const Table = null;
+    for (clauses) |c| {
+        var where: *const Expr = switch (c.side) {
+            .both => on,
+            .source => alone,
+            .target => missing,
+        };
+        const taken = before.getPtr(c.side);
+        if (taken.*) |b| where = try and_(arena, where, b);
         if (c.condition) |only| {
             where = try and_(arena, where, only);
             // What is not true, which NULL is not either.
             const branches = try arena.dupe(Expr.Branch, &.{.{ .condition = only, .value = try node(arena, .{ .boolean = false }) }});
-            before[side] = try and_(arena, before[side], try node(arena, .{ .case = .{ .operand = null, .branches = branches, .otherwise = try node(arena, .{ .boolean = true }) } }));
-        } else before[side] = try node(arena, .{ .boolean = false });
-        switch (c.action) {
-            .nothing => {},
-            .update => _ = try setRows(db, &e, m.name, t, sources, where, c.columns, c.values, &pending),
-            .delete => for ((try setRows(db, &e, m.name, t, sources, where, &.{}, &.{}, &pending)).ids) |id| {
-                gone[id] = true;
+            taken.* = try and_(arena, taken.*, try node(arena, .{ .case = .{ .operand = null, .branches = branches, .otherwise = try node(arena, .{ .boolean = true }) } }));
+        } else taken.* = try node(arena, .{ .boolean = false });
+        const near = if (c.side == .target) sources[0..1] else sources;
+        const rows: *const Table, const action: usize = switch (c.action) {
+            .nothing => continue,
+            .update => update: {
+                const found = try setRows(db, &e, m.name, t, near, where, c.columns, c.values, &pending);
+                if (m.returning.len == 0) continue;
+                break :update .{ try overlay(&e, before_rows, found.targets, found.rows, found.ids, found.ids), 0 };
             },
-            .insert => {
+            .delete => delete: {
+                const ids = (try setRows(db, &e, m.name, t, near, where, &.{}, &.{}, &pending)).ids;
+                for (ids) |id| gone[id] = true;
+                break :delete .{ try e.rowsAt(before_rows, ids), 1 };
+            },
+            .insert => insert: {
                 const q = try arena.create(sql.Select);
                 const items = try arena.alloc(sql.SelectItem, c.values.len);
                 for (items, c.values) |*item, v| item.* = .{ .expr = .{ .expr = v, .name = "", .named = false } };
                 q.* = .{ .items = if (c.all) &.{.{ .star = null }} else items, .from = try arena.dupe(*const sql.From, &.{m.source}), .where = where };
-                _ = try newRows(db, &e, .{ .name = m.name, .columns = c.columns, .select = q }, t, &pending);
+                break :insert .{ try newRows(db, &e, .{ .name = m.name, .columns = c.columns, .select = q }, t, &pending), 2 };
             },
-        }
-    }
-    // Each clause was checked against the rows from before, and not against the others.
-    for (t.rules.keys) |key| {
-        const at_ = try columnsOf(db, arena, t, key.columns);
-        var changed = false;
-        for (pending.updates.items) |u| for (at_) |c| {
-            changed = changed or std.mem.indexOfScalar(usize, u.targets, c) != null;
         };
-        if (changed and pending.updates.items.len + pending.added.items.len > 1) return db.diag.fail("MERGE with several clauses, of which one changes the key of a table, is not supported yet", .{});
-        if (pending.added.items.len < 2) continue;
-        var all = pending.added.items[0];
-        for (pending.added.items[1..]) |more| all = try e.joined(all, more);
-        for (try e.repeated(try pick(arena, all, at_))) |again| if (again) return repeatedKey(db, arena, t, key);
+        if (m.returning.len == 0 or rows.rows == 0) continue;
+        const own = try marked(arena, t, rows, action);
+        shown = if (shown) |s| try e.joined(s, own) else own;
     }
     var ids: std.ArrayList(u32) = .empty;
-    for (gone, 0..) |g, i| if (g) try ids.append(arena, @intCast(i));
+    var left: std.ArrayList(u32) = .empty;
+    for (gone, 0..) |g, i| try (if (g) &ids else &left).append(arena, @intCast(i));
+    if (pending.keys_later) {
+        // All rows as they will be.
+        var all = before_rows;
+        for (pending.updates.items) |u| all = try overlay(&e, all, u.targets, u.new, u.ids, try allRows(arena, t.rows));
+        all = try e.rowsAt(all, left.items);
+        for (pending.added.items) |more| all = try e.joined(all, more);
+        for (t.rules.keys) |key| for (try e.repeated(try pick(arena, all, try columnsOf(db, arena, t, key.columns)))) |again| if (again) return repeatedKey(db, arena, t, key);
+    } else if (pending.added.items.len > 1) for (t.rules.keys) |key| {
+        // Each clause was checked against the rows from before, and not against the others.
+        var all = pending.added.items[0];
+        for (pending.added.items[1..]) |more| all = try e.joined(all, more);
+        for (try e.repeated(try pick(arena, all, try columnsOf(db, arena, t, key.columns)))) |again| if (again) return repeatedKey(db, arena, t, key);
+    };
     pending.gone = ids.items;
+    var result: ?Result = null;
+    if (m.returning.len > 0) {
+        const rows = shown orelse try marked(arena, t, try e.rowsAt(before_rows, &.{}), 0);
+        // `*` does not show what happened.
+        var items: std.ArrayList(sql.SelectItem) = .empty;
+        for (m.returning) |item| {
+            if (item != .star) {
+                try items.append(arena, item);
+                continue;
+            }
+            for (t.columns) |c| try items.append(arena, .{ .expr = .{ .expr = try node(arena, .{ .column = .{ .name = c.name } }), .name = c.name, .named = false } });
+        }
+        result = .{ .table = try e.returning(alias, rows, items.items) };
+    }
     try pending.apply(db, arena, at);
+    return result;
+}
+
+/// The rules of the schema that has an index with this name, or null.
+fn indexed(db: *Database, store: @FieldType(Table, "store"), schema: []const u8, name: []const u8) ?usize {
+    for (db.tables.items, 0..) |t, i| if (t.store == store and same(define.schemaOf(t.name), schema)) {
+        for (t.rules.keys) |k| if (same(k.name, name)) return i;
+        for (t.rules.indexes) |x| if (same(x.name, name)) return i;
+    };
+    return null;
+}
+
+pub fn createIndex(db: *Database, arena: Allocator, c: @FieldType(sql.Statement, "create_index")) !void {
+    const at = db.position(c.table) orelse return db.noTable(c.table);
+    const t = &db.tables.items[at];
+    const name = lastPart(c.name);
+    if (indexed(db, t.store, define.schemaOf(t.name), name) != null) return if (c.if_missing) {} else db.diag.fail("the index {s} exists already", .{name});
+    var rules = t.rules;
+    if (c.unique) {
+        try checkKey(db, arena, t, c.table, c.parts);
+        rules.keys = try std.mem.concat(arena, table.Rules.Key, &.{ rules.keys, &.{.{ .columns = c.parts, .primary = false, .name = name }} });
+    } else {
+        if (c.plain) _ = try columnsOf(db, arena, t, c.parts) else for (c.parts) |text| for (try columnsIn(db, arena, t, text)) |x| {
+            if (t.find(x) == null) return db.noColumn(arena, t, x);
+        };
+        rules.indexes = try std.mem.concat(arena, table.Rules.Index, &.{ rules.indexes, &.{.{ .name = name, .parts = c.parts }} });
+    }
+    try db.touch(arena, at);
+    try db.changing(t.store);
+    try setRules(db, t, rules);
+}
+
+/// Whether the rows of a table can have this key.
+fn checkKey(db: *Database, arena: Allocator, t: *const Table, name: []const u8, columns: []const []const u8) !void {
+    const at = try columnsOf(db, arena, t, columns);
+    var e = try db.engine(arena);
+    for (try e.repeated(try pick(arena, try e.stored(name), at))) |again| if (again) return db.diag.fail("two rows of {s} have the same {s}", .{ t.name, try std.mem.join(arena, ", ", columns) });
+}
+
+pub fn dropIndex(db: *Database, arena: Allocator, given: []const u8, if_exists: bool) !void {
+    const store, const full = try db.target(given);
+    const name = lastPart(full);
+    const at = indexed(db, store, define.schemaOf(full), name) orelse return if (if_exists) {} else db.diag.fail("there is no index {s}", .{given});
+    const t = &db.tables.items[at];
+    var rules = t.rules;
+    var keys: std.ArrayList(table.Rules.Key) = .empty;
+    for (rules.keys) |k| if (!same(k.name, name)) try keys.append(arena, k);
+    rules.keys = keys.items;
+    var indexes: std.ArrayList(table.Rules.Index) = .empty;
+    for (rules.indexes) |x| if (!same(x.name, name)) try indexes.append(arena, x);
+    rules.indexes = indexes.items;
+    try db.touch(arena, at);
+    try db.changing(t.store);
+    try setRules(db, t, rules);
+}
+
+pub fn comment(db: *Database, arena: Allocator, c: @FieldType(sql.Statement, "comment")) !void {
+    const at = db.position(c.table) orelse return db.noTable(c.table);
+    const t = &db.tables.items[at];
+    const column = if (c.column) |x| t.columns[t.find(x) orelse return db.noColumn(arena, t, x)].name else "";
+    var rules = t.rules;
+    var comments: std.ArrayList(table.Rules.Default) = .empty;
+    for (rules.comments) |x| if (!same(x.column, column)) try comments.append(arena, x);
+    if (c.text) |text| try comments.append(arena, .{ .column = column, .text = text });
+    rules.comments = comments.items;
+    try db.touch(arena, at);
+    try db.changing(t.store);
+    try setRules(db, t, rules);
+}
+
+/// Changing a column would break a foreign key.
+fn checkApart(db: *Database, t: *const Table, column: []const u8) !void {
+    for (t.rules.foreign) |f| for (f.columns) |c| if (same(c, column)) return db.diag.fail("{s} is part of a foreign key", .{column});
+    for (db.tables.items) |*other| if (other.store == t.store and other.temporary == t.temporary) for (other.rules.foreign) |f| if (same(f.table, t.name)) for (f.keys) |k| {
+        if (same(k, column)) return db.diag.fail("the table {s} refers to {s}", .{ other.name, column });
+    };
+}
+
+fn without(arena: Allocator, list: []const table.Rules.Default, column: []const u8) ![]const table.Rules.Default {
+    var result: std.ArrayList(table.Rules.Default) = .empty;
+    for (list) |d| if (!same(d.column, column)) try result.append(arena, d);
+    return result.items;
 }
 
 pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool, what: sql.Alteration) !void {
@@ -418,6 +795,8 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
     }.f;
     switch (what) {
         .rename => |to| {
+            if (referrer(db, t, null)) |other| return db.diag.fail("the table {s} refers to {s}", .{ other.name, t.name });
+            for (t.rules.foreign) |f| if (same(f.table, t.name)) return db.diag.fail("{s} refers to itself", .{t.name});
             const point = std.mem.indexOfScalar(u8, t.name, '.');
             const full = if (point) |p| try std.mem.concat(arena, u8, &.{ t.name[0 .. p + 1], to }) else to;
             for (db.tables.items, 0..) |x, i| if (i != at and x.store == t.store and same(x.name, full)) return db.diag.fail("the table {s} exists already", .{full});
@@ -432,25 +811,32 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
         .rename_column => |x| {
             const i = try find(db, arena, t, x.from);
             if (t.find(x.to)) |other| if (other != i) return db.diag.fail("the column {s} exists already", .{x.to});
-            if (t.rules.checks.len > 0) return db.diag.fail("renaming columns of a table with CHECK is not supported yet", .{});
+            try checkApart(db, t, x.from);
             // Rules name their columns.
-            const defaults = try arena.dupe(table.Rules.Default, t.rules.defaults);
-            for (defaults) |*d| if (same(d.column, x.from)) {
-                d.column = x.to;
-            };
-            const keys = try arena.dupe(table.Rules.Key, t.rules.keys);
-            for (keys) |*k| {
-                const columns = try arena.dupe([]const u8, k.columns);
-                for (columns) |*c| if (same(c.*, x.from)) {
-                    c.* = x.to;
-                };
-                k.columns = columns;
+            var rules = t.rules;
+            const old_name = lastPart(t.name);
+            inline for (.{ "defaults", "generated", "comments" }) |field| {
+                const list = try arena.dupe(table.Rules.Default, @field(rules, field));
+                for (list) |*d| {
+                    if (same(d.column, x.from)) d.column = x.to;
+                    if (comptime std.mem.eql(u8, field, "generated")) d.text = try sql.renameColumn(arena, &db.diag, d.text, old_name, x.from, x.to);
+                }
+                @field(rules, field) = list;
             }
+            const checks = try arena.dupe([]const u8, rules.checks);
+            for (checks) |*text| text.* = try sql.renameColumn(arena, &db.diag, text.*, old_name, x.from, x.to);
+            rules.checks = checks;
+            const keys = try arena.dupe(table.Rules.Key, rules.keys);
+            for (keys) |*k| k.columns = try renamed(arena, k.columns, x.from, x.to);
+            rules.keys = keys;
+            const indexes = try arena.dupe(table.Rules.Index, rules.indexes);
+            for (indexes) |*k| k.parts = try renamed(arena, k.parts, x.from, x.to);
+            rules.indexes = indexes;
             const own = try gpa.dupe(u8, x.to);
             errdefer gpa.free(own);
             try db.touch(arena, at);
             try db.changing(t.store);
-            try setRules(db, t, .{ .defaults = defaults, .checks = t.rules.checks, .keys = keys });
+            try setRules(db, t, rules);
             gpa.free(t.columns[i].name);
             t.columns[i].name = own;
         },
@@ -467,6 +853,7 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
         .default => |x| {
             _ = try find(db, arena, t, x.column);
             var defaults: std.ArrayList(table.Rules.Default) = .empty;
+            if (t.rules.generatedOf(x.column) != null) return db.diag.fail("{s} is a generated column", .{x.column});
             for (t.rules.defaults) |d| if (!same(d.column, x.column)) try defaults.append(arena, d);
             if (x.text) |text| {
                 try defaults.append(arena, .{ .column = x.column, .text = text });
@@ -474,7 +861,22 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
             }
             try db.touch(arena, at);
             try db.changing(t.store);
-            try setRules(db, t, .{ .defaults = defaults.items, .checks = t.rules.checks, .keys = t.rules.keys });
+            var rules = t.rules;
+            rules.defaults = defaults.items;
+            try setRules(db, t, rules);
+        },
+        .primary_key => |columns| {
+            for (t.rules.keys) |k| if (k.primary) return db.diag.fail("a table has only one PRIMARY KEY", .{});
+            const targets = try columnsOf(db, arena, t, columns);
+            try db.fetch(t, targets);
+            for (targets) |i| try db.checkNoNull(t.columns[i].name, t.columns[i].valid, t.rows);
+            try checkKey(db, arena, t, name, columns);
+            var rules = t.rules;
+            rules.keys = try std.mem.concat(arena, table.Rules.Key, &.{ rules.keys, &.{.{ .columns = columns, .primary = true }} });
+            try db.touch(arena, at);
+            try db.changing(t.store);
+            try setRules(db, t, rules);
+            for (targets) |i| t.columns[i].not_null = true;
         },
         // The others make all rows new.
         .add => |x| {
@@ -495,11 +897,24 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
             const i = t.find(x.column) orelse return if (x.if_exists) {} else db.noColumn(arena, t, x.column);
             if (t.columns.len == 1) return db.diag.fail("{s} is the only column", .{x.column});
             for (t.rules.keys) |k| for (k.columns) |c| if (same(c, x.column)) return db.diag.fail("{s} is part of a key", .{x.column});
-            if (t.rules.checks.len > 0) return db.diag.fail("dropping columns of a table with CHECK is not supported yet", .{});
+            try checkApart(db, t, x.column);
+            for (t.rules.indexes) |k| for (k.parts) |text| if (try reads(db, arena, t, text, x.column)) return db.diag.fail("the index {s} uses {s}", .{ k.name, x.column });
             var rules = t.rules;
-            var defaults: std.ArrayList(table.Rules.Default) = .empty;
-            for (t.rules.defaults) |d| if (!same(d.column, x.column)) try defaults.append(arena, d);
-            rules.defaults = defaults.items;
+            rules.generated = try without(arena, rules.generated, x.column);
+            for (rules.generated) |g| if (try reads(db, arena, t, g.text, x.column)) return db.diag.fail("the generated column {s} uses {s}", .{ g.column, x.column });
+            if (rules.generated.len == t.columns.len - 1) return db.diag.fail("{s} is the only column that is not generated", .{x.column});
+            // A condition of only this column goes with it.
+            var checks: std.ArrayList([]const u8) = .empty;
+            for (rules.checks) |text| {
+                if (!try reads(db, arena, t, text, x.column)) {
+                    try checks.append(arena, text);
+                    continue;
+                }
+                for (try columnsIn(db, arena, t, text)) |other| if (!same(other, x.column)) return db.diag.fail("CHECK ({s}) uses {s} and other columns", .{ text, x.column });
+            }
+            rules.checks = checks.items;
+            rules.defaults = try without(arena, rules.defaults, x.column);
+            rules.comments = try without(arena, rules.comments, x.column);
             const values = try arena.alloc(*const Expr, t.columns.len);
             const defs = try arena.alloc(sql.ColumnDef, t.columns.len);
             try keep(arena, t, values, defs);
@@ -510,7 +925,9 @@ pub fn alter(db: *Database, arena: Allocator, name: []const u8, if_exists: bool,
         .type => |x| {
             const i = try find(db, arena, t, x.column);
             for (t.rules.keys) |k| for (k.columns) |c| if (same(c, x.column)) return db.diag.fail("changing the type of a key is not supported yet", .{});
-            if (t.rules.checks.len > 0) return db.diag.fail("changing types in a table with CHECK is not supported yet", .{});
+            try checkApart(db, t, x.column);
+            for (t.rules.checks) |text| if (try reads(db, arena, t, text, x.column)) return db.diag.fail("CHECK ({s}) uses {s}", .{ text, x.column });
+            for (t.rules.generated) |g| if (same(g.column, x.column) or try reads(db, arena, t, g.text, x.column)) return db.diag.fail("the generated column {s} uses {s}", .{ g.column, x.column });
             const values = try arena.alloc(*const Expr, t.columns.len);
             const defs = try arena.alloc(sql.ColumnDef, t.columns.len);
             try keep(arena, t, values, defs);
@@ -526,6 +943,14 @@ fn keep(arena: Allocator, t: *const Table, values: []*const Expr, defs: []sql.Co
         v.* = try node(arena, .{ .place = .{ .relation = 0, .column = i } });
         d.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
     }
+}
+
+fn renamed(arena: Allocator, names: []const []const u8, from: []const u8, to: []const u8) Allocator.Error![]const []const u8 {
+    const result = try arena.dupe([]const u8, names);
+    for (result) |*n| if (same(n.*, from)) {
+        n.* = to;
+    };
+    return result;
 }
 
 fn setRules(db: *Database, t: *Table, new: table.Rules) !void {

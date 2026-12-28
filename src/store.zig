@@ -1030,20 +1030,20 @@ fn decodeType(in: *In, arena: Allocator, from: u32, depth: usize) error{ OutOfMe
 
 /// What a column has besides its name, type and values. These numbers are in files, and must not
 /// change. A new one needs a new version of the format, since older programs refuse the file then.
-const ColumnProperty = enum(u8) { default = 1 };
+const ColumnProperty = enum(u8) { default = 1, generated = 2, comment = 3 };
 
 /// The same for a table.
-const TableProperty = enum(u8) { check = 1, primary_key = 2, unique = 3 };
+const TableProperty = enum(u8) { check = 1, primary_key = 2, unique = 3, foreign_key = 4, index = 5, unique_index = 6, generated_order = 7, comment = 8 };
 
 /// The same for views, macros and so on.
 const DefinitionProperty = enum(u8) { text = 1, names = 2, defaults = 3, sequence = 4 };
 
 fn encodeColumnProperties(out: *Out, t: *const Table, column: []const u8) Allocator.Error!void {
-    if (t.rules.defaultOf(column)) |text| {
-        const at = try out.begin(ColumnProperty.default);
+    for ([_]ColumnProperty{ .default, .generated, .comment }, [_]?[]const u8{ t.rules.defaultOf(column), t.rules.generatedOf(column), t.rules.commentOf(column) }) |tag, given| if (given) |text| {
+        const at = try out.begin(tag);
         try out.text(text);
         out.end(at);
-    }
+    };
     try out.int(u8, 0);
 }
 
@@ -1054,8 +1054,32 @@ fn encodeTableProperties(out: *Out, t: *const Table) Allocator.Error!void {
         out.end(at);
     }
     for (t.rules.keys) |k| {
-        const at = try out.begin(if (k.primary) TableProperty.primary_key else .unique);
+        const at = try out.begin(@as(TableProperty, if (k.primary) .primary_key else if (k.name.len > 0) .unique_index else .unique));
+        if (k.name.len > 0) try out.text(k.name);
         try out.texts(k.columns);
+        out.end(at);
+    }
+    for (t.rules.foreign) |f| {
+        const at = try out.begin(TableProperty.foreign_key);
+        try out.text(f.table);
+        try out.texts(f.columns);
+        try out.texts(f.keys);
+        out.end(at);
+    }
+    for (t.rules.indexes) |i| {
+        const at = try out.begin(TableProperty.index);
+        try out.text(i.name);
+        try out.texts(i.parts);
+        out.end(at);
+    }
+    if (t.rules.generated.len > 1) {
+        const at = try out.begin(TableProperty.generated_order);
+        for (t.rules.generated) |g| try out.text(g.column);
+        out.end(at);
+    }
+    if (t.rules.commentOf("")) |text| {
+        const at = try out.begin(TableProperty.comment);
+        try out.text(text);
         out.end(at);
     }
     try out.int(u8, 0);
@@ -1092,23 +1116,30 @@ const RuleLists = struct {
     defaults: std.ArrayList(table.Rules.Default) = .empty,
     checks: std.ArrayList([]const u8) = .empty,
     keys: std.ArrayList(table.Rules.Key) = .empty,
+    foreign: std.ArrayList(table.Rules.Foreign) = .empty,
+    generated: std.ArrayList(table.Rules.Default) = .empty,
+    indexes: std.ArrayList(table.Rules.Index) = .empty,
+    comments: std.ArrayList(table.Rules.Default) = .empty,
 
     fn finish(r: *const RuleLists) table.Rules {
-        return .{ .defaults = r.defaults.items, .checks = r.checks.items, .keys = r.keys.items };
+        var result: table.Rules = .{};
+        inline for (@typeInfo(RuleLists).@"struct".fields) |f| @field(result, f.name) = @field(r, f.name).items;
+        return result;
     }
 };
 
 fn decodeColumnProperties(in: *In, arena: Allocator, column: []const u8, rules: *RuleLists) error{ OutOfMemory, Damaged }!void {
-    var seen = false;
+    var seen: std.EnumSet(ColumnProperty) = .empty;
     while (try in.property(ColumnProperty)) |given| {
         var p = given;
-        switch (p.tag) {
-            .default => {
-                if (seen) return error.Damaged;
-                seen = true;
-                try rules.defaults.append(arena, .{ .column = column, .text = try p.content.text() });
-            },
-        }
+        if (seen.contains(p.tag)) return error.Damaged;
+        seen.insert(p.tag);
+        const list = switch (p.tag) {
+            .default => &rules.defaults,
+            .generated => &rules.generated,
+            .comment => &rules.comments,
+        };
+        try list.append(arena, .{ .column = column, .text = try p.content.text() });
         if (p.content.bytes.len > 0) return error.Damaged;
     }
 }
@@ -1118,10 +1149,41 @@ fn decodeTableProperties(in: *In, arena: Allocator, columns: []const Column, rul
         var p = given;
         switch (p.tag) {
             .check => try rules.checks.append(arena, try p.content.text()),
-            .primary_key, .unique => {
+            .foreign_key => {
+                const name = try p.content.text();
+                const own = try p.content.texts(arena);
+                const keys = try p.content.texts(arena);
+                if (name.len == 0 or own.len == 0 or own.len != keys.len) return error.Damaged;
+                for (own) |x| for (columns) |c| {
+                    if (std.ascii.eqlIgnoreCase(c.name, x)) break;
+                } else return error.Damaged;
+                try rules.foreign.append(arena, .{ .columns = own, .table = name, .keys = keys });
+            },
+            .index => {
+                const name = try p.content.text();
+                const parts = try p.content.texts(arena);
+                if (name.len == 0 or parts.len == 0) return error.Damaged;
+                try rules.indexes.append(arena, .{ .name = name, .parts = parts });
+            },
+            .generated_order => {
+                const list = rules.generated.items;
+                for (list, 0..) |*to, i| {
+                    const name = try p.content.text();
+                    const from = for (list[i..], i..) |g, k| {
+                        if (std.ascii.eqlIgnoreCase(g.column, name)) break k;
+                    } else return error.Damaged;
+                    std.mem.swap(table.Rules.Default, to, &list[from]);
+                }
+            },
+            .comment => {
+                for (rules.comments.items) |c| if (c.column.len == 0) return error.Damaged;
+                try rules.comments.append(arena, .{ .column = "", .text = try p.content.text() });
+            },
+            .primary_key, .unique, .unique_index => {
                 const primary = p.tag == .primary_key;
+                const own_name = if (p.tag == .unique_index) try p.content.text() else "";
                 const names = try p.content.texts(arena);
-                if (names.len == 0) return error.Damaged;
+                if (names.len == 0 or (p.tag == .unique_index and own_name.len == 0)) return error.Damaged;
                 for (rules.keys.items) |k| if (primary and k.primary) return error.Damaged;
                 for (names, 0..) |name, i| {
                     for (names[0..i]) |other| if (std.ascii.eqlIgnoreCase(other, name)) return error.Damaged;
@@ -1130,7 +1192,7 @@ fn decodeTableProperties(in: *In, arena: Allocator, columns: []const Column, rul
                     } else return error.Damaged;
                     if (primary and !c.not_null) return error.Damaged;
                 }
-                try rules.keys.append(arena, .{ .columns = names, .primary = primary });
+                try rules.keys.append(arena, .{ .columns = names, .primary = primary, .name = own_name });
             },
         }
         if (p.content.bytes.len > 0) return error.Damaged;
@@ -1472,9 +1534,11 @@ const small_tables = "CREATE TABLE t AS SELECT range AS a, 'text ' || CAST(range
 const small_definitions = "CREATE TABLE w (i INTEGER PRIMARY KEY, j INTEGER DEFAULT f(3) CHECK (j <> 13), n INTEGER DEFAULT nextval('q'), UNIQUE (j, n), CHECK (n < i + 1000));";
 const before_definitions = "CREATE SEQUENCE q START 5 INCREMENT 2 MAXVALUE 900; CREATE SEQUENCE shop.q; CREATE MACRO f(a, b := 4) AS a * b; CREATE MACRO g(n) AS TABLE SELECT * FROM range(n) r(v); CREATE TYPE mood AS ENUM ('sad', 'ok');";
 const all_definitions = "CREATE SCHEMA shop;" ++ before_definitions ++ small_definitions ++ "CREATE TABLE shop.k (m mood DEFAULT 'ok', i INTEGER); CREATE VIEW o AS SELECT i, n FROM w; CREATE VIEW shop.o(a, b) AS FROM k;" ++
-    "INSERT INTO w (i) VALUES (1), (2); INSERT INTO shop.k (i) VALUES (7);";
-const definitions_query = "FROM w ORDER BY i; FROM o ORDER BY i; FROM shop.o; SELECT f(2), 'sad'::mood; FROM g(2); SELECT currval('q'); SHOW TABLES; SELECT * FROM information_schema.columns";
-const definitions_change = "INSERT INTO w (i) VALUES (3) RETURNING *; SELECT currval('q'), nextval('shop.q')";
+    "INSERT INTO w (i) VALUES (1), (2); INSERT INTO shop.k (i) VALUES (7);" ++
+    "CREATE TABLE shop.p (i INTEGER PRIMARY KEY); CREATE TABLE shop.c (i INTEGER REFERENCES shop.p(i), g INTEGER AS (h + 1), h INTEGER AS (i * 2), e VARCHAR); INSERT INTO shop.p VALUES (1); INSERT INTO shop.c VALUES (1, 'x');" ++
+    "CREATE UNIQUE INDEX u ON shop.c (e); CREATE INDEX x ON shop.c (i, (i + 1)); COMMENT ON TABLE shop.c IS 'about c'; COMMENT ON COLUMN shop.c.e IS 'about e';";
+const definitions_query = "FROM w ORDER BY i; FROM o ORDER BY i; FROM shop.o; SELECT f(2), 'sad'::mood; FROM g(2); SELECT currval('q'); SHOW TABLES; FROM shop.c; SELECT * FROM information_schema.columns";
+const definitions_change = "INSERT INTO w (i) VALUES (3) RETURNING *; SELECT currval('q'), nextval('shop.q'); INSERT INTO shop.c VALUES (NULL, 'y'); UPDATE shop.c SET i = NULL RETURNING *; DELETE FROM shop.p; ALTER TABLE shop.c RENAME e TO f";
 const small_query = "SELECT * FROM v; SELECT h + 1, d * 2, i + i, f * 2, t + INTERVAL 1 HOUR, m > 'x' FROM v; SELECT * FROM t; SELECT * FROM u; SELECT k, count(*), min(i), sum(m) FROM u GROUP BY k ORDER BY k; SELECT year(d), max(s) FROM t WHERE d > DATE '2020-01-05' GROUP BY ALL";
 
 test "definitions and rules stay in the file" {
@@ -1496,6 +1560,12 @@ test "definitions and rules stay in the file" {
         .{ "FROM o ORDER BY i DESC LIMIT 1", "i,n\n3,11\n" },
         .{ "INSERT INTO shop.k (i) VALUES (8); FROM shop.o ORDER BY b", "a,b\nok,7\nok,8\n" },
         .{ "SELECT f(2) AS x, f(2, b := 1) AS y, 'sad'::mood AS z", "x,y,z\n8,2,sad\n" },
+        .{ "FROM shop.c", "i,g,h,e\n1,3,2,x\n" },
+        .{ "INSERT INTO shop.c VALUES (2, 'y')", "a row of shop.c refers to a i that is not in shop.p" },
+        .{ "INSERT INTO shop.c VALUES (1, 'x')", "two rows of shop.c would have the same e" },
+        .{ "CREATE INDEX shop.x ON shop.c (e)", "the index x exists already" },
+        .{ "DROP INDEX shop.u; ALTER TABLE shop.c RENAME e TO f; INSERT INTO shop.c VALUES (1, 'x') RETURNING g, f", "g,f\n3,x\n" },
+        .{ "INSERT INTO shop.c VALUES (NULL, 'x'); SELECT count(*) AS n FROM shop.c", "n\n3\n" },
         .{ "SELECT 'glad'::mood", "'glad' cannot be cast to ENUM('sad', 'ok')" },
         .{ "FROM g(2)", "v\n0\n1\n" },
         .{ "ALTER TABLE w ADD COLUMN s VARCHAR DEFAULT 'new'; ALTER TABLE w ALTER j SET DEFAULT 1; ALTER TABLE w RENAME TO w2; CREATE OR REPLACE VIEW o AS FROM w2", "" },

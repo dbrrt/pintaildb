@@ -377,6 +377,7 @@ pub const Select = struct {
 };
 /// What to do if a table exists already.
 pub const IfExists = enum { fail, keep, replace };
+/// The type is unknown for a generated column that does not say it.
 pub const ColumnDef = struct { name: []const u8, type: table.Type, not_null: bool = false };
 pub const System = struct {
     what: What,
@@ -417,24 +418,31 @@ pub const Alteration = union(enum) {
     not_null: struct { column: []const u8, value: bool },
     /// Null takes the default away.
     default: struct { column: []const u8, text: ?[]const u8 },
+    primary_key: []const []const u8,
 };
 
 pub const Merge = struct {
     name: []const u8,
     alias: []const u8,
     source: *const From,
-    on: *const Expr,
+    /// Null if `using` has the columns.
+    on: ?*const Expr,
+    using: []const []const u8 = &.{},
     /// The first one that fits is what happens to a row.
     clauses: []const Clause,
+    returning: []const SelectItem = &.{},
+    with: []const With = &.{},
 
     pub const Clause = struct {
-        matched: bool,
+        /// Rows of both, those that only the source has, or those that only the table has.
+        side: enum { both, source, target },
         condition: ?*const Expr,
         action: enum { nothing, delete, update, insert },
         columns: []const []const u8 = &.{},
         values: []const *const Expr = &.{},
-        /// INSERT * takes all columns of the source.
+        /// INSERT * takes all columns of the source, and so does UPDATE without SET.
         all: bool = false,
+        by_name: bool = false,
     };
 };
 
@@ -455,7 +463,10 @@ pub const Statement = union(enum) {
     import_database: []const u8,
     drop_table: struct { name: []const u8, if_exists: bool },
     /// DELETE, or UPDATE if there are columns to set.
-    change: struct { name: []const u8, where: ?*const Expr, columns: []const []const u8 = &.{}, values: []const *const Expr = &.{}, alias: ?[]const u8 = null, from: []const *const From = &.{}, returning: []const SelectItem = &.{} },
+    change: struct { name: []const u8, where: ?*const Expr, columns: []const []const u8 = &.{}, values: []const *const Expr = &.{}, alias: ?[]const u8 = null, from: []const *const From = &.{}, returning: []const SelectItem = &.{}, with: []const With = &.{} },
+    create_index: struct { name: []const u8, table: []const u8, parts: []const []const u8, plain: bool, unique: bool, if_missing: bool },
+    drop_index: struct { name: []const u8, if_exists: bool },
+    comment: struct { table: []const u8, column: ?[]const u8, text: ?[]const u8 },
     /// `run` tells whether to run it and measure.
     explain: struct { select: *const Select, run: bool },
     show_tables,
@@ -518,6 +529,38 @@ pub fn parseExpr(arena: Allocator, diag: *Diagnostic, definitions: ?*const Defin
     const e = try p.expr();
     if (p.token.tag != .end) return p.unexpected("the end of the expression");
     return e;
+}
+
+/// The text of an expression, where a column gets another name.
+pub fn renameColumn(arena: Allocator, diag: *Diagnostic, text: []const u8, table_name: []const u8, from: []const u8, to: []const u8) Error![]const u8 {
+    var p: Parser = .{ .arena = arena, .source = text, .diag = diag };
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    // The token before the point in front of a name.
+    var before: []const u8 = "";
+    var last: []const u8 = "";
+    try p.advance();
+    while (p.token.tag != .end) {
+        const name = p.token.text;
+        const at_ = p.pos;
+        const is_name = p.token.tag == .word or p.token.tag == .quoted;
+        const bare = std.mem.trim(u8, name, "\"");
+        const field = std.mem.eql(u8, last, ".") and !std.ascii.eqlIgnoreCase(std.mem.trim(u8, before, "\""), table_name);
+        if (is_name and std.ascii.eqlIgnoreCase(bare, from) and !p.follows('(') and !field) {
+            const quotes: usize = if (p.token.tag == .quoted and name[0] != '"') 2 else 0;
+            const start = at_ - name.len - quotes;
+            try out.appendSlice(arena, text[copied..start]);
+            try out.append(arena, '"');
+            for (to) |c| try out.appendSlice(arena, if (c == '"') "\"\"" else &.{c});
+            try out.append(arena, '"');
+            copied = at_;
+        }
+        before = last;
+        last = name;
+        try p.advance();
+    }
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
 }
 
 /// The type that a text names.
@@ -781,6 +824,30 @@ pub const Parser = struct {
     }
 
     fn statement(p: *Parser) Error!Statement {
+        if (p.at("with")) {
+            const before = p.*;
+            const with = try p.withList();
+            const is_change = p.at("insert") or p.at("update") or p.at("delete") or p.at("merge");
+            if (is_change) {
+                defer p.known.clearRetainingCapacity();
+                var result = try p.statement();
+                switch (result) {
+                    .insert => |*i| {
+                        const q = i.select orelse return result;
+                        const own = try p.arena.create(Select);
+                        own.* = q.*;
+                        own.with = try std.mem.concat(p.arena, With, &.{ with, q.with });
+                        i.select = own;
+                    },
+                    .change => |*c| c.with = with,
+                    .merge => |*m| m.with = with,
+                    else => unreachable,
+                }
+                return result;
+            }
+            p.* = before;
+            p.known.clearRetainingCapacity();
+        }
         return if (try p.accept("create"))
             try p.create()
         else if (try p.accept("copy"))
@@ -849,6 +916,8 @@ pub const Parser = struct {
             try p.alter()
         else if (try p.accept("merge"))
             try p.merge()
+        else if (try p.accept("comment"))
+            try p.comment()
         else if (try p.accept("prepare"))
             try p.prepare()
         else if (try p.accept("execute"))
@@ -870,6 +939,9 @@ pub const Parser = struct {
             try p.expect("replace");
             exists = .replace;
         }
+        const unique = try p.accept("unique");
+        if (unique and !p.at("index")) return p.unexpected("INDEX");
+        if (try p.accept("index")) return p.createIndex(unique, exists);
         const temporary = try p.accept("temp") or try p.accept("temporary");
         const kind: ?define.Kind = if (try p.accept("table")) null else if (try p.accept("view")) .view else if (try p.accept("macro") or try p.accept("function")) .macro else if (try p.accept("sequence")) .sequence else if (try p.accept("schema")) .schema else if (try p.accept("type")) .type else return p.unexpected("TABLE, VIEW, MACRO, SEQUENCE, SCHEMA or TYPE");
         if (try p.accept("if")) {
@@ -882,6 +954,57 @@ pub const Parser = struct {
         var what = try p.definition(k);
         what.temporary = temporary;
         return .{ .define = .{ .what = what, .exists = exists } };
+    }
+
+    /// CREATE [UNIQUE] INDEX, after these words.
+    fn createIndex(p: *Parser, unique: bool, exists: IfExists) Error!Statement {
+        if (exists == .replace) return p.diag.fail("OR REPLACE is not supported for an index", .{});
+        const if_missing = try p.accept("if");
+        if (if_missing) {
+            try p.expect("not");
+            try p.expect("exists");
+        }
+        if (p.at("on")) return p.unexpected("the name of the index");
+        const name = try p.tableName();
+        try p.expect("on");
+        const of = try p.tableName();
+        if (try p.accept("using")) _ = try p.identifier();
+        try p.expect("(");
+        var parts: std.ArrayList([]const u8) = .empty;
+        var plain = true;
+        while (true) {
+            const start = p.here();
+            const e = try p.expr();
+            const own = p.textSince(start);
+            // The name itself, without quotes, if it is a column.
+            const is_column = e.* == .column and e.column.table == null;
+            plain = plain and is_column;
+            try parts.append(p.arena, if (is_column) e.column.name else own);
+            if (!try p.accept("asc")) _ = try p.accept("desc");
+            if (!try p.accept(",")) break;
+        }
+        try p.expect(")");
+        if (unique and !plain) return p.diag.fail("a UNIQUE index of an expression is not supported yet", .{});
+        return .{ .create_index = .{ .name = name, .table = of, .parts = parts.items, .plain = plain, .unique = unique, .if_missing = if_missing } };
+    }
+
+    /// COMMENT ON TABLE t IS 'text', after the first word.
+    fn comment(p: *Parser) Error!Statement {
+        try p.expect("on");
+        const of_column = try p.accept("column");
+        if (!of_column) {
+            if (!p.at("table")) return p.diag.failAt(p.token.text, "COMMENT ON is only supported for TABLE and COLUMN", .{});
+            try p.advance();
+        }
+        var name = try p.tableName();
+        var column: ?[]const u8 = null;
+        if (of_column) {
+            const point = std.mem.lastIndexOfScalar(u8, name, '.') orelse return p.unexpected("the table and the column");
+            column = name[point + 1 ..];
+            name = name[0..point];
+        }
+        try p.expect("is");
+        return .{ .comment = .{ .table = name, .column = column, .text = if (try p.accept("null")) null else try p.string() } };
     }
 
     /// Where the current token starts.
@@ -1006,6 +1129,8 @@ pub const Parser = struct {
         var defaults: std.ArrayList(table.Rules.Default) = .empty;
         var checks: std.ArrayList([]const u8) = .empty;
         var keys: std.ArrayList(table.Rules.Key) = .empty;
+        var foreign: std.ArrayList(table.Rules.Foreign) = .empty;
+        var generated: std.ArrayList(table.Rules.Default) = .empty;
         while (true) {
             const named = try p.accept("constraint");
             if (named) _ = try p.identifier();
@@ -1017,10 +1142,16 @@ pub const Parser = struct {
                     try keys.append(p.arena, .{ .columns = try p.columnNames(), .primary = true });
                 } else if (try p.accept("unique")) {
                     try keys.append(p.arena, .{ .columns = try p.columnNames(), .primary = false });
-                } else return p.diag.failAt(p.token.text, "FOREIGN KEY is not supported yet", .{});
+                } else {
+                    try p.expect("foreign");
+                    try p.expect("key");
+                    const own = try p.columnNames();
+                    try foreign.append(p.arena, try p.references(own));
+                }
                 if (keys.items.len > 0 and keys.items[keys.items.len - 1].columns.len == 0) return p.unexpected("the columns of the key");
             } else {
-                var column: ColumnDef = .{ .name = try p.identifier(), .type = try p.typeFor(name) };
+                var column: ColumnDef = .{ .name = try p.identifier(), .type = .{ .kind = .bigint, .bits = 0 } };
+                if (!p.at("generated") and !p.at("as")) column.type = try p.typeFor(name);
                 while (true) {
                     if (try p.accept("not")) {
                         try p.expect("null");
@@ -1035,8 +1166,14 @@ pub const Parser = struct {
                     } else if (try p.accept("unique")) {
                         try keys.append(p.arena, .{ .columns = try p.arena.dupe([]const u8, &.{column.name}), .primary = false });
                     } else if (p.at("references")) {
-                        return p.diag.failAt(p.token.text, "REFERENCES is not supported yet", .{});
-                    } else if (p.at("generated") or p.at("as") or p.at("collate")) {
+                        try foreign.append(p.arena, try p.references(try p.arena.dupe([]const u8, &.{column.name})));
+                    } else if (p.at("generated") or p.at("as")) {
+                        if (try p.accept("generated")) try p.expect("always");
+                        try p.expect("as");
+                        try generated.append(p.arena, .{ .column = column.name, .text = try p.conditionText() });
+                        if (p.at("stored")) return p.diag.failAt(p.token.text, "STORED is not supported for a generated column, as in DuckDB. VIRTUAL is", .{});
+                        _ = try p.accept("virtual");
+                    } else if (p.at("collate")) {
                         return p.diag.failAt(p.token.text, "{s} is not supported yet", .{p.token.text});
                     } else break;
                 }
@@ -1058,7 +1195,24 @@ pub const Parser = struct {
             }
         }
         if (primaries > 1) return p.diag.fail("a table has only one PRIMARY KEY", .{});
-        return .{ .create_table = .{ .name = name, .columns = columns.items, .exists = exists, .temporary = temporary, .rules = .{ .defaults = defaults.items, .checks = checks.items, .keys = keys.items } } };
+        return .{ .create_table = .{ .name = name, .columns = columns.items, .exists = exists, .temporary = temporary, .rules = .{ .defaults = defaults.items, .checks = checks.items, .keys = keys.items, .foreign = foreign.items, .generated = generated.items } } };
+    }
+
+    /// REFERENCES t (columns). Without columns, the primary key is meant.
+    fn references(p: *Parser, own: []const []const u8) Error!table.Rules.Foreign {
+        try p.expect("references");
+        const of = try p.tableName();
+        const keys = try p.columnNames();
+        if (own.len == 0) return p.diag.fail("FOREIGN KEY needs columns", .{});
+        if (keys.len > 0 and keys.len != own.len) return p.diag.fail("the two sides of a foreign key have different numbers of columns", .{});
+        while (try p.accept("on")) {
+            if (!try p.accept("delete")) try p.expect("update");
+            if (try p.accept("restrict")) continue;
+            if (!p.at("no")) return p.diag.failAt(p.token.text, "foreign keys cannot use CASCADE, SET NULL or SET DEFAULT, as in DuckDB", .{});
+            try p.advance();
+            try p.expect("action");
+        }
+        return .{ .columns = own, .table = of, .keys = keys };
     }
 
     /// The text of an expression in parentheses.
@@ -1092,6 +1246,11 @@ pub const Parser = struct {
     }
 
     fn drop(p: *Parser) Error!Statement {
+        if (try p.accept("index")) {
+            const may_miss = try p.accept("if");
+            if (may_miss) try p.expect("exists");
+            return .{ .drop_index = .{ .name = try p.tableName(), .if_exists = may_miss } };
+        }
         const kinds = .{ .{ "view", .view }, .{ "macro", .macro }, .{ "function", .macro }, .{ "sequence", .sequence }, .{ "schema", .schema }, .{ "type", .type } };
         const kind: ?define.Kind = inline for (kinds) |k| {
             if (try p.accept(k[0])) break k[1];
@@ -1115,6 +1274,14 @@ pub const Parser = struct {
         if (if_exists) try p.expect("exists");
         const name = try p.tableName();
         const what: Alteration = if (try p.accept("add")) add: {
+            if (try p.accept("constraint")) _ = try p.identifier();
+            if (try p.accept("primary")) {
+                try p.expect("key");
+                const key = try p.columnNames();
+                if (key.len == 0) return p.unexpected("the columns of the key");
+                break :add .{ .primary_key = key };
+            }
+            for ([_][]const u8{ "unique", "check", "foreign" }) |word| if (p.at(word)) return p.diag.failAt(p.token.text, "ALTER TABLE can only add columns and a PRIMARY KEY", .{});
             _ = try p.accept("column");
             const if_missing = try p.accept("if");
             if (if_missing) {
@@ -1197,6 +1364,23 @@ pub const Parser = struct {
         var columns: std.ArrayList([]const u8) = .empty;
         var values: std.ArrayList(*const Expr) = .empty;
         while (true) {
+            if (p.at("(")) {
+                // (a, b) = (1, 2)
+                const names = try p.columnNames();
+                try p.expect("=");
+                _ = try p.accept("row");
+                if (!p.at("(")) return p.unexpected("a value for each column, in parentheses");
+                try p.advance();
+                if (p.startsSelect()) return p.diag.fail("a subquery with several columns is not supported here, as in DuckDB", .{});
+                for (names, 0..) |name, i| {
+                    if (i > 0) try p.expect(",");
+                    try columns.append(p.arena, name);
+                    try values.append(p.arena, try p.expr());
+                }
+                try p.expect(")");
+                if (!try p.accept(",")) break;
+                continue;
+            }
             try columns.append(p.arena, try p.identifier());
             try p.expect("=");
             try values.append(p.arena, try p.expr());
@@ -1264,32 +1448,49 @@ pub const Parser = struct {
         try from.append(p.arena, try p.fromItem());
         if (p.conditions.items.len > before[0] or p.laterals.items.len > before[1]) return p.diag.fail("SEMI JOIN and ANTI JOIN are not supported here", .{});
         result.source = from.items[0];
-        if (p.at("using")) return p.diag.fail("MERGE with USING for the columns is not supported yet", .{});
-        try p.expect("on");
-        result.on = try p.expr();
+        result.on = null;
+        if (try p.accept("using")) {
+            result.using = try p.columnNames();
+            if (result.using.len == 0) return p.unexpected("the columns that are equal");
+        } else {
+            try p.expect("on");
+            result.on = try p.expr();
+        }
         var clauses: std.ArrayList(Merge.Clause) = .empty;
         while (try p.accept("when")) {
             const matched = !try p.accept("not");
             try p.expect("matched");
-            if (p.at("by")) return p.diag.failAt(p.token.text, "WHEN NOT MATCHED BY is not supported yet", .{});
+            const by_source = !matched and try p.accept("by") and !try p.accept("target");
+            if (by_source) try p.expect("source");
             const only = if (try p.accept("and")) try p.expr() else null;
             try p.expect("then");
-            var clause: Merge.Clause = .{ .matched = matched, .condition = only, .action = .nothing };
+            var clause: Merge.Clause = .{ .side = if (matched) .both else if (by_source) .target else .source, .condition = only, .action = .nothing };
             if (try p.accept("do")) {
                 try p.expect("nothing");
-            } else if (matched) {
+            } else if (matched or by_source) {
                 if (try p.accept("delete")) clause.action = .delete else {
                     try p.expect("update");
-                    try p.expect("set");
-                    const given = try p.settings();
                     clause.action = .update;
-                    clause.columns = given.columns;
-                    clause.values = given.values;
+                    const set_ = try p.accept("set");
+                    if (set_ and !p.at("*")) {
+                        const given = try p.settings();
+                        clause.columns = given.columns;
+                        clause.values = given.values;
+                    } else {
+                        if (by_source) return p.unexpected("SET");
+                        if (set_) try p.advance();
+                        clause.all = true;
+                        clause.by_name = try p.byName();
+                    }
                 }
             } else {
                 try p.expect("insert");
                 clause.action = .insert;
-                if (try p.accept("*")) clause.all = true else {
+                const star = try p.accept("*");
+                if (star or p.at("by") or p.at("when") or p.at("returning") or p.at(";") or p.token.tag == .end) {
+                    clause.all = true;
+                    clause.by_name = try p.byName();
+                } else {
                     clause.columns = try p.columnNames();
                     try p.expect("values");
                     try p.expect("(");
@@ -1305,9 +1506,16 @@ pub const Parser = struct {
             try clauses.append(p.arena, clause);
         }
         if (clauses.items.len == 0) return p.unexpected("WHEN");
-        if (p.at("returning")) return p.diag.failAt(p.token.text, "RETURNING is not supported for MERGE yet", .{});
+        result.returning = try p.returning();
         result.clauses = clauses.items;
         return .{ .merge = result };
+    }
+
+    /// BY NAME, or BY POSITION, which is also what nothing means.
+    fn byName(p: *Parser) Error!bool {
+        if (!try p.accept("by") or try p.accept("position")) return false;
+        try p.expect("name");
+        return true;
     }
 
     fn prepare(p: *Parser) Error!Statement {
@@ -1939,43 +2147,47 @@ pub const Parser = struct {
         return false;
     }
 
+    /// The queries of WITH. Their names are known until the caller forgets them.
+    fn withList(p: *Parser) Error![]const With {
+        var with: std.ArrayList(With) = .empty;
+        if (!try p.accept("with")) return &.{};
+        const recursive = try p.accept("recursive");
+        while (true) {
+            const name = try p.identifier();
+            const columns = try p.columnNames();
+            var key: []const []const u8 = &.{};
+            if (recursive and try p.accept("using")) {
+                try p.expect("key");
+                if (!p.at("(")) return p.unexpected("(");
+                key = try p.columnNames();
+            }
+            try p.expect("as");
+            // What is read once or never costs nothing more either way.
+            if (try p.accept("not")) try p.expect("materialized") else _ = try p.accept("materialized");
+            try p.expect("(");
+            if (recursive) try p.known.append(p.arena, name);
+            const query = try p.select();
+            try p.expect(")");
+            try p.known.append(p.arena, name);
+            try with.append(p.arena, .{ .name = name, .columns = columns, .select = query, .recursive = recursive, .key = key });
+            if (!try p.accept(",")) return with.items;
+        }
+    }
+
     fn select(p: *Parser) Error!*const Select {
         try p.nest();
         defer p.depth -= 1;
-        var with: std.ArrayList(With) = .empty;
         const outer_names = p.known.items.len;
         defer p.known.shrinkRetainingCapacity(outer_names);
         // Only the rows of INSERT itself can have DEFAULT.
         const defaults = p.defaults;
         p.defaults = false;
-        if (try p.accept("with")) {
-            const recursive = try p.accept("recursive");
-            while (true) {
-                const name = try p.identifier();
-                const columns = try p.columnNames();
-                var key: []const []const u8 = &.{};
-                if (recursive and try p.accept("using")) {
-                    try p.expect("key");
-                    if (!p.at("(")) return p.unexpected("(");
-                    key = try p.columnNames();
-                }
-                try p.expect("as");
-                // What is read once or never costs nothing more either way.
-                if (try p.accept("not")) try p.expect("materialized") else _ = try p.accept("materialized");
-                try p.expect("(");
-                if (recursive) try p.known.append(p.arena, name);
-                const query = try p.select();
-                try p.expect(")");
-                try p.known.append(p.arena, name);
-                try with.append(p.arena, .{ .name = name, .columns = columns, .select = query, .recursive = recursive, .key = key });
-                if (!try p.accept(",")) break;
-            }
-        }
+        const with = try p.withList();
         p.defaults = defaults;
         const result = try p.sets();
         p.defaults = false;
         if (result.with.len > 0) return p.diag.fail("WITH inside of WITH needs parentheses around FROM", .{});
-        result.with = with.items;
+        result.with = with;
         result.order_by = try p.orderBy();
         while (true) {
             if (try p.accept("limit")) {

@@ -70,9 +70,9 @@ pub const Function = struct {
 /// The place in the list.
 pub fn find(name: []const u8) ?usize {
     const other = .{
-        .{ "arbitrary", "first" },               .{ "max_by", "arg_max" },                .{ "min_by", "arg_min" },     .{ "argmax", "arg_max" },         .{ "argmin", "arg_min" },
-        .{ "array_agg", "list" },                .{ "group_concat", "string_agg" },       .{ "listagg", "string_agg" }, .{ "quantile", "quantile_disc" }, .{ "geometric_mean", "geomean" },
-        .{ "percentile_cont", "quantile_cont" }, .{ "percentile_disc", "quantile_disc" }, .{ "favg", "avg" },           .{ "fsum", "fsum" },              .{ "kahan_sum", "fsum" },
+        .{ "arbitrary", "first" },               .{ "max_by", "arg_max" },                .{ "min_by", "arg_min" },                   .{ "argmax", "arg_max" },         .{ "argmin", "arg_min" },
+        .{ "array_agg", "list" },                .{ "group_concat", "string_agg" },       .{ "listagg", "string_agg" },               .{ "quantile", "quantile_disc" }, .{ "geometric_mean", "geomean" },
+        .{ "percentile_cont", "quantile_cont" }, .{ "percentile_disc", "quantile_disc" }, .{ "favg", "avg" },                         .{ "fsum", "fsum" },              .{ "kahan_sum", "fsum" },
         .{ "sumkahan", "fsum" },                 .{ "wavg", "weighted_avg" },             .{ "reservoir_quantile", "quantile_disc" },
     };
     var wanted = name;

@@ -373,7 +373,7 @@ pub const Database = struct {
     }
 
     /// The database for something new, and its name there.
-    fn target(db: *Database, name: []const u8) !struct { ?*Store, []const u8 } {
+    pub fn target(db: *Database, name: []const u8) !struct { ?*Store, []const u8 } {
         db.link();
         const store, const rest = db.definitions.split(name) orelse {
             const first = define.schemaOf(name);
@@ -395,7 +395,7 @@ pub const Database = struct {
     }
 
     /// The table with exactly this name in a database.
-    fn tableAt(db: *const Database, store: ?*const Store, name: []const u8) ?usize {
+    pub fn tableAt(db: *const Database, store: ?*const Store, name: []const u8) ?usize {
         for (db.tables.items, 0..) |t, i| if (t.store == store and std.ascii.eqlIgnoreCase(t.name, name)) return i;
         return null;
     }
@@ -445,7 +445,10 @@ pub const Database = struct {
                 try db.definitions.put(db.allocator(), .{ .kind = .variable, .name = v.name, .text = text.written(), .type = try db.keepType(c.type), .missing = missing });
             },
             .alter => |a| try change.alter(db, arena, a.name, a.if_exists, a.what),
-            .merge => |m| try change.merge(db, arena, m),
+            .merge => |m| return change.merge(db, arena, m),
+            .create_index => |c| try change.createIndex(db, arena, c),
+            .drop_index => |d| try change.dropIndex(db, arena, d.name, d.if_exists),
+            .comment => |c| try change.comment(db, arena, c),
             .attach => |a| {
                 const name = a.name orelse std.fs.path.stem(a.path);
                 if (a.if_missing and try db.database(name) != null) return null;
@@ -468,15 +471,17 @@ pub const Database = struct {
                 for (rows[1..], db.stores.items) |*row, s| row.* = try arena.dupe([]const u8, &.{s.name});
                 return .{ .table = try e.texts(&.{"database_name"}, rows) };
             },
-            .copy => |c| {
+            .copy => |given| {
+                var c = given;
                 const t = try db.find(c.name);
+                if (c.columns.len == 0) c.columns = try change.plainColumns(arena, t);
                 const paths = try files.expand(arena, db.io, &db.diag, &.{c.path});
                 var how = c.read;
                 try files.formatFor(db, arena, t, c.columns, paths[0], &how);
                 const plain = for (t.columns) |x| {
                     if (x.type.isBoxed() or x.type.isZoned()) break false;
                 } else true;
-                if (!plain or t.rules.checks.len > 0 or t.rules.keys.len > 0 or c.columns.len > 0 or paths.len > 1) {
+                if (!plain or t.rules.checks.len > 0 or t.rules.keys.len > 0 or t.rules.foreign.len > 0 or c.columns.len > 0 or paths.len > 1) {
                     // The rows have to be looked at, or put in order, before they are in the table.
                     const from = try arena.create(sql.From);
                     from.* = .{ .file = .{ .paths = paths, .format = .csv, .read = how, .alias = "", .columns = &.{} } };
@@ -516,6 +521,7 @@ pub const Database = struct {
                 // The query may have read the table that is replaced, so that one goes last.
                 const before = db.position(c.name);
                 if (before != null and c.exists != .replace) return db.diag.fail("the table {s} exists already", .{c.name});
+                if (before) |at| try db.checkFree(at, null);
                 if (c.columns.len > defs.len) return db.diag.fail("there are more names than columns", .{});
                 for (defs[0..c.columns.len], c.columns) |*d, name| d.name = name;
                 try db.createTable(arena, c.name, defs, .{}, c.temporary);
@@ -536,6 +542,7 @@ pub const Database = struct {
             .drop_table => |d| {
                 if (db.definitions.find(.view, d.name) != null) return db.diag.fail("{s} is a view. DROP VIEW drops it", .{d.name});
                 const at = db.position(d.name) orelse return if (d.if_exists) null else db.noTable(d.name);
+                try db.checkFree(at, null);
                 try db.changing(db.tables.items[at].store);
                 try db.dropTable(at);
             },
@@ -673,6 +680,10 @@ pub const Database = struct {
             const home = without.within(db.homeOf(t).home.?);
             for (t.rules.defaults) |d| try db.checkText(arena, t, .{ .defaults = &.{d} }, d.text, home, kind, name);
             for (t.rules.checks) |text| try db.checkText(arena, t, .{ .checks = &.{text} }, text, home, kind, name);
+            for (t.rules.generated) |g| {
+                const text = try std.fmt.allocPrint(arena, "({s}) IS NULL", .{g.text});
+                try db.checkText(arena, t, .{ .checks = &.{text} }, text, home, kind, name);
+            }
         };
     }
 
@@ -698,6 +709,7 @@ pub const Database = struct {
                     return std.ascii.eqlIgnoreCase(define.schemaOf(x.name), schema);
                 }
             }.f;
+            for (db.tables.items, 0..) |t, k| if (t.store == store and inside(own, t)) try db.checkFree(k, own);
             var i = db.tables.items.len;
             while (i > 0) {
                 i -= 1;
@@ -773,6 +785,12 @@ pub const Database = struct {
         return db.catalog().find(name);
     }
 
+    /// A table that others refer to has to stay, unless they go too.
+    fn checkFree(db: *Database, at: usize, schema: ?[]const u8) !void {
+        const t = &db.tables.items[at];
+        if (change.referrer(db, t, schema)) |other| return db.diag.fail("the table {s} refers to {s}", .{ other.name, t.name });
+    }
+
     /// Forgets a table, unless a transaction may need it again.
     fn dropTable(db: *Database, at: usize) !void {
         if (db.transaction) |*t| if (t.needs(&db.tables.items[at])) {
@@ -804,6 +822,7 @@ pub const Database = struct {
             .fail => return db.diag.fail("the table {s} exists already", .{name}),
             .keep => return false,
             .replace => {
+                try db.checkFree(at, null);
                 try db.changing(db.tables.items[at].store);
                 try db.dropTable(at);
             },
@@ -811,11 +830,15 @@ pub const Database = struct {
         return true;
     }
 
-    fn createTable(db: *Database, arena: Allocator, full_name: []const u8, defs: []const sql.ColumnDef, rules: table.Rules, temporary: bool) !void {
+    fn createTable(db: *Database, arena: Allocator, full_name: []const u8, given: []const sql.ColumnDef, given_rules: table.Rules, temporary: bool) !void {
+        const defs = try arena.dupe(sql.ColumnDef, given);
+        var rules = given_rules;
         for (defs, 0..) |a, i| for (defs[0..i]) |b| if (std.ascii.eqlIgnoreCase(a.name, b.name))
             return db.diag.fail("the column {s} is there twice", .{a.name});
         const store, const name = if (temporary) .{ null, full_name } else try db.target(full_name);
         if (db.definitions.at(.view, store, name) != null) return db.diag.fail("there is a view {s} already", .{name});
+        rules.generated = try change.settleGenerated(db, arena, name, store, defs, rules.generated);
+        rules.foreign = try change.settleForeign(db, arena, name, store, temporary, defs, rules);
         try db.changing(store);
         try db.tables.ensureUnusedCapacity(db.allocator(), 1);
         var t = try db.newTable(name, defs, rules, store);
@@ -1292,8 +1315,40 @@ test "keys, checks and defaults" {
         .{ "INSERT INTO k VALUES (1, 9, 'z'), (3, 9, 'z') ON CONFLICT (i) DO UPDATE SET j = k.j + excluded.j; SELECT * FROM k ORDER BY i", "i,j,s\n1,10,a\n2,2,b\n3,9,z\n" },
         .{ "MERGE INTO k USING (VALUES (1), (5)) z(a) ON k.i = z.a WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (i) VALUES (a); SELECT * FROM k ORDER BY i", "i,j,s\n2,2,b\n5,NULL,d\n" },
         .{ "DELETE FROM k WHERE i IN (SELECT i FROM k WHERE j = 1) RETURNING s", "s\na\n" },
-        .{ "ALTER TABLE k ALTER s TYPE INTEGER USING length(s); SELECT s FROM k", "changing types in a table with CHECK is not supported yet" },
+        .{ "ALTER TABLE k ALTER s TYPE INTEGER USING length(s); SELECT s FROM k", "s\n1\n1\n" },
+        .{ "ALTER TABLE k ALTER j TYPE BIGINT", "CHECK (j <> 13) uses j" },
+        .{ "ALTER TABLE k RENAME j TO \"a b\"; INSERT INTO k VALUES (3, 13, 'x')", "a row of k breaks CHECK (\"a b\" <> 13)" },
+        .{ "ALTER TABLE k DROP j; INSERT INTO k VALUES (3, 'x'); SELECT * FROM k WHERE i = 3", "i,s\n3,x\n" },
     }) |c| try expectScript(kept ++ c[0], c[1]);
+}
+
+const related = "CREATE TABLE p (i INTEGER PRIMARY KEY, n VARCHAR); CREATE TABLE c (i INTEGER REFERENCES p, d INTEGER AS (i * 2), e VARCHAR); " ++
+    "INSERT INTO p VALUES (1, 'a'), (2, 'b'); INSERT INTO c VALUES (1, 'x'), (NULL, 'y'); CREATE UNIQUE INDEX u ON c (e); ";
+
+test "foreign keys, generated columns, indexes and MERGE" {
+    inline for (.{
+        .{ "INSERT INTO c VALUES (3, 'z')", "a row of c refers to a i that is not in p" },
+        .{ "UPDATE c SET i = 3 WHERE i = 1", "a row of c refers to a i that is not in p" },
+        .{ "DELETE FROM p WHERE i = 1", "a row of p is still referred to by c" },
+        .{ "UPDATE p SET i = i + 5", "a row of p is still referred to by c" },
+        .{ "UPDATE p SET n = 'q'; DELETE FROM p WHERE i = 2; FROM p", "i,n\n1,q\n" },
+        .{ "DROP TABLE p", "the table c refers to p" },
+        .{ "DROP TABLE c; DROP TABLE p; SHOW TABLES", "name\n" },
+        .{ "ALTER TABLE p RENAME i TO k", "the table c refers to i" },
+        .{ "UPDATE c SET i = 2 WHERE e = 'y' RETURNING *", "i,d,e\n2,4,y\n" },
+        .{ "INSERT INTO c (d) VALUES (1)", "d is a generated column, which cannot be set" },
+        .{ "UPDATE c SET d = 1", "d is a generated column, which cannot be set" },
+        .{ "ALTER TABLE c DROP i", "i is part of a foreign key" },
+        .{ "CREATE TABLE g (a INTEGER AS (b), b INTEGER AS (a), c INTEGER)", "the generated columns of g need each other" },
+        .{ "INSERT INTO c VALUES (2, 'x')", "two rows of c would have the same e" },
+        .{ "DROP INDEX u; INSERT INTO c VALUES (2, 'x'); SELECT count(*) AS n FROM c", "n\n3\n" },
+        .{ "CREATE UNIQUE INDEX w ON c (e); CREATE INDEX w ON c (i)", "the index w exists already" },
+        .{ "ALTER TABLE c ADD PRIMARY KEY (i)", "i must not be NULL" },
+        .{ "WITH z AS (SELECT 2 AS i, 'c' AS n) MERGE INTO p USING z USING (i) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED BY SOURCE AND i > 1 THEN DELETE RETURNING merge_action, *", "merge_action,i,n\nUPDATE,2,c\n" },
+        .{ "MERGE INTO p USING (VALUES (2, 'c'), (3, 'd')) z(i, n) ON p.i = z.i WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY TARGET THEN INSERT *; FROM p ORDER BY i", "i,n\n1,a\n3,d\n" },
+        .{ "MERGE INTO p USING (SELECT 1 AS i) z USING (i) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET i = 1", "two rows of p would have the same i" },
+        .{ "INSERT INTO p VALUES (2, 'x'), (9, 'y') ON CONFLICT DO UPDATE SET n = excluded.n RETURNING i, n", "i,n\n2,x\n9,y\n" },
+    }) |c| try expectScript(related ++ c[0], c[1]);
 }
 
 test "names in two database files, and in the session" {
@@ -1409,6 +1464,9 @@ test "damaged statements do not crash" {
         "CREATE OR REPLACE MACRO f(a, b := a) AS a + b * f(b)",
         "PREPARE f AS SELECT * FROM k WHERE i = $1 AND s < ? LIMIT $2",
         "CREATE SEQUENCE s START 5 INCREMENT BY -2 MINVALUE 1 MAXVALUE 9",
+        "CREATE TABLE n (i INTEGER REFERENCES k(i), g AS (i * 2 + h), h INTEGER GENERATED ALWAYS AS (i) VIRTUAL, FOREIGN KEY (h) REFERENCES k)",
+        "CREATE UNIQUE INDEX u ON k (i, s); COMMENT ON COLUMN k.i IS 'x'; DROP INDEX IF EXISTS u; ALTER TABLE k RENAME j TO i2",
+        "WITH z AS (SELECT 1 AS i, 5 AS j) MERGE INTO k USING z USING (i) WHEN MATCHED THEN UPDATE BY NAME WHEN NOT MATCHED BY SOURCE THEN UPDATE SET (j, s) = (1, 'a') WHEN NOT MATCHED BY TARGET THEN INSERT BY NAME RETURNING merge_action, *",
     };
     var random: std.Random.DefaultPrng = .init(3);
     const r = random.random();
@@ -1442,8 +1500,25 @@ test "running out of memory leaves tables and transactions whole" {
             try testing.expectEqual(2, db.tables.items[0].rows);
             try testing.expectEqual(3, db.tables.items[0].columns.len);
         }
+
+        fn rules(gpa: Allocator) !void {
+            var db: Database = .{ .gpa = gpa, .io = testing.io };
+            defer db.deinit();
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var p = try db.parser(a, related ++
+                "BEGIN; CREATE INDEX x ON c (i); COMMENT ON TABLE c IS 'x'; ALTER TABLE c RENAME e TO f; DROP INDEX u; " ++
+                "MERGE INTO p USING (SELECT 2 AS i, 'c' AS n) z USING (i) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET n = 'q' RETURNING *; UPDATE c SET i = 2");
+            while (p.next() catch |e| return if (e == error.OutOfMemory) e else {}) |s| _ = db.execute(a, s) catch |e| if (e == error.OutOfMemory) return e else break;
+            try db.rollback();
+            try testing.expectEqual(1, db.tables.items[1].rules.keys.len);
+            try testing.expectEqual(0, db.tables.items[1].rules.indexes.len);
+            try testing.expectEqualStrings("e", db.tables.items[1].columns[2].name);
+        }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, Case.rules, .{});
 }
 
 test "damaged rows change nothing" {

@@ -6,6 +6,7 @@ const plan = @import("plan.zig");
 const root = @import("root.zig");
 const write = @import("write.zig");
 const define = @import("define.zig");
+const change = @import("change.zig");
 const Allocator = std.mem.Allocator;
 const Database = root.Database;
 const Table = table.Table;
@@ -324,12 +325,47 @@ pub fn writeTable(w: *Io.Writer, arena: Allocator, t: *const Table) !void {
         try writeName(w, c.name);
         try w.print(" {s}", .{try c.type.name(arena)});
         if (t.rules.defaultOf(c.name)) |text| try w.print(" DEFAULT ({s})", .{text});
+        if (t.rules.generatedOf(c.name)) |text| try w.print(" GENERATED ALWAYS AS ({s})", .{text});
         if (c.not_null) try w.writeAll(" NOT NULL");
     }
     for (t.rules.checks) |text| try w.print(", CHECK ({s})", .{text});
-    for (t.rules.keys) |k| {
+    for (t.rules.foreign) |f| {
+        try w.writeAll(", FOREIGN KEY ");
+        try writeNames(w, f.columns);
+        try w.writeAll(" REFERENCES ");
+        try writeTableName(w, f.table);
+        try writeNames(w, f.keys);
+    }
+    for (t.rules.keys) |k| if (k.name.len == 0) {
         try w.writeAll(if (k.primary) ", PRIMARY KEY " else ", UNIQUE ");
         try writeNames(w, k.columns);
+    };
+    try w.writeAll(");\n");
+    for (t.rules.keys) |k| if (k.name.len > 0) try writeIndex(w, t, k.name, k.columns, true);
+    for (t.rules.indexes) |i| try writeIndex(w, t, i.name, i.parts, false);
+    for (t.rules.comments) |c| {
+        try w.writeAll(if (c.column.len == 0) "COMMENT ON TABLE " else "COMMENT ON COLUMN ");
+        try writeTableName(w, t.name);
+        if (c.column.len > 0) {
+            try w.writeByte('.');
+            try writeName(w, c.column);
+        }
+        try w.writeAll(" IS ");
+        try quoted(w, c.text, '\'');
+        try w.writeAll(";\n");
+    }
+}
+
+/// The parts are names of columns, or expressions.
+fn writeIndex(w: *Io.Writer, t: *const Table, name: []const u8, parts: []const []const u8, unique: bool) Io.Writer.Error!void {
+    try w.writeAll(if (unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
+    try writeName(w, name);
+    try w.writeAll(" ON ");
+    try writeTableName(w, t.name);
+    try w.writeByte('(');
+    for (parts, 0..) |part, i| {
+        if (i > 0) try w.writeAll(", ");
+        if (t.find(part) != null) try writeName(w, part) else try w.print("({s})", .{part});
     }
     try w.writeAll(");\n");
 }
@@ -412,6 +448,16 @@ pub fn exportAll(db: *Database, arena: Allocator, path: []const u8, format: sql.
         if (t.store) |s| from.table.name = try std.fmt.allocPrint(arena, "{s}.{s}", .{ s.name, t.name });
         const q = try arena.create(sql.Select);
         q.* = .{ .items = &.{.{ .star = null }}, .from = try arena.dupe(*const sql.From, &.{from}) };
+        const plain = try change.plainColumns(arena, t);
+        if (plain.len > 0) {
+            const items = try arena.alloc(sql.SelectItem, plain.len);
+            for (items, plain) |*item, own| {
+                const e_ = try arena.create(sql.Expr);
+                e_.* = .{ .column = .{ .name = own } };
+                item.* = .{ .expr = .{ .expr = e_, .name = own, .named = true } };
+            }
+            q.items = items;
+        }
         try toFile(db, try fitting(&e, try e.select(q), format, true), &.{ .path = file, .format = format }, file);
         try w.writeAll("COPY ");
         try writeTableName(w, t.name);
@@ -443,7 +489,7 @@ fn run(db: *Database, arena: Allocator, path: []const u8) !void {
             return if (e == error.OutOfMemory) error.OutOfMemory else db.diag.fail("cannot read {s}: {s}", .{ file, @errorName(e) });
         var p = try db.parser(arena, text);
         while (try p.next()) |statement| switch (statement) {
-            .create_table, .define, .copy, .insert => _ = try db.run(arena, statement),
+            .create_table, .create_index, .comment, .define, .copy, .insert => _ = try db.run(arena, statement),
             else => return db.diag.fail("{s} has a statement that does not belong there: {s}", .{ file, @tagName(statement) }),
         };
     }

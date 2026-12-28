@@ -75,6 +75,8 @@ pub const Engine = struct {
     profile: ?std.Io = null,
     /// Sequences that a query can move on, and views that it can list.
     definitions: ?*define.Definitions = null,
+    /// What WITH in front of a statement that changes a table defines.
+    names: ?*const Names = null,
     zones: ?*zoning.Zones = null,
     /// Microseconds since 1970, once something asked for it.
     now: ?i64 = null,
@@ -112,7 +114,7 @@ pub const Engine = struct {
     }
 
     pub fn select(e: *Engine, q: *const sql.Select) Error!*const Table {
-        return e.query(try rewrite(e.arena, e.catalog, q), null, null);
+        return e.query(try rewrite(e.arena, e.catalog, q), e.names, null);
     }
 
     /// A result of strings that did not come from tables.
@@ -151,7 +153,7 @@ pub const Engine = struct {
     /// Finds the rows that fulfil a condition, and computes values for them.
     pub fn changes(e: *Engine, sources: []const Source, where: ?*const Expr, values: []const *const Expr, columns: []const table.Column) Error!Changes {
         const b = try e.arena.create(Block);
-        b.* = .{ .e = e, .names = null, .outer = e.outer };
+        b.* = .{ .e = e, .names = e.names, .outer = e.outer };
         for (sources) |s| switch (s) {
             .from => |x| try b.addFrom(x),
             .table => |x| _ = try b.addRelation(.{ .name = x.name, .table = x.table, .kind = .inner }),
@@ -813,6 +815,12 @@ pub const Engine = struct {
             if (i == 0) result.limit = n else result.offset = n;
         }
         return result;
+    }
+
+    /// Runs the queries of WITH in front of a statement that changes a table.
+    pub fn nameQueries(e: *Engine, given: []const sql.With) Error!void {
+        const q: sql.Select = .{ .items = &.{}, .with = given };
+        e.names = try e.with(&q, null);
     }
 
     /// Runs what WITH defines.

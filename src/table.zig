@@ -733,36 +733,70 @@ pub const Rules = struct {
     defaults: []const Default = &.{},
     checks: []const []const u8 = &.{},
     keys: []const Key = &.{},
+    foreign: []const Foreign = &.{},
+    /// Columns whose values come from others, in an order in which they can be computed.
+    generated: []const Default = &.{},
+    indexes: []const Index = &.{},
+    /// For columns, and for the table itself, whose name is empty here.
+    comments: []const Default = &.{},
     memory: std.heap.ArenaAllocator.State = .{},
 
     pub const Default = struct { column: []const u8, text: []const u8 };
-    /// No two rows have the same values in all of these, unless one is NULL.
-    pub const Key = struct { columns: []const []const u8, primary: bool };
+    /// No two rows have the same values in all of these, unless one is NULL. One that CREATE UNIQUE
+    /// INDEX has made has a name.
+    pub const Key = struct { columns: []const []const u8, primary: bool, name: []const u8 = "" };
+    /// The values are in some row of another table of the same database, unless one is NULL.
+    pub const Foreign = struct { columns: []const []const u8, table: []const u8, keys: []const []const u8 };
+    /// Nothing reads it. It is only there for programs that make one.
+    pub const Index = struct { name: []const u8, parts: []const []const u8 };
 
     pub fn isEmpty(r: *const Rules) bool {
-        return r.defaults.len == 0 and r.checks.len == 0 and r.keys.len == 0;
+        inline for (@typeInfo(Rules).@"struct".fields) |f| if (comptime !std.mem.eql(u8, f.name, "memory")) {
+            if (@field(r, f.name).len > 0) return false;
+        };
+        return true;
+    }
+
+    fn textFor(list: []const Default, column: []const u8) ?[]const u8 {
+        for (list) |d| if (std.ascii.eqlIgnoreCase(d.column, column)) return d.text;
+        return null;
     }
 
     pub fn defaultOf(r: *const Rules, column: []const u8) ?[]const u8 {
-        for (r.defaults) |d| if (std.ascii.eqlIgnoreCase(d.column, column)) return d.text;
-        return null;
+        return textFor(r.defaults, column);
+    }
+
+    pub fn generatedOf(r: *const Rules, column: []const u8) ?[]const u8 {
+        return textFor(r.generated, column);
+    }
+
+    pub fn commentOf(r: *const Rules, column: []const u8) ?[]const u8 {
+        return textFor(r.comments, column);
     }
 
     pub fn copy(r: *const Rules, gpa: Allocator) Allocator.Error!Rules {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
-        const a = arena.allocator();
-        const defaults = try a.alloc(Default, r.defaults.len);
-        for (defaults, r.defaults) |*to, d| to.* = .{ .column = try a.dupe(u8, d.column), .text = try a.dupe(u8, d.text) };
-        const checks = try a.alloc([]const u8, r.checks.len);
-        for (checks, r.checks) |*to, c| to.* = try a.dupe(u8, c);
-        const keys = try a.alloc(Key, r.keys.len);
-        for (keys, r.keys) |*to, k| {
-            const columns = try a.alloc([]const u8, k.columns.len);
-            for (columns, k.columns) |*c, name| c.* = try a.dupe(u8, name);
-            to.* = .{ .columns = columns, .primary = k.primary };
+        var result: Rules = .{};
+        inline for (@typeInfo(Rules).@"struct".fields) |f| if (comptime !std.mem.eql(u8, f.name, "memory")) {
+            @field(result, f.name) = try copyOf(arena.allocator(), f.type, @field(r, f.name));
+        };
+        result.memory = arena.state;
+        return result;
+    }
+
+    fn copyOf(arena: Allocator, comptime T: type, v: T) Allocator.Error!T {
+        if (T == u8 or T == bool) return v;
+        if (T == []const u8) return arena.dupe(u8, v);
+        if (@typeInfo(T) == .pointer) {
+            const Item = @typeInfo(T).pointer.child;
+            const items = try arena.alloc(Item, v.len);
+            for (items, v) |*to, from| to.* = try copyOf(arena, Item, from);
+            return items;
         }
-        return .{ .defaults = defaults, .checks = checks, .keys = keys, .memory = arena.state };
+        var result: T = undefined;
+        inline for (@typeInfo(T).@"struct".fields) |f| @field(result, f.name) = try copyOf(arena, f.type, @field(v, f.name));
+        return result;
     }
 
     pub fn deinit(r: *Rules, gpa: Allocator) void {
