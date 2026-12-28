@@ -1,8 +1,9 @@
-//! Compression with Snappy, LZ4, zstd and gzip, for files that are written.
+//! Compression with Snappy, LZ4, zstd, gzip and Brotli, for files that are written.
 //!
-//! The first three share one search for repeated bytes, and differ in how they write it down.
+//! All but gzip share one search for repeated bytes, and differ in how they write it down.
 const std = @import("std");
 const codec = @import("codec.zig");
+const brotli_format = @import("brotli.zig");
 const tables = std.compress.zstd;
 const Allocator = std.mem.Allocator;
 
@@ -20,6 +21,7 @@ pub fn compress(arena: Allocator, how: codec.Codec, in: []const u8) Allocator.Er
         .snappy => try snappy(arena, in, &out),
         .lz4 => try lz4(arena, in, &out),
         .zstd => try zstd(arena, in, &out),
+        .brotli => try brotli(arena, in, &out),
         .gzip => {
             var packed_: std.Io.Writer.Allocating = try .initCapacity(arena, in.len / 2 + 64);
             const window = try arena.alloc(u8, std.compress.flate.max_window_len * 2);
@@ -155,7 +157,7 @@ fn lz4(arena: Allocator, in: []const u8, out: *std.ArrayList(u8)) Allocator.Erro
     try out.appendSlice(arena, rest);
 }
 
-/// Bits that are read from the end.
+/// Bits from the lowest up. zstd reads them from the end.
 const Bits = struct {
     arena: Allocator,
     out: *std.ArrayList(u8),
@@ -280,6 +282,238 @@ fn zstd(arena: Allocator, in: []const u8, out: *std.ArrayList(u8)) Allocator.Err
     }
 }
 
+/// Each block has one prefix code for its literals, one for its commands and one for distances.
+fn brotli(arena: Allocator, in: []const u8, out: *std.ArrayList(u8)) Allocator.Error!void {
+    var bits: Bits = .{ .arena = arena, .out = out };
+    try bits.put(0b1011, 4); // a window of 4 MiB
+    const most = (1 << 22) - 16; // matches reach no further
+    var from: usize = 0;
+    while (from < in.len) {
+        const block = in[from..@min(in.len, from + most)];
+        from += block.len;
+        const before = out.items.len;
+        const nibbles: usize = if (block.len <= 1 << 16) 4 else if (block.len <= 1 << 20) 5 else 6;
+        try bits.put((nibbles - 4) << 1, 3); // not the last one
+        try bits.put(block.len - 1, 4 * nibbles);
+        const start = bits;
+        const size = out.items.len;
+        try bits.put(0, 1); // compressed
+        try brotliBlock(arena, block, &bits);
+        if (out.items.len - before <= block.len) continue;
+        // It is better as it was.
+        out.shrinkRetainingCapacity(size);
+        bits = start;
+        try bits.put(1, 1);
+        if (bits.count > 0) try bits.put(0, 8 - bits.count);
+        try out.appendSlice(arena, block);
+    }
+    try bits.put(0b11, 2); // the last one, without anything
+    if (bits.count > 0) try bits.put(0, 8 - bits.count);
+}
+
+fn brotliBlock(arena: Allocator, in: []const u8, bits: *Bits) Allocator.Error!void {
+    const Command = struct { literals: usize, match: usize, symbol: usize, insert: usize, copy: usize, distance: ?usize, extra: usize, extra_bits: usize };
+    const steps = try search(arena, in, in.len, 0);
+    const commands = try arena.alloc(Command, steps.len + 1);
+    const literal_counts = try arena.alloc(u32, 256);
+    const command_counts = try arena.alloc(u32, brotli_format.command_symbols);
+    const distance_counts = try arena.alloc(u32, 64);
+    for ([_][]u32{ literal_counts, command_counts, distance_counts }) |counts| @memset(counts, 0);
+    const rangeAt = struct {
+        fn f(all: []const brotli_format.Range, n: usize) usize {
+            var i = all.len - 1;
+            while (all[i].base > n) i -= 1;
+            return i;
+        }
+    }.f;
+    var last: usize = 4;
+    var at: usize = 0;
+    for (commands, 0..) |*c, i| {
+        // The last one ends within its copy, which nobody reads.
+        const s: Step = if (i < steps.len) steps[i] else .{ .literals = in.len - at, .match = 4, .distance = last };
+        const insert = rangeAt(&brotli_format.inserts, s.literals);
+        const copy = rangeAt(&brotli_format.copies, s.match);
+        c.* = .{ .literals = s.literals, .match = s.match, .symbol = 0, .insert = insert, .copy = copy, .distance = null, .extra = 0, .extra_bits = 0 };
+        for (in[at..][0..s.literals]) |b| literal_counts[b] += 1;
+        at += s.literals + s.match;
+        const low = (insert & 7) << 3 | (copy & 7);
+        if (s.distance == last and insert < 8 and copy < 16) {
+            c.symbol = (copy >> 3) << 6 | low;
+        } else {
+            const cell = [3][3]usize{ .{ 2, 3, 6 }, .{ 4, 5, 8 }, .{ 7, 9, 10 } };
+            c.symbol = cell[insert >> 3][copy >> 3] << 6 | low;
+            if (s.distance == last) c.distance = 0 else {
+                const v = s.distance + 3;
+                c.extra_bits = std.math.log2_int(usize, v) - 1;
+                c.distance = 16 + 2 * (c.extra_bits - 1) + (v >> @intCast(c.extra_bits) & 1);
+                c.extra = v & ((@as(usize, 1) << @intCast(c.extra_bits)) - 1);
+            }
+            if (i < steps.len) distance_counts[c.distance.?] += 1;
+        }
+        last = s.distance;
+        command_counts[c.symbol] += 1;
+        if (i == steps.len) at = in.len;
+    }
+    // Without a rest, the last match ends the block.
+    const used = if (commands[steps.len].literals == 0 and steps.len > 0) commands[0..steps.len] else commands;
+    if (used.len < commands.len) command_counts[commands[steps.len].symbol] -= 1;
+
+    // One type of block each, nothing special for distances, one context.
+    try bits.put(0, 3 + 6 + 2 + 2);
+    const literals = try Prefix.write(arena, bits, literal_counts, 8);
+    const symbols = try Prefix.write(arena, bits, command_counts, 10);
+    const distances = try Prefix.write(arena, bits, distance_counts, 6);
+    at = 0;
+    for (used, 0..) |c, i| {
+        try symbols.put(bits, c.symbol);
+        const insert = brotli_format.inserts[c.insert];
+        const copy = brotli_format.copies[c.copy];
+        try bits.put(c.literals - insert.base, insert.bits);
+        try bits.put(c.match - copy.base, copy.bits);
+        for (in[at..][0..c.literals]) |b| try literals.put(bits, b);
+        at += c.literals + c.match;
+        if (i == steps.len) return;
+        if (c.distance) |d| {
+            try distances.put(bits, d);
+            try bits.put(c.extra, c.extra_bits);
+        }
+    }
+}
+
+/// A prefix code as Brotli has it.
+const Prefix = struct {
+    lengths: []u8,
+    codes: []u16,
+
+    fn put(p: *const Prefix, bits: *Bits, symbol: usize) Allocator.Error!void {
+        try bits.put(p.codes[symbol], p.lengths[symbol]);
+    }
+
+    /// Makes the best code for symbols that come so often, and writes how it looks. A symbol has
+    /// `width` bits there.
+    fn write(arena: Allocator, bits: *Bits, counts: []const u32, width: usize) Allocator.Error!Prefix {
+        const p = try make(arena, counts, 15);
+        var used: usize = 0;
+        var only: usize = 0;
+        for (counts, 0..) |n, s| if (n > 0) {
+            used += 1;
+            only = s;
+        };
+        if (used < 2) {
+            // One symbol, which then takes no bits.
+            try bits.put(1, 4);
+            try bits.put(only, width);
+            p.lengths[only] = 0;
+            return p;
+        }
+        // The lengths, with 17 for many zeros. Each 17 behind another adds a digit to it.
+        const Item = struct { symbol: u8, extra: u8 = 0 };
+        var items: std.ArrayList(Item) = .empty;
+        var end = p.lengths.len;
+        while (p.lengths[end - 1] == 0) end -= 1;
+        var i: usize = 0;
+        while (i < end) {
+            var zeros: usize = 0;
+            while (p.lengths[i + zeros] == 0) zeros += 1;
+            if (zeros < 3) {
+                try items.append(arena, .{ .symbol = p.lengths[i] });
+                i += 1;
+                continue;
+            }
+            i += zeros;
+            const first = items.items.len;
+            var left = zeros - 3;
+            while (true) {
+                try items.append(arena, .{ .symbol = 17, .extra = @intCast(left & 7) });
+                left >>= 3;
+                if (left == 0) break;
+                left -= 1;
+            }
+            std.mem.reverse(Item, items.items[first..]);
+        }
+        var inner_counts: [18]u32 = @splat(0);
+        for (items.items) |x| inner_counts[x.symbol] += 1;
+        const inner = try make(arena, &inner_counts, 5);
+        try bits.put(0, 2);
+        var space: usize = 32;
+        for (brotli_format.length_order) |s| {
+            const n = inner.lengths[s];
+            const code, const size = ([6][2]u8{ .{ 0, 2 }, .{ 0b0111, 4 }, .{ 0b011, 3 }, .{ 0b10, 2 }, .{ 0b01, 2 }, .{ 0b1111, 4 } })[n];
+            try bits.put(code, size);
+            if (n > 0) space -= @as(usize, 32) >> @intCast(n);
+            if (space == 0) break;
+        }
+        // Only one was used, which then takes no bits.
+        if (space > 0) @memset(inner.lengths, 0);
+        for (items.items) |x| {
+            try inner.put(bits, x.symbol);
+            if (x.symbol == 17) try bits.put(x.extra, 3);
+        }
+        return p;
+    }
+
+    /// No code is longer than `limit`. One symbol alone has the length 1.
+    fn make(arena: Allocator, counts: []const u32, limit: u8) Allocator.Error!Prefix {
+        const p: Prefix = .{ .lengths = try arena.alloc(u8, counts.len), .codes = try arena.alloc(u16, counts.len) };
+        @memset(p.lengths, 0);
+        @memset(p.codes, 0);
+        const Node = struct { count: u64, parent: usize = 0 };
+        const order = try arena.alloc(usize, counts.len);
+        var n: usize = 0;
+        for (counts, 0..) |c, s| if (c > 0) {
+            order[n] = s;
+            n += 1;
+        };
+        const leaves = order[0..n];
+        std.mem.sort(usize, leaves, counts, struct {
+            fn less(all: []const u32, a: usize, b: usize) bool {
+                return all[a] < all[b];
+            }
+        }.less);
+        if (n == 1) p.lengths[leaves[0]] = 1;
+        if (n < 2) return p;
+        const nodes = try arena.alloc(Node, 2 * n - 1);
+        const depths = try arena.alloc(u8, 2 * n - 1);
+        // As long as a code gets too long, rare symbols count for more.
+        var least: u64 = 1;
+        while (true) : (least *= 2) {
+            for (nodes[0..n], leaves) |*node, s| node.* = .{ .count = @max(counts[s], least) };
+            // Both the leaves and the new nodes come in the order of their counts.
+            var leaf: usize = 0;
+            var inner: usize = n;
+            for (n..nodes.len) |i| {
+                var total: u64 = 0;
+                for (0..2) |_| {
+                    const next = if (leaf < n and (inner == i or nodes[leaf].count <= nodes[inner].count)) &leaf else &inner;
+                    total += nodes[next.*].count;
+                    nodes[next.*].parent = i;
+                    next.* += 1;
+                }
+                nodes[i] = .{ .count = total };
+            }
+            var longest: usize = 0;
+            depths[nodes.len - 1] = 0;
+            var i = nodes.len - 1;
+            while (i > 0) {
+                i -= 1;
+                depths[i] = depths[nodes[i].parent] + 1;
+                longest = @max(longest, depths[i]);
+            }
+            if (longest <= limit) break;
+        }
+        for (leaves, 0..) |s, i| p.lengths[s] = depths[i];
+        var code: u32 = 0;
+        for (1..limit + 1) |length| {
+            for (p.lengths, p.codes) |own, *to| if (own == length) {
+                to.* = @bitReverse(@as(u16, @intCast(code))) >> @intCast(16 - length);
+                code += 1;
+            };
+            code <<= 1;
+        }
+        return p;
+    }
+};
+
 test compress {
     const gpa = std.testing.allocator;
     var random: std.Random.DefaultPrng = .init(11);
@@ -287,6 +521,8 @@ test compress {
     const decoder = try gpa.create(codec.Decoder);
     defer gpa.destroy(decoder);
     decoder.* = .{};
+    try decoder.prepare(gpa, .brotli);
+    defer decoder.deinit(gpa);
     for ([_]usize{ 0, 1, 7, 13, 100, 5000, 70_000, 300_000 }) |n| for ([_]u8{ 1, 3, 40, 255 }) |most| {
         const in = try gpa.alloc(u8, n);
         defer gpa.free(in);

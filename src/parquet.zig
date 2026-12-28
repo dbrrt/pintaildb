@@ -2,7 +2,8 @@
 //!
 //! Opening a file reads only its footer. A column is decoded when a query needs it: threads first
 //! read its chunks and find their pages, and then decode the pages, each into the narrowest
-//! integers that hold it. At the end the pages are put behind each other.
+//! integers that hold it. At the end the pages are put behind each other. `nested.zig` puts the
+//! parts of lists, structs and maps together.
 //!
 //! What is in a file is not trusted: sizes and positions are checked before they are used.
 const std = @import("std");
@@ -10,6 +11,9 @@ const Pool = @import("pool.zig").Pool;
 const Source = @import("csv.zig").Source;
 const Diagnostic = @import("sql.zig").Diagnostic;
 const codec = @import("codec.zig");
+const boxed = @import("boxed.zig");
+const listing = @import("list.zig");
+const nested = @import("nested.zig");
 const table = @import("table.zig");
 const Allocator = std.mem.Allocator;
 const Column = table.Column;
@@ -22,8 +26,9 @@ const Failure = error{ Damaged, Unsupported, ReadFailed, WrongRange } || Allocat
 /// Where a column that was not read yet comes from.
 pub const Lazy = struct {
     file: *File,
+    /// Which column of the file.
     leaf: u32,
-    /// If a table is made of several files, all of them, and which leaf of each it is.
+    /// If a table is made of several files, all of them, and which column of each it is.
     files: []const *File = &.{},
     leaves: []const ?u32 = &.{},
 };
@@ -31,18 +36,65 @@ pub const Lazy = struct {
 /// How values are stored, by the numbers of the format.
 const Physical = enum(u8) { boolean, int32, int64, int96, float, double, bytes, fixed };
 
+/// How the bytes of a value become those of `boxed.zig`.
+const Boxing = enum { none, uuid, interval, wide, unsigned };
+
 const Leaf = struct {
-    name: []const u8 = "",
+    /// Its name, behind those of all that it is in.
+    path: []const u8 = "",
     type: table.Type = .{ .kind = .varchar },
     physical: Physical = .int32,
     /// Bytes of a `fixed` value.
     width: usize = 0,
-    nullable: bool = false,
+    boxing: Boxing = .none,
+    /// The highest definition level: how many parts on the way to a value can be missing.
+    definitions: u8 = 0,
+    /// The highest repetition level: how many lists it is in.
+    repetitions: u8 = 0,
     unsigned: bool = false,
     /// Timestamps are multiplied by this, or divided if it is negative.
     unit: i64 = 1,
     /// Why this column cannot be read.
     problem: ?[]const u8 = null,
+
+    /// Whether one bit for each row does not say all.
+    fn isDeep(l: *const Leaf) bool {
+        return l.definitions > 1 or l.repetitions > 0;
+    }
+
+    /// The least bytes that a value has.
+    fn size(l: *const Leaf) usize {
+        return switch (l.physical) {
+            .boolean => 0,
+            .int32, .float, .bytes => 4,
+            .int64, .double => 8,
+            .int96 => 12,
+            .fixed => l.width,
+        };
+    }
+};
+
+/// A column as a table has it: a leaf, or a tree of them.
+const Top = struct {
+    name: []const u8,
+    node: nested.Node,
+    problem: ?[]const u8,
+
+    fn isFlat(t: *const Top) bool {
+        return t.node.kind == .leaf;
+    }
+};
+
+/// The levels of all entries of a leaf.
+const Levels = struct {
+    definitions: []u8 = &.{},
+    repetitions: []u8 = &.{},
+
+    fn free(l: *Levels, gpa: Allocator) void {
+        gpa.free(l.definitions);
+        gpa.free(l.repetitions);
+        l.* = .{};
+    }
 };
 
 const Chunk = struct {
@@ -66,9 +118,9 @@ pub const File = struct {
     arena: std.heap.ArenaAllocator,
     source: Source,
     path: []const u8,
-    leaves: []Leaf = &.{},
-    /// The columns that a table of this file has. A nested one stands for all of its leaves.
-    columns: []const u32 = &.{},
+    leaves: []const Leaf = &.{},
+    /// The columns that a table of this file has.
+    columns: []const Top = &.{},
     groups: []Group = &.{},
     rows: usize = 0,
     /// The tree of columns as the file has it.
@@ -106,9 +158,9 @@ pub const File = struct {
         };
     }
 
-    /// The leaf of a column.
+    /// Which column has this name.
     pub fn find(f: *const File, name: []const u8) ?u32 {
-        for (f.columns) |leaf| if (std.ascii.eqlIgnoreCase(f.leaves[leaf].name, name)) return leaf;
+        for (f.columns, 0..) |c, i| if (std.ascii.eqlIgnoreCase(c.name, name)) return @intCast(i);
         return null;
     }
 
@@ -118,8 +170,8 @@ pub const File = struct {
         errdefer gpa.free(columns);
         var done: usize = 0;
         errdefer for (columns[0..done]) |c| gpa.free(c.name);
-        for (columns, f.columns) |*c, leaf| {
-            c.* = .{ .name = try gpa.dupe(u8, f.leaves[leaf].name), .type = f.leaves[leaf].type, .parquet = .{ .file = f, .leaf = leaf } };
+        for (columns, f.columns, 0..) |*c, top, i| {
+            c.* = .{ .name = try gpa.dupe(u8, top.name), .type = top.node.type, .parquet = .{ .file = f, .leaf = @intCast(i) } };
             done += 1;
         }
         return .{ .name = "", .columns = columns, .rows = f.rows };
@@ -158,13 +210,14 @@ pub const File = struct {
         };
         f.groups = groups.items;
         f.elements = elements.items;
-        try f.makeLeaves(elements.items);
+        try f.makeColumns(problem);
         var count: usize = 0;
         for (f.groups) |g| {
             if (g.chunks.len != f.leaves.len) return error.Damaged;
             count = std.math.add(usize, count, g.rows) catch return error.Damaged;
         }
-        if (rows != count) return error.Damaged;
+        // As DuckDB, this goes by the groups, which their pages have to agree with.
+        if (rows < 0) return error.Damaged;
         if (count >= std.math.maxInt(u32)) {
             problem.* = "more than 4 billion rows are";
             return error.Unsupported;
@@ -173,45 +226,29 @@ pub const File = struct {
     }
 
     /// Walks the tree of columns, which is stored as a list.
-    fn makeLeaves(f: *File, elements: []const Element) Failure!void {
+    fn makeColumns(f: *File, problem: *[]const u8) Failure!void {
         const arena = f.arena.allocator();
-        if (elements.len == 0) return error.Damaged;
-        var leaves: std.ArrayList(Leaf) = .empty;
-        var columns: std.ArrayList(u32) = .empty;
-        var i: usize = 1;
-        for (0..elements[0].children) |_| {
-            if (i >= elements.len) return error.Damaged;
-            const top = &elements[i];
-            try columns.append(arena, @intCast(leaves.items.len));
-            const first = leaves.items.len;
-            var open_: usize = 1;
-            while (open_ > 0) : (open_ -= 1) {
-                if (i >= elements.len) return error.Damaged;
-                const e = &elements[i];
-                i += 1;
-                open_ = std.math.add(usize, open_, e.children) catch return error.Damaged;
-                if (e.children == 0) try leaves.append(arena, e.leaf());
-            }
-            // Something that has no columns at all cannot be there.
-            if (leaves.items.len == first) return error.Damaged;
-            const leaf = &leaves.items[first];
-            leaf.name = try f.freeName(top.name, columns.items[0 .. columns.items.len - 1], leaves.items);
-            if (top.children > 0 or top.repetition == 2) {
-                leaf.type = .{ .kind = .varchar };
-                leaf.problem = "lists, structs and maps are";
-            }
+        if (f.elements.len == 0) return error.Damaged;
+        var columns: std.ArrayList(Top) = .empty;
+        var tree: Tree = .{ .file = f, .arena = arena, .problem = problem };
+        for (0..f.elements[0].children) |_| {
+            if (tree.at >= f.elements.len) return error.Damaged;
+            const name = f.elements[tree.at].name;
+            tree.missing = null;
+            const node = try tree.node(0, 0, "", 0);
+            try columns.append(arena, .{ .name = try f.freeName(name, columns.items), .node = node, .problem = tree.missing });
         }
-        if (i != elements.len or columns.items.len == 0) return error.Damaged;
-        f.leaves = leaves.items;
+        if (tree.at != f.elements.len or columns.items.len == 0) return error.Damaged;
+        f.leaves = tree.leaves.items;
         f.columns = columns.items;
     }
 
     /// Names differ in more than case, as in DuckDB.
-    fn freeName(f: *File, name: []const u8, before: []const u32, leaves: []const Leaf) Allocator.Error![]const u8 {
+    fn freeName(f: *File, name: []const u8, before: []const Top) Allocator.Error![]const u8 {
         var result = name;
         var again: usize = 0;
         while (for (before) |b| {
-            if (std.ascii.eqlIgnoreCase(leaves[b].name, result)) break true;
+            if (std.ascii.eqlIgnoreCase(b.name, result)) break true;
         } else false) {
             again += 1;
             result = try std.fmt.allocPrint(f.arena.allocator(), "{s}_{d}", .{ name, again });
@@ -219,23 +256,25 @@ pub const File = struct {
         return result;
     }
 
+    /// Whether `loadMany` reads it. All others are for `load`, which also says what is wrong.
     pub fn canRead(f: *const File, index: u32) bool {
-        return f.leaves[index].problem == null;
+        return f.columns[index].isFlat() and f.columns[index].problem == null;
     }
 
     pub fn typeOf(f: *const File, index: u32) table.Type {
-        return f.leaves[index].type;
+        return f.columns[index].node.type;
     }
 
     /// Leaves out groups whose rows are all outside of what a query wants from a column. Has to
     /// come before anything is read. `min` and `max` have the type of the column.
     pub fn keep(f: *File, index: u32, min: ?i64, max: ?i64) void {
-        const leaf = &f.leaves[index];
-        if (leaf.problem != null) return;
+        if (!f.canRead(index)) return;
+        const at = f.columns[index].node.first;
+        const leaf = &f.leaves[at];
         var kept: usize = 0;
         var rows: usize = 0;
         for (f.groups) |g| {
-            if (rangeOfChunk(leaf, &g.chunks[index])) |r| {
+            if (rangeOfChunk(leaf, &g.chunks[at])) |r| {
                 if (r[0] <= r[1] and ((min != null and r[1] < min.?) or (max != null and r[0] > max.?))) continue;
             }
             f.groups[kept] = g;
@@ -288,6 +327,12 @@ pub const File = struct {
                 } else if (leaf.physical == .bytes and leaf.type.kind == .varchar and (c.min.len > 0 or c.max.len > 0)) {
                     const bytes = if (side == 0) c.min else c.max;
                     to.* = if (std.unicode.utf8ValidateSlice(bytes)) bytes else null;
+                } else if (leaf.boxing != .none and leaf.problem == null and c.max.len > 0) {
+                    var out: [boxing_size]u8 = undefined;
+                    const value = box(&leaf, if (side == 0) c.min else c.max, &out) catch continue;
+                    var text: std.Io.Writer.Allocating = .init(arena);
+                    boxed.print(arena, &text.writer, leaf.type, value) catch return error.OutOfMemory;
+                    to.* = text.written();
                 }
             }
             const codecs = [_][]const u8{ "UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW" };
@@ -298,7 +343,7 @@ pub const File = struct {
                 try print(arena, "{d}", .{g.chunks.len}),
                 try print(arena, "{d}", .{k}),
                 try print(arena, "{d}", .{c.values}),
-                leaf.name,
+                leaf.path,
                 nameOf(leaf.physical),
                 ends[0],
                 ends[1],
@@ -338,27 +383,89 @@ pub const File = struct {
 
     /// Reads all values of a column.
     pub fn load(f: *File, c: *Column, index: u32, pool: *Pool, diag: *Diagnostic) Error!void {
-        const leaf = &f.leaves[index];
-        const what = try std.fmt.allocPrint(f.arena.allocator(), "the column {s}", .{leaf.name});
-        if (leaf.problem) |p| return f.explain(error.Unsupported, what, p, diag);
+        const top = &f.columns[index];
+        const what = try std.fmt.allocPrint(f.arena.allocator(), "the column {s}", .{top.name});
+        if (top.problem) |p| return f.explain(error.Unsupported, what, p, diag);
+        if (top.isFlat()) try f.loadLeaf(c, top.node.first, null, what, pool, diag) else try f.loadNested(c, &top.node, what, pool, diag);
+        c.parquet = null;
+    }
+
+    fn loadLeaf(f: *File, c: *Column, index: u32, levels: ?*Levels, what: []const u8, pool: *Pool, diag: *Diagnostic) Error!void {
         // If the range in the footer is wrong, the values are read again without it.
         for ([_]?[2]i64{ f.rangeOfLeaf(index), null }) |range| {
-            var l: Load = .{ .file = f, .leaf = leaf, .arena = .init(f.gpa), .range = range };
+            var l: Load = .init(f, index, range, levels);
             defer l.deinit();
             l.run(c, index, pool) catch |e| if (e == error.WrongRange) continue else return f.explain(e, what, l.problem, diag);
             break;
         } else unreachable;
-        c.parquet = null;
+    }
+
+    /// Reads the leaves of a list, a struct or a map as columns, and puts them together.
+    fn loadNested(f: *File, c: *Column, node: *const nested.Node, what: []const u8, pool: *Pool, diag: *Diagnostic) Error!void {
+        const gpa = f.gpa;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const infos = f.leaves[node.first..node.end];
+        const indexes = try arena.alloc(u32, infos.len);
+        const levels = try arena.alloc(Levels, infos.len);
+        const pointers = try arena.alloc(*Column, infos.len);
+        for (indexes, node.first..) |*index, i| {
+            index.* = @intCast(i);
+            if (f.entriesOf(index.*) == null) return f.explain(error.Unsupported, what, "a list with 4 billion elements is", diag);
+        }
+        @memset(levels, .{});
+        defer for (levels) |*l| l.free(gpa);
+        var parts: table.Table = .{ .name = "", .columns = try gpa.alloc(Column, infos.len), .rows = 0 };
+        for (parts.columns, infos, indexes, pointers) |*part, leaf, index, *p| {
+            part.* = .{ .name = "", .type = leaf.type, .parquet = .{ .file = f, .leaf = index } };
+            p.* = part;
+        }
+        defer parts.deinit(gpa);
+        try f.loadLeaves(pointers, indexes, levels, pool);
+        const leaves = try arena.alloc(nested.Leaf, infos.len);
+        for (leaves, parts.columns, infos, indexes, levels) |*to, *part, leaf, index, *l| {
+            if (part.parquet != null) try f.loadLeaf(part, index, l, what, pool, diag);
+            to.* = .{ .column = part, .count = f.entriesOf(index).?, .most = leaf.definitions, .repeated = leaf.repetitions > 0, .definitions = l.definitions, .repetitions = l.repetitions };
+        }
+        const own = try moved(arena, node, node.first);
+        nested.assemble(gpa, pool, &own, leaves, f.rows, c) catch |e| return f.explain(e, what, "", diag);
+    }
+
+    /// The same tree, whose first leaf is 0.
+    fn moved(arena: Allocator, node: *const nested.Node, by: u32) Allocator.Error!nested.Node {
+        const children = try arena.alloc(nested.Node, node.children.len);
+        for (children, node.children) |*to, *c| to.* = try moved(arena, c, by);
+        var own = node.*;
+        own.first -= by;
+        own.end -= by;
+        own.children = children;
+        return own;
+    }
+
+    /// How many values and NULLs a leaf has, or null if a column cannot have so many.
+    fn entriesOf(f: *const File, index: u32) ?usize {
+        if (f.leaves[index].repetitions == 0) return f.rows;
+        var count: usize = 0;
+        for (f.groups) |g| count = std.math.add(usize, count, @intCast(g.chunks[index].values)) catch return null;
+        return if (count < std.math.maxInt(u32)) count else null;
     }
 
     /// Reads several columns at once, so that no thread waits at the end of each. Leaves out those
     /// that fail, for `load` to say why.
     pub fn loadMany(f: *File, columns: []const *Column, indexes: []const u32, pool: *Pool) Allocator.Error!void {
+        const leaves = try f.gpa.alloc(u32, indexes.len);
+        defer f.gpa.free(leaves);
+        for (leaves, indexes) |*leaf, index| leaf.* = f.columns[index].node.first;
+        return f.loadLeaves(columns, leaves, null, pool);
+    }
+
+    fn loadLeaves(f: *File, columns: []const *Column, indexes: []const u32, levels: ?[]Levels, pool: *Pool) Allocator.Error!void {
         var arena_state: std.heap.ArenaAllocator = .init(f.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const loads = try arena.alloc(Load, indexes.len);
-        for (loads, indexes) |*l, index| l.* = .{ .file = f, .leaf = &f.leaves[index], .arena = .init(f.gpa), .range = f.rangeOfLeaf(index) };
+        for (loads, indexes, 0..) |*l, index, i| l.* = .init(f, index, f.rangeOfLeaf(index), if (levels) |all| &all[i] else null);
         defer for (loads) |*l| l.deinit();
         for (loads, indexes) |*l, index| {
             l.start(index, pool) catch return error.OutOfMemory;
@@ -389,12 +496,108 @@ pub const File = struct {
 
     /// Between which values the footer says that all integers of a column are.
     fn rangeOfLeaf(f: *const File, index: u32) ?[2]i64 {
+        // How many entries a list has is only certain after its pages are read.
+        if (f.leaves[index].repetitions > 0) return null;
         var range: ?[2]i64 = null;
         for (f.groups) |g| {
             const ends = rangeOfChunk(&f.leaves[index], &g.chunks[index]) orelse return null;
             range = if (range) |r| .{ @min(r[0], ends[0]), @max(r[1], ends[1]) } else ends;
         }
         return if (range != null and range.?[0] <= range.?[1]) range else null;
+    }
+};
+
+/// Makes the columns from the elements of the footer.
+const Tree = struct {
+    file: *const File,
+    arena: Allocator,
+    problem: *[]const u8,
+    at: usize = 1,
+    leaves: std.ArrayList(Leaf) = .empty,
+    /// Why the current column cannot be read.
+    missing: ?[]const u8 = null,
+
+    const max_depth = 100;
+
+    /// Reads one element with all that is in it, and `depth` others are around it. What they mean
+    /// is as in DuckDB, which has fewer rules for old files than the format has.
+    fn node(t: *Tree, definitions: u8, repetitions: u8, before: []const u8, depth: usize) Failure!nested.Node {
+        if (depth == max_depth) {
+            t.problem.* = "a column with more than 100 levels is";
+            return error.Unsupported;
+        }
+        if (t.at >= t.file.elements.len) return error.Damaged;
+        const e = &t.file.elements[t.at];
+        t.at += 1;
+        const repeated = e.repetition == 2;
+        const own = definitions + @intFromBool(repeated or e.repetition == 1);
+        const again = repetitions + @intFromBool(repeated);
+        const path = if (depth == 0) e.name else try std.fmt.allocPrint(t.arena, "{s}, {s}", .{ before, e.name });
+        const inside = if (e.children == 0) try t.leaf(e, own, again, path, depth) else try t.group(e, own, again, path, depth);
+        if (!repeated) return inside;
+        const element = try t.arena.create(nested.Node);
+        element.* = inside;
+        return .{ .type = try listing.listOf(t.arena, inside.type), .kind = .list, .there = definitions, .filled = own, .repeats = again, .first = inside.first, .end = inside.end, .children = element[0..1] };
+    }
+
+    fn leaf(t: *Tree, e: *const Element, definitions: u8, repetitions: u8, path: []const u8, depth: usize) Failure!nested.Node {
+        const index: u32 = @intCast(t.leaves.items.len);
+        var l = e.leaf();
+        l.path = path;
+        l.definitions = definitions;
+        l.repetitions = repetitions;
+        if (l.unsigned and l.physical == .int64 and t.isLarge(index)) {
+            l.type = .huge;
+            l.boxing = .unsigned;
+        }
+        // A list of nothing but NULL.
+        if (depth > 0 and e.logical == 11) l.type = .unknown;
+        t.missing = t.missing orelse l.problem;
+        try t.leaves.append(t.arena, l);
+        return .{ .type = l.type, .kind = .leaf, .there = definitions, .first = index, .end = index + 1 };
+    }
+
+    fn group(t: *Tree, e: *const Element, definitions: u8, repetitions: u8, path: []const u8, depth: usize) Failure!nested.Node {
+        const elements = t.file.elements;
+        if (e.children > elements.len - t.at) return error.Damaged;
+        const children = try t.arena.alloc(nested.Node, e.children);
+        const names = try t.arena.alloc([]const u8, e.children);
+        const from = t.at;
+        for (children, names) |*c, *name| {
+            if (t.at >= elements.len) return error.Damaged;
+            name.* = elements[t.at].name;
+            c.* = try t.node(definitions, repetitions, path, depth + 1);
+        }
+        const repeated = e.repetition == 2;
+        const around_list = e.children == 1 and elements[from].repetition == 2;
+        const is_list = e.logical == 3 or (e.logical == 0 and e.converted == 3);
+        const is_map = e.logical == 2 or (e.logical == 0 and (e.converted == 1 or e.converted == 2));
+        if (is_map and !(repeated and e.children == 2)) {
+            var map = children[0];
+            if (!around_list or map.children[0].kind != .record or map.children[0].children.len != 2) {
+                t.missing = t.missing orelse "a map of this kind is";
+                return map;
+            }
+            const pair = try t.arena.create(nested.Node);
+            pair.* = map.children[0];
+            map.type = try listing.mapOf(t.arena, pair.children[0].type, pair.children[1].type);
+            pair.type = map.type.parts.?.types[0];
+            map.children = pair[0..1];
+            return map;
+        }
+        // What is only there for the list is no struct.
+        if (e.children == 1 and (repeated or (is_list and around_list))) return children[0];
+        const types = try t.arena.alloc(table.Type, children.len);
+        for (types, children) |*to, c| to.* = c.type;
+        return .{ .type = try listing.recordOf(t.arena, names, types), .kind = .record, .there = definitions, .first = children[0].first, .end = children[children.len - 1].end, .children = children };
+    }
+
+    /// Whether the footer says that a column has integers that need all 64 bits.
+    fn isLarge(t: *const Tree, index: u32) bool {
+        for (t.file.groups) |g| {
+            if (index < g.chunks.len and g.chunks[index].max.len == 8 and g.chunks[index].max[7] >= 128) return true;
+        }
+        return false;
     }
 };
 
@@ -417,7 +620,7 @@ const Element = struct {
 
     /// How the column is read.
     fn leaf(e: *const Element) Leaf {
-        var l: Leaf = .{ .name = e.name, .nullable = e.repetition == 1 };
+        var l: Leaf = .{};
         l.physical = std.enums.fromInt(Physical, e.physical) orelse {
             l.problem = "its type is";
             return l;
@@ -437,7 +640,8 @@ const Element = struct {
             9, 10 => 8,
             11...18 => 10,
             19 => 12,
-            20, 21 => 99,
+            20 => 99,
+            21 => 100, // has no new form
             else => 0,
         };
         switch (logical) {
@@ -447,8 +651,11 @@ const Element = struct {
             5 => {
                 const scale = if (e.logical != 0) e.logical_scale else e.scale;
                 const precision = if (e.logical != 0) e.logical_size else e.precision;
-                if (precision < 1 or precision > 18 or scale < 0 or scale > precision) {
-                    l.problem = "DECIMAL above 18 digits is";
+                if (precision < 1 or precision > 38 or scale < 0 or scale > precision) {
+                    l.problem = "DECIMAL above 38 digits is";
+                } else if (precision > 18) {
+                    l.type = .{ .kind = .varchar, .form = .wide, .precision = @intCast(precision), .scale = @intCast(scale) };
+                    l.boxing = .wide;
                 } else l.type = .{ .kind = .decimal, .precision = @intCast(precision), .scale = @intCast(scale) };
                 if (!number and l.physical != .bytes and l.physical != .fixed) l.problem = "a decimal of this kind is";
             },
@@ -498,7 +705,17 @@ const Element = struct {
                 },
                 .float, .double => l.type = .{ .kind = .double, .bits = if (l.physical == .float) 32 else 64 },
                 .bytes => l.type = .{ .kind = .varchar, .form = .blob },
-                .fixed => l.problem = "a BLOB of fixed size is",
+                .fixed => l.type = .{ .kind = .varchar, .form = .blob },
+            },
+            14 => {
+                l.type = .{ .kind = .varchar, .form = .uuid };
+                l.boxing = .uuid;
+                if (l.physical != .fixed or l.width != 16) l.problem = "a UUID of this kind is";
+            },
+            100 => {
+                l.type = .{ .kind = .varchar, .form = .interval };
+                l.boxing = .interval;
+                if (l.physical != .fixed or l.width != 12) l.problem = "an INTERVAL of this kind is";
             },
             else => l.problem = "its type is",
         }
@@ -742,6 +959,7 @@ const PageHead = struct {
     values: usize = 0,
     encoding: i64 = -1,
     level_encoding: i64 = 3,
+    repetition_encoding: i64 = 3,
     /// Of pages of version 2: the bytes of levels, which are never compressed.
     repetition: usize = 0,
     levels: usize = 0,
@@ -764,6 +982,8 @@ const PageHead = struct {
                         h.encoding = try t.integer(y);
                     } else if (x.id == 5 and y.id == 3) {
                         h.level_encoding = try t.integer(y);
+                    } else if (x.id == 5 and y.id == 4) {
+                        h.repetition_encoding = try t.integer(y);
                     } else if (x.id == 8 and y.id == 5) {
                         h.levels = @intCast(try t.size(y));
                     } else if (x.id == 8 and y.id == 6) {
@@ -785,6 +1005,7 @@ const Map = union(enum) { first: usize, codes: []const i64 };
 
 const Part = struct {
     chunk: *const Chunk,
+    /// Or entries, if it is in a list.
     rows: usize,
     first_row: usize,
     codec: codec.Codec = .none,
@@ -816,6 +1037,8 @@ const Page = struct {
     /// How many rows are not NULL.
     count: usize = 0,
     valid: ?[]u64 = null,
+    /// Only there if `valid` does not say all.
+    levels: Levels = .{},
     min: i64 = std.math.maxInt(i64),
     max: i64 = std.math.minInt(i64),
     /// Strings that did not come from the dictionary.
@@ -840,6 +1063,13 @@ const Load = struct {
     min: i64 = 0,
     /// If set, `merged` is there from the start, for values in this range.
     range: ?[2]i64,
+    /// Or entries, if it is in a list.
+    rows: usize,
+    levels: ?*Levels,
+
+    fn init(f: *File, index: u32, range: ?[2]i64, levels: ?*Levels) Load {
+        return .{ .file = f, .leaf = &f.leaves[index], .arena = .init(f.gpa), .range = range, .rows = f.entriesOf(index).?, .levels = levels };
+    }
 
     fn deinit(l: *Load) void {
         const gpa = l.file.gpa;
@@ -852,6 +1082,7 @@ const Load = struct {
             for (p.pages.items) |*page| {
                 page.values.free(gpa);
                 if (page.valid) |v| gpa.free(v);
+                page.levels.free(gpa);
                 gpa.free(page.texts);
                 gpa.free(page.text);
             }
@@ -888,14 +1119,14 @@ const Load = struct {
         const parts = try arena.alloc(Part, l.file.groups.len);
         var row: usize = 0;
         for (parts, l.file.groups) |*p, g| {
-            p.* = .{ .chunk = &g.chunks[index], .rows = g.rows, .first_row = row };
-            row += g.rows;
+            p.* = .{ .chunk = &g.chunks[index], .rows = if (l.leaf.repetitions > 0) @intCast(g.chunks[index].values) else g.rows, .first_row = row };
+            row += p.rows;
         }
         l.parts = parts;
         const workers = try arena.alloc(Worker, pool.size());
         for (workers) |*w| w.* = .{ .load = l, .gpa = gpa };
         l.workers = workers;
-        if (l.range) |r| l.merged = try .alloc(gpa, l.file.rows, r[0], r[1]);
+        if (l.range) |r| l.merged = try .alloc(gpa, l.rows, r[0], r[1]);
         // With enough of them, a thread does one chunk after the other, and uses its memory again.
         l.whole = parts.len >= 2 * workers.len;
     }
@@ -932,7 +1163,7 @@ const Load = struct {
                 buffers += 2 + p.pages.items.len;
             }
             for (l.pages) |p| count += p.texts.len;
-            if (count > 1 << 13 and count > l.file.rows / 2) {
+            if (count > 1 << 13 and count > l.rows / 2) {
                 const all = try gpa.alloc([]const u8, count);
                 texts = all;
                 try heap.pieces.ensureTotalCapacity(gpa, buffers);
@@ -958,12 +1189,17 @@ const Load = struct {
                 max = 0;
             }
         }
-        if (l.range == null) l.merged = try .alloc(gpa, l.file.rows, min, max);
+        if (l.range == null) l.merged = try .alloc(gpa, l.rows, min, max);
         l.min = min;
+        if (l.levels) |levels| if (l.leaf.isDeep()) {
+            levels.free(gpa);
+            levels.definitions = try gpa.alloc(u8, l.rows);
+            if (l.leaf.repetitions > 0) levels.repetitions = try gpa.alloc(u8, l.rows);
+        };
         var valid: ?[]u64 = null;
         for (l.pages) |p| if (p.valid) |bits| {
             if (valid == null) {
-                valid = try gpa.alloc(u64, table.bitWords(l.file.rows));
+                valid = try gpa.alloc(u64, table.bitWords(l.rows));
                 @memset(valid.?, std.math.maxInt(u64));
             }
             table.clearBits(valid.?, p.first_row, p.head.values, bits);
@@ -1021,7 +1257,10 @@ const Worker = struct {
 
     fn deinit(w: *Worker) void {
         const m = &w.memory;
-        if (m.decoder) |d| w.gpa.destroy(d);
+        if (m.decoder) |d| {
+            d.deinit(w.gpa);
+            w.gpa.destroy(d);
+        }
         m.raw.deinit(w.gpa);
         m.buffer.deinit(w.gpa);
         m.wide.deinit(w.gpa);
@@ -1065,7 +1304,9 @@ const Worker = struct {
     fn unpack(w: *Worker, with: codec.Codec, in: []const u8, out: []u8) Failure!void {
         if (w.memory.decoder == null) {
             w.memory.decoder = try w.gpa.create(codec.Decoder);
+            w.memory.decoder.?.brotli = null;
         }
+        try w.memory.decoder.?.prepare(w.gpa, with);
         try w.memory.decoder.?.decompress(with, in, out);
     }
 
@@ -1082,7 +1323,7 @@ const Worker = struct {
             2 => .gzip,
             6 => .zstd,
             7 => .lz4,
-            4 => return w.unsupported("compression with Brotli is"),
+            4 => .brotli,
             5 => return w.unsupported("the old LZ4 compression is"),
             else => return w.unsupported("its compression is"),
         };
@@ -1119,12 +1360,17 @@ const Worker = struct {
                         try w.unpack(p.codec, body, p.text);
                         data = p.text;
                     }
-                    const least = if (leaf.physical == .fixed) leaf.width else 4; // booleans have no dictionary
-                    if (leaf.physical == .boolean or head.values > data.len / least) return error.Damaged;
+                    // Booleans have no dictionary.
+                    if (leaf.physical == .boolean or head.values > data.len / leaf.size()) return error.Damaged;
                     if (leaf.type.kind == .varchar) {
                         p.texts = try w.gpa.alloc([]const u8, head.values);
-                        try plainTexts(data, p.texts);
-                        if (w.load.leaf.type.isText()) try checkTexts(data, p.texts);
+                        try plainBytes(leaf, data, p.texts);
+                        if (leaf.type.isText()) try checkTexts(data, p.texts);
+                        if (leaf.boxing != .none) {
+                            const text = try w.boxAll(p.texts);
+                            w.gpa.free(p.text);
+                            p.text = text;
+                        }
                     } else {
                         p.numbers = try w.gpa.alloc(i64, head.values);
                         try plainNumbers(leaf, data, p.numbers);
@@ -1150,11 +1396,13 @@ const Worker = struct {
         const head = &page.head;
         const n = head.values;
         var levels: []const u8 = &.{};
+        var repetitions: []const u8 = &.{};
         var body = page.body;
         var size = head.unpacked;
         if (head.type == 3) {
             const skip = std.math.add(usize, head.levels, head.repetition) catch return error.Damaged;
             if (skip > body.len or skip > size) return error.Damaged;
+            repetitions = body[0..head.repetition];
             levels = body[head.repetition..skip];
             body = body[skip..];
             size -= skip;
@@ -1173,19 +1421,19 @@ const Worker = struct {
             page.text = try w.gpa.dupe(u8, body);
             data = page.text;
         }
-        if (head.type == 0 and leaf.nullable) {
+        if (head.type == 0 and leaf.repetitions > 0) {
+            if (head.repetition_encoding != 3) return w.unsupported("the encoding of its lists is");
+            repetitions = try levelsOf(&data);
+        }
+        if (head.type == 0 and leaf.definitions > 0) {
             if (head.level_encoding != 3) return w.unsupported("the encoding of its NULLs is");
-            if (data.len < 4) return error.Damaged;
-            const length = std.mem.readInt(u32, data[0..4], .little);
-            if (length > data.len - 4) return error.Damaged;
-            levels = data[4..][0..length];
-            data = data[4 + length ..];
+            levels = try levelsOf(&data);
         }
         page.count = n;
-        if (leaf.nullable) {
+        if (leaf.definitions > 0) {
             const bits = try w.gpa.alloc(u64, table.bitWords(n));
             page.valid = bits;
-            page.count = try readLevels(levels, n, bits);
+            page.count = if (leaf.isDeep()) try w.readDeep(page, levels, repetitions, bits) else try readLevels(levels, n, bits);
             if (page.count == n) {
                 w.gpa.free(bits);
                 page.valid = null;
@@ -1211,6 +1459,26 @@ const Worker = struct {
         }
         page.values = try .alloc(w.gpa, n, min, max);
         page.values.copyFrom(0, .{ .w64 = wide });
+    }
+
+    /// The levels of a page that is a part of something nested. Returns how many values it has.
+    fn readDeep(w: *Worker, page: *Page, definitions: []const u8, repetitions: []const u8, bits: []u64) Failure!usize {
+        const leaf = w.load.leaf;
+        const n = page.head.values;
+        const codes = try sized(w.gpa, u32, &w.memory.codes, n);
+        page.levels.definitions = try w.gpa.alloc(u8, n);
+        try smallNumbers(definitions, leaf.definitions, codes, page.levels.definitions);
+        if (leaf.repetitions > 0) {
+            page.levels.repetitions = try w.gpa.alloc(u8, n);
+            try smallNumbers(repetitions, leaf.repetitions, codes, page.levels.repetitions);
+        }
+        @memset(bits, 0);
+        var count: usize = 0;
+        for (page.levels.definitions, 0..) |d, i| if (d == leaf.definitions) {
+            table.setBit(bits, i);
+            count += 1;
+        };
+        return count;
     }
 
     /// Integers without a NULL that only have to be copied. False if they are something else.
@@ -1347,11 +1615,8 @@ const Worker = struct {
                     else => return error.Damaged,
                 };
                 if (data.len / width != out.len or data.len % width != 0) return error.Damaged;
-                const joined = try w.gpa.alloc(u8, data.len);
+                const joined = try w.join(data, width);
                 defer w.gpa.free(joined);
-                for (0..width) |b| for (data[b * out.len ..][0..out.len], 0..) |x, i| {
-                    joined[i * width + b] = x;
-                };
                 try plainNumbers(leaf, joined, out);
             },
             .delta_length, .delta_bytes, .bit_packed => return w.unsupported("its encoding is"),
@@ -1359,23 +1624,80 @@ const Worker = struct {
         try w.settle(out);
     }
 
+    /// Puts values together whose first bytes come first, then all second ones, and so on.
+    fn join(w: *Worker, data: []const u8, width: usize) Allocator.Error![]u8 {
+        const count = data.len / width;
+        const joined = try w.gpa.alloc(u8, data.len);
+        for (0..width) |b| for (data[b * count ..][0..count], 0..) |x, i| {
+            joined[i * width + b] = x;
+        };
+        return joined;
+    }
+
     /// The strings of a page without a dictionary, for the rows that are not NULL.
     fn readTexts(w: *Worker, page: *Page, data: []const u8) Failure!void {
+        const leaf = w.load.leaf;
         page.texts = try w.gpa.alloc([]const u8, page.count);
-        var where = data;
+        // What takes the place of the text of the page.
+        var new: ?[]u8 = null;
+        errdefer if (new) |x| w.gpa.free(x);
         switch (std.enums.fromInt(Encoding, page.head.encoding) orelse return w.unsupported("its encoding is")) {
-            .plain => try plainTexts(data, page.texts),
-            .delta_length => try lengthTexts(data, try sized(w.gpa, i64, &w.memory.wide, page.count), page.texts),
-            .delta_bytes => {
-                const text = try w.prefixTexts(data, try sized(w.gpa, i64, &w.memory.wide, page.count), page.texts);
-                w.gpa.free(page.text);
-                page.text = text;
-                where = text;
+            .plain => try plainBytes(leaf, data, page.texts),
+            .delta_length => {
+                if (leaf.physical != .bytes) return error.Damaged;
+                try lengthTexts(data, try sized(w.gpa, i64, &w.memory.wide, page.count), page.texts);
             },
-            .split, .delta, .rle, .bit_packed => return w.unsupported("its encoding is"),
+            .delta_bytes => {
+                if (leaf.physical != .bytes and leaf.physical != .fixed) return error.Damaged;
+                new = try w.prefixTexts(data, try sized(w.gpa, i64, &w.memory.wide, page.count), page.texts);
+                if (leaf.physical == .fixed) for (page.texts) |text| if (text.len != leaf.width) return error.Damaged;
+            },
+            .split => {
+                const width = leaf.size();
+                if (leaf.physical == .bytes or data.len % width != 0 or data.len / width != page.count) return error.Damaged;
+                new = try w.join(data, width);
+                try plainBytes(leaf, new.?, page.texts);
+            },
+            .delta => {
+                if (leaf.physical != .int64) return error.Damaged;
+                const numbers = try sized(w.gpa, i64, &w.memory.wide, page.count);
+                _ = try deltas(data, numbers);
+                new = try w.gpa.alloc(u8, 8 * numbers.len);
+                for (numbers, 0..) |v, i| std.mem.writeInt(i64, new.?[8 * i ..][0..8], v, .little);
+                try plainBytes(leaf, new.?, page.texts);
+            },
+            .rle, .bit_packed => return w.unsupported("its encoding is"),
             .plain_dictionary, .dictionary => unreachable, // see readCodes
         }
-        if (w.load.leaf.type.isText()) try checkTexts(where, page.texts);
+        if (leaf.type.isText()) try checkTexts(new orelse data, page.texts);
+        if (leaf.boxing != .none) {
+            const all = try w.boxAll(page.texts);
+            if (new) |x| w.gpa.free(x);
+            new = all;
+        }
+        const text = new orelse return;
+        w.gpa.free(page.text);
+        page.text = text;
+    }
+
+    /// Gives all values their other form, which needs memory of its own.
+    fn boxAll(w: *Worker, texts: [][]const u8) Failure![]u8 {
+        const leaf = w.load.leaf;
+        const size: usize = switch (leaf.boxing) {
+            .none => unreachable,
+            .uuid => 36,
+            .interval => 32,
+            .wide, .unsigned => 16,
+        };
+        const all = try w.gpa.alloc(u8, texts.len * size);
+        errdefer w.gpa.free(all);
+        for (texts, 0..) |*text, i| {
+            var out: [boxing_size]u8 = undefined;
+            const to = all[i * size ..][0..size];
+            @memcpy(to, try box(leaf, text.*, &out));
+            text.* = to;
+        }
+        return all;
     }
 
     /// Changes units, and checks that all values are in the range of the type.
@@ -1442,6 +1764,10 @@ const Worker = struct {
             if (i >= l.pages.len) return;
             const p = l.pages[i];
             const n = p.head.values;
+            if (l.levels) |levels| {
+                if (p.levels.definitions.len > 0) @memcpy(levels.definitions[p.first_row..][0..n], p.levels.definitions);
+                if (p.levels.repetitions.len > 0) @memcpy(levels.repetitions[p.first_row..][0..n], p.levels.repetitions);
+            }
             switch (l.merged) {
                 inline else => |all| {
                     const out = all[p.first_row..][0..n];
@@ -1569,6 +1895,81 @@ fn bigEndian(bytes: []const u8) error{Damaged}!i64 {
         }
     }
     return v;
+}
+
+const boxing_size = 36;
+
+/// One value as `boxed.zig` has it.
+fn box(leaf: *const Leaf, bytes: []const u8, out: *[boxing_size]u8) error{Damaged}![]const u8 {
+    switch (leaf.boxing) {
+        .none => return bytes,
+        .uuid => {
+            if (bytes.len != 16) return error.Damaged;
+            var at: usize = 0;
+            for (bytes, 0..) |b, i| {
+                if (i == 4 or i == 6 or i == 8 or i == 10) {
+                    out[at] = '-';
+                    at += 1;
+                }
+                out[at..][0..2].* = std.fmt.hex(b);
+                at += 2;
+            }
+            return out;
+        },
+        .interval => {
+            if (bytes.len != 12) return error.Damaged;
+            out[0..32].* = boxed.putInterval(.{
+                .months = std.math.cast(i32, std.mem.readInt(u32, bytes[0..4], .little)) orelse return error.Damaged,
+                .days = std.math.cast(i32, std.mem.readInt(u32, bytes[4..8], .little)) orelse return error.Damaged,
+                .micros = @as(i64, std.mem.readInt(u32, bytes[8..12], .little)) * 1000,
+            });
+            return out[0..32];
+        },
+        .unsigned => {
+            if (bytes.len != 8) return error.Damaged;
+            out[0..16].* = boxed.putWide(std.mem.readInt(u64, bytes[0..8], .little));
+            return out[0..16];
+        },
+        .wide => {
+            var v: i128 = if (bytes.len > 0 and bytes[0] >= 128) -1 else 0;
+            switch (leaf.physical) {
+                .int32 => v = if (bytes.len == 4) std.mem.readInt(i32, bytes[0..4], .little) else return error.Damaged,
+                .int64 => v = if (bytes.len == 8) std.mem.readInt(i64, bytes[0..8], .little) else return error.Damaged,
+                // Its first byte is the highest.
+                else => for (bytes) |b| {
+                    v = (std.math.mul(i128, v, 256) catch return error.Damaged) | b;
+                },
+            }
+            if (!boxed.fitsWide(v, leaf.type)) return error.Damaged;
+            out[0..16].* = boxed.putWide(v);
+            return out[0..16];
+        },
+    }
+}
+
+/// Takes the levels from the start of a page, where their length is in front.
+fn levelsOf(data: *[]const u8) error{Damaged}![]const u8 {
+    const all = data.*;
+    if (all.len < 4) return error.Damaged;
+    const length = std.mem.readInt(u32, all[0..4], .little);
+    if (length > all.len - 4) return error.Damaged;
+    data.* = all[4 + length ..];
+    return all[4..][0..length];
+}
+
+/// Levels, none of which is above `most`.
+fn smallNumbers(data: []const u8, most: u8, codes: []u32, out: []u8) error{Damaged}!void {
+    try hybrid(data, @intCast(8 - @clz(most)), codes);
+    if (largest(codes) > most) return error.Damaged;
+    for (out, codes) |*o, code| o.* = @intCast(code);
+}
+
+/// Values of one size, or texts with their length in front.
+fn plainBytes(leaf: *const Leaf, data: []const u8, out: [][]const u8) error{Damaged}!void {
+    if (leaf.physical == .bytes) return plainTexts(data, out);
+    const width = leaf.size();
+    if (data.len / width < out.len) return error.Damaged;
+    for (out, 0..) |*o, i| o.* = data[i * width ..][0..width];
 }
 
 fn plainTexts(data: []const u8, out: [][]const u8) error{Damaged}!void {
@@ -1820,6 +2221,9 @@ fn readLevels(data: []const u8, n: usize, bits: []u64) error{Damaged}!usize {
 const testing = std.testing;
 const fixtures = [_][]const u8{ @embedFile("testdata/zstd.parquet"), @embedFile("testdata/snappy.parquet"), @embedFile("testdata/gzip.parquet"), @embedFile("testdata/lz4.parquet"), @embedFile("testdata/none.parquet") };
 
+/// Nested columns, Brotli, and pages of version 2.
+const nested_fixture = @embedFile("testdata/nested.parquet");
+
 /// Reads all columns of a file, and gives back a hash of their values.
 fn readAll(gpa: Allocator, data: []const u8, threads: usize, together: bool, diag: *Diagnostic) Error!u64 {
     const pool = try Pool.create(gpa, testing.io, threads);
@@ -1871,10 +2275,16 @@ test "every codec and encoding gives the same values" {
     };
 }
 
+test "nested columns give the same values on any number of threads" {
+    var diag: Diagnostic = .{};
+    const first = try readAll(testing.allocator, nested_fixture, 1, false, &diag);
+    try testing.expectEqual(first, try readAll(testing.allocator, nested_fixture, 3, true, &diag));
+}
+
 test "damaged Parquet files do not crash" {
     var random: std.Random.DefaultPrng = .init(5);
     const r = random.random();
-    for (fixtures) |data| {
+    for (fixtures ++ .{ nested_fixture, nested_fixture }) |data| {
         const copy = try testing.allocator.dupe(u8, data);
         defer testing.allocator.free(copy);
         for (0..300) |round| {
@@ -1901,5 +2311,5 @@ test "running out of memory while reading a Parquet file leaks nothing" {
             _ = try readAll(gpa, data, 1, together, &diag);
         }
     };
-    for (fixtures[0..2]) |data| for ([_]bool{ false, true }) |together| try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{ data, together });
+    for ([_][]const u8{ fixtures[0], fixtures[1], nested_fixture }) |data| for ([_]bool{ false, true }) |together| try testing.checkAllAllocationFailures(testing.allocator, Case.once, .{ data, together });
 }

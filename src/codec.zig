@@ -1,7 +1,8 @@
-//! Decompression of Snappy, LZ4, zstd and gzip, from one slice to another of known size.
+//! Decompression of Snappy, LZ4, zstd, gzip and Brotli, from one slice to another of known size.
 //!
 //! Nothing here trusts its input: every length and distance is checked before it is used.
 const std = @import("std");
+const brotli = @import("brotli.zig");
 const tables = std.compress.zstd;
 
 pub const Error = error{Damaged};
@@ -13,6 +14,7 @@ pub const Codec = enum {
     zstd,
     /// LZ4 in blocks, with a head.
     lz4_frame,
+    brotli,
 
     /// Whether `packed_` bytes can become so many. To ask before there is memory for them.
     pub fn canGive(c: Codec, packed_: usize, size: usize) bool {
@@ -22,6 +24,7 @@ pub const Codec = enum {
             .lz4, .lz4_frame => 256,
             .gzip => 1100,
             .zstd => 1 << 17,
+            .brotli => 1 << 22,
         };
         return size / most <= packed_;
     }
@@ -31,6 +34,20 @@ pub const Codec = enum {
 pub const Decoder = struct {
     zstd: Zstd = .{},
     inflate: Inflate = .{},
+    /// Much larger than the others, so it is only there after `prepare`.
+    brotli: ?*brotli.Decoder = null,
+
+    /// To call before the first `decompress` with a codec. `deinit` frees what it needs.
+    pub fn prepare(d: *Decoder, gpa: std.mem.Allocator, codec: Codec) std.mem.Allocator.Error!void {
+        if (codec != .brotli or d.brotli != null) return;
+        d.brotli = try gpa.create(brotli.Decoder);
+        d.brotli.?.words_ready = false;
+    }
+
+    pub fn deinit(d: *Decoder, gpa: std.mem.Allocator) void {
+        if (d.brotli) |b| gpa.destroy(b);
+        d.brotli = null;
+    }
 
     /// Fills all of `out`, or fails.
     pub fn decompress(d: *Decoder, codec: Codec, in: []const u8, out: []u8) Error!void {
@@ -44,6 +61,7 @@ pub const Decoder = struct {
             .lz4_frame => try lz4Frame(in, out),
             .zstd => try d.zstd.decompress(in, out),
             .gzip => try d.inflate.gzip(in, out),
+            .brotli => try d.brotli.?.decompress(in, out),
         }
     }
 };
@@ -62,7 +80,7 @@ inline fn copy(out: []u8, at: usize, in: []const u8, from: usize, n: usize) void
 }
 
 /// Repeats `n` bytes from `distance` before. The caller has checked both.
-inline fn repeat(out: []u8, at: usize, distance: usize, n: usize) void {
+pub inline fn repeat(out: []u8, at: usize, distance: usize, n: usize) void {
     if (n + 16 <= out.len - at) {
         var i: usize = 0;
         if (distance >= 16) {
@@ -483,7 +501,7 @@ const Backward = struct {
     }
 };
 
-const Zstd = struct {
+pub const Zstd = struct {
     literals: [max_block + 32]u8 = undefined,
     huffman: [1 << 11]Symbol = undefined,
     /// 0 while there is no tree.
@@ -496,7 +514,7 @@ const Zstd = struct {
     const max_block = 1 << 17;
     const Symbol = struct { value: u8, bits: u8 };
 
-    fn decompress(z: *Zstd, in: []const u8, out: []u8) Error!void {
+    pub fn decompress(z: *Zstd, in: []const u8, out: []u8) Error!void {
         var i: usize = 0;
         var at: usize = 0;
         while (i < in.len) {
@@ -935,4 +953,8 @@ test repeat {
         for (0..n) |i| b[at + i] = b[at + i - distance];
         try std.testing.expectEqualSlices(u8, b[0 .. at + n], a[0 .. at + n]);
     }
+}
+
+test {
+    _ = brotli;
 }
