@@ -48,7 +48,7 @@ def split(text):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--only", default="061-270")
+    p.add_argument("--only", default="061-374")
     p.add_argument("--wrong", action="store_true", help="show every line that is not equal")
     p.add_argument("--oracle", action="store_true", help="show the lines that DuckDB itself refuses")
     p.add_argument("--record", action="store_true")
@@ -69,7 +69,7 @@ def main():
                 (base / f"{who}{wave}-{i}").mkdir()
             place = lambda who, s: s.replace("{dir}", str(base / f"{who}{wave}-{i}")).replace("{bin}", a.binary)
             if kind == "$":
-                out = subprocess.run(["sh", "-c", place("o", line)], capture_output=True, text=True, timeout=60)
+                out = subprocess.run(["sh", "-c", place("o", line)], capture_output=True, text=True, errors="replace", timeout=60)
                 got = out.stdout.strip()
                 same = got.replace("\n", "|") == expected or got.replace("\n", "") == expected
                 return wave, "equal" if same else "wrong", line, repr(got[:200]) + out.stderr[:200]
@@ -93,7 +93,7 @@ def main():
             *before, query = split(place("o", line))
             # What the statements before print is not of interest.
             script = load + ";".join(before) + "; SELECT 'the last one' AS mark;" + query
-            out = subprocess.run([a.binary, "--threads", "2", "-c", script], capture_output=True, text=True, timeout=60)
+            out = subprocess.run([a.binary, "--threads", "2", "-c", script], capture_output=True, text=True, errors="replace", timeout=60)
             if out.returncode:
                 crash = out.returncode != 1 or "panic" in out.stderr
                 return wave, "crashed" if crash else "refused", line, " | ".join(x.strip()[:140] for x in out.stderr.splitlines() if not crash or "panic" in x or "src/" in x)[:700]

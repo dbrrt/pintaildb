@@ -1,12 +1,12 @@
 ---
 title: Next waves
-description: The next 60 waves, from the SQL that Limits still names to a gate on a quiet machine.
+description: Waves 211 to 374, from the SQL that Limits still names to what a probe of DuckDB's functions found.
 icon: list-todo
 ---
 
 Wave 210 is the gate of the last 150: every suite on a quiet machine, and the results in the README. The correctness suites passed on 2026-12-27. That gate stays open until the machine is quiet.
 
-The engine stays pure Zig. DuckDB is the reference for results. A wave is done when its exit check passes. Waves that change execution also rerun the benchmark. `test/waves.sql` has the SQL checks from 211 to 265.
+The engine stays pure Zig. DuckDB is the reference for results. A wave is done when its exit check passes. Waves that change execution also rerun the benchmark. `test/waves.sql` has the SQL checks from 211 to 265, and from 271 to 374.
 
 ## Queries
 
@@ -91,5 +91,152 @@ The engine stays pure Zig. DuckDB is the reference for results. A wave is done w
 268. Database file: one of 50 small commits. Exit: below DuckDB.
 269. Queries whose columns do not fit in memory. Exit: a scan and a group of such a table finish, with the same result as when they fit.
 270. A gate. Exit: all suites on a quiet machine, and the results in the README.
+
+## What a probe of DuckDB found
+
+Waves 271 to 374 come from about 270 statements that were run on both engines on 2026-12-28. Each is one that DuckDB answers and scaupdb refused or answered wrongly. The exit check of each is its queries in `test/waves.sql`.
+
+### Correlated subqueries
+
+271. A correlated value with another comparison than =.
+272. A correlated value with ORDER BY, LIMIT and OFFSET.
+273. A correlated EXISTS with HAVING.
+274. A name from outside, two queries deep.
+275. ARRAY(SELECT ...).
+276. A correlated subquery inside of an aggregate.
+277. A correlated subquery in ORDER BY.
+278. A subquery that gives a list, a struct or a map.
+279. LEFT JOIN LATERAL.
+280. LATERAL with an aggregate.
+281. range and unnest that read the table before them.
+
+### SELECT
+
+282. LIMIT and OFFSET that are computed.
+283. A sample of a number of rows.
+284. repeat and glob in FROM.
+285. WITH ORDINALITY of generate_series.
+286. The fields of a struct with .*.
+287. Functions behind a point.
+288. IS UNKNOWN, and IS TRUE of a comparison.
+289. Rows in the order of their values.
+290. COLLATE NOCASE.
+291. TRY.
+292. query and query_table.
+293. USING KEY of a recursive query.
+
+### Window functions
+
+294. A window that builds on a named one.
+295. lag and lead by a distance of each row.
+296. Frames whose size is another one for each row.
+297. RANGE by months.
+298. ORDER BY in the arguments of row_number, rank and lag.
+
+### Lists and maps
+
+299. list_reduce.
+300. Lambdas with the position of the element.
+301. Lambdas inside of lambdas, and columns in them.
+302. List comprehensions with IF.
+303. Distances between lists.
+304. list_resize.
+305. list_where and list_select.
+306. list_grade_up.
+307. && , @> and <@.
+308. list_intersect.
+309. More aggregates of a list.
+310. array_push_front, array_pop_back and array_pop_front.
+311. repeat of a list.
+312. generate_subscripts.
+313. map_from_entries and map_concat.
+314. element_at and map_extract give a list.
+315. struct_insert, struct_update, and names for arguments.
+316. struct_concat and struct_keys.
+317. len of a text beside a list.
+
+### Functions of text
+
+318. format.
+319. printf.
+320. bar.
+321. from_binary, and unbin.
+322. format_bytes.
+323. nfc_normalize and the like.
+324. parse_path.
+325. regexp_extract with names.
+326. overlay.
+
+### Functions of numbers, and facts
+
+327. trunc to some digits.
+328. typeof.
+329. alias, constant_or_null and error.
+330. current_schema and current_database.
+331. Versions of UUID.
+332. hash.
+333. Functions of ENUM.
+
+### Functions of time
+
+334. Several parts of a date at once.
+335. date_trunc to ISO years.
+336. to_timestamp.
+337. All letters of strftime.
+338. strptime with several formats.
+339. Parts of a second in to_seconds.
+340. INTERVAL with a fraction.
+341. time_bucket with an offset or an origin.
+342. infinity.
+343. TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS.
+
+### Types
+
+344. UHUGEINT.
+345. BIGNUM.
+346. BIT.
+347. UNION.
+348. JSON as a type, with -> and ->>.
+349. Functions of arrays.
+
+### JSON
+
+350. to_json.
+351. json_object and json_array.
+352. json_keys, json_structure and json_exists.
+353. json_contains and json_merge_patch.
+354. json_group_array and json_group_object.
+355. Several paths at once.
+356. from_json.
+357. json_each.
+358. json_tree.
+
+### Aggregates
+
+359. The n best values.
+360. Approximate aggregates.
+361. Several quantiles, and WITHIN GROUP.
+362. histogram.
+363. weighted_avg.
+
+### Changing data
+
+364. WITH before INSERT, UPDATE and DELETE.
+365. Generated columns.
+366. CREATE INDEX.
+367. UPDATE SET of several columns at once.
+368. ALTER TABLE ADD PRIMARY KEY.
+
+### Definitions
+
+369. Macros with several numbers of arguments.
+370. MINVALUE, MAXVALUE and CYCLE of a sequence.
+371. USE of a schema, and temp.
+372. COMMENT ON, CHECKPOINT, VACUUM, ANALYZE and CALL.
+373. duckdb_columns, duckdb_types, duckdb_functions and duckdb_settings.
+
+### Files
+
+374. Facts about files: read_blob, sniff_csv, file_row_number and KV_METADATA.
 
 The published tables keep every query that scaupdb loses. A wave that ships a measurement wins it, or names the later wave that will.

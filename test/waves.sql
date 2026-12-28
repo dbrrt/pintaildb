@@ -1,4 +1,4 @@
--- The waves from 061 to 270. Each SQL wave has the statements that must give the same as in DuckDB.
+-- The waves from 061 to 374. Each SQL wave has the statements that must give the same as in DuckDB.
 -- test/waves.py runs them. A line is one test, and its last statement gives the result.
 -- "=" before a line: the exact output of scaupdb is on the next line, because DuckDB has no such thing.
 -- setup
@@ -552,3 +552,242 @@ COPY (SELECT 1 AS a, 2 AS n) TO '{dir}/p' (FORMAT csv, PARTITION_BY (a)); COPY (
 -- 268 Database file: one of 50 small commits. Exit: below DuckDB
 -- 269 Queries whose columns do not fit in memory. Exit: a scan and a group of such a table finish, with the same result as when they fit
 -- 270 A gate. Exit: all suites on a quiet machine, and the results in the README
+-- # Correlated subqueries
+-- 271 A correlated value with another comparison than =
+SELECT x, (SELECT sum(y) FROM range(5) r(y) WHERE y > t.x) FROM range(3) t(x) ORDER BY x
+SELECT id FROM e WHERE n > (SELECT avg(n) FROM e e2 WHERE e2.id <> e.id) ORDER BY id
+SELECT (SELECT count(*) FROM e e2 WHERE e2.id < e.id AND e2.n > e.n) FROM e ORDER BY id
+-- 272 A correlated value with ORDER BY, LIMIT and OFFSET
+SELECT x, (SELECT y FROM range(5) r(y) WHERE y > t.x ORDER BY y DESC LIMIT 1 OFFSET 1) FROM range(3) t(x) ORDER BY x
+-- 273 A correlated EXISTS with HAVING
+SELECT x FROM range(5) t(x) WHERE EXISTS (SELECT count(*) FROM range(3) r(y) WHERE y = t.x HAVING count(*) > 0) ORDER BY x
+-- 274 A name from outside, two queries deep
+SELECT x, (SELECT count(*) FROM (SELECT y FROM range(5) r(y) WHERE y > t.x) q) FROM range(3) t(x) ORDER BY x
+-- 275 ARRAY(SELECT ...)
+SELECT ARRAY(SELECT y FROM range(3) r(y) ORDER BY y DESC)
+SELECT x, ARRAY(SELECT y FROM range(3) r(y) WHERE y >= t.x ORDER BY y) FROM range(3) t(x) ORDER BY x
+-- 276 A correlated subquery inside of an aggregate
+SELECT sum((SELECT max(y) FROM range(3) r(y) WHERE y <= t.x)) FROM range(5) t(x)
+-- 277 A correlated subquery in ORDER BY
+SELECT x FROM range(5) t(x) ORDER BY (SELECT -t.x)
+-- 278 A subquery that gives a list, a struct or a map
+SELECT (SELECT {'a': x} FROM range(1) t(x))
+SELECT (SELECT [x, 2] FROM range(1) t(x)), (SELECT MAP {x: 'b'} FROM range(1) t(x))
+-- 279 LEFT JOIN LATERAL
+SELECT * FROM range(3) t(x) LEFT JOIN LATERAL (SELECT t.x + 1 AS b WHERE t.x > 1) u ON true ORDER BY x
+-- 280 LATERAL with an aggregate
+SELECT * FROM range(3) t(x), LATERAL (SELECT max(y) AS m FROM range(5) r(y) WHERE y < t.x) u ORDER BY x
+-- 281 range and unnest that read the table before them
+SELECT * FROM range(4) t(x), range(t.x) r(y) ORDER BY ALL
+SELECT * FROM (VALUES (1, [1, 2]), (2, [3])) t(x, l), unnest(t.l) u(y) ORDER BY ALL
+-- # SELECT
+-- 282 LIMIT and OFFSET that are computed
+SELECT * FROM range(5) t(x) ORDER BY x LIMIT (SELECT 2) OFFSET 1 + 1
+-- 283 A sample of a number of rows
+SELECT count(*) FROM range(100) USING SAMPLE reservoir(10 ROWS)
+SELECT count(*) FROM (SELECT * FROM range(5) USING SAMPLE 10 ROWS)
+-- 284 repeat and glob in FROM
+SELECT * FROM repeat(1, 3)
+SELECT * FROM glob('/nonexistent/*')
+-- 285 WITH ORDINALITY of generate_series
+SELECT * FROM generate_series(5, 7) WITH ORDINALITY
+-- 286 The fields of a struct with .*
+SELECT s.* FROM (SELECT {'a': 1, 'b': 2} AS s)
+-- 287 Functions behind a point
+SELECT 'a'.upper(), [3, 1].list_sort(), 'abc'.substring(1, 2).upper()
+-- 288 IS UNKNOWN, and IS TRUE of a comparison
+SELECT NULL IS NOT UNKNOWN, NULL IS UNKNOWN, 1 = 1 IS TRUE, NULL IS NOT TRUE, NULL IS FALSE
+-- 289 Rows in the order of their values
+SELECT (1, 2) < (1, 3), (1, 2) >= (1, 3), (2, 1) > (1, 5)
+-- 290 COLLATE NOCASE
+SELECT 'a' COLLATE NOCASE = 'A'
+SELECT x FROM (VALUES ('b'), ('A'), ('a')) t(x) ORDER BY x COLLATE NOCASE, x
+-- 291 TRY
+SELECT TRY(CAST('a' AS INTEGER)), TRY(CAST('5' AS INTEGER))
+-- 292 query and query_table
+SELECT * FROM query('SELECT 1 AS a')
+CREATE TABLE k AS SELECT 5 AS i; SELECT * FROM query_table('k')
+-- 293 USING KEY of a recursive query
+WITH RECURSIVE t(n) USING KEY (n) AS (SELECT 1 UNION SELECT n + 1 FROM t WHERE n < 3) SELECT * FROM t ORDER BY n
+-- # Window functions
+-- 294 A window that builds on a named one
+SELECT x, sum(x) OVER w, avg(x) OVER (w ROWS 1 PRECEDING) FROM range(4) t(x) WINDOW w AS (ORDER BY x) ORDER BY x
+-- 295 lag and lead by a distance of each row
+SELECT x, lag(x, (x % 3)::INTEGER) OVER (ORDER BY x) FROM range(6) t(x) ORDER BY x
+-- 296 Frames whose size is another one for each row
+SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN x PRECEDING AND CURRENT ROW) FROM range(4) t(x) ORDER BY x
+-- 297 RANGE by months
+SELECT d, count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW) FROM (VALUES (DATE '2024-01-31'), (DATE '2024-02-29'), (DATE '2024-03-30')) t(d) ORDER BY d
+-- 298 ORDER BY in the arguments of row_number, rank and lag
+SELECT x, row_number(ORDER BY x DESC) OVER (), rank(ORDER BY x DESC) OVER (), lag(x ORDER BY x DESC) OVER () FROM range(3) t(x) ORDER BY x
+-- # Lists and maps
+-- 299 list_reduce
+SELECT list_reduce([1, 2, 3], lambda a, b: a + b), list_reduce([1, 2, 3], lambda a, b: a * b, 10)
+-- 300 Lambdas with the position of the element
+SELECT list_transform([1, 2, 3], lambda x, i: x * i), list_filter([5, 6, 7], lambda x, i: i > 1)
+-- 301 Lambdas inside of lambdas, and columns in them
+SELECT list_transform([[1, 2], [3]], lambda l: list_transform(l, lambda x: x + y)) FROM (SELECT 10 AS y)
+SELECT x, list_filter([1, 2, 3], lambda e: e > x) FROM range(3) t(x) ORDER BY x
+-- 302 List comprehensions with IF
+SELECT [x * 2 FOR x IN [1, 2, 3, 4] IF x % 2 = 0]
+-- 303 Distances between lists
+SELECT list_distance([1.0, 2.0], [2.0, 4.0]), list_inner_product([1.0, 2.0], [2.0, 3.0]), list_cosine_similarity([1.0, 0.0], [1.0, 0.0]), list_cosine_distance([1.0, 0.0], [0.0, 1.0]), list_negative_inner_product([1.0], [2.0])
+-- 304 list_resize
+SELECT list_resize([1, 2, 3], 5, 0), list_resize([1, 2, 3], 2), list_resize([1], 3)
+-- 305 list_where and list_select
+SELECT list_where([1, 2, 3], [true, false, true]), list_select([10, 20, 30], [3, 1])
+-- 306 list_grade_up
+SELECT list_grade_up([30, 10, 20]), list_grade_up([30, 10, 20], 'DESC')
+-- 307 && , @> and <@
+SELECT [1, 2] && [2, 3], [1, 2, 3] @> [2], [2] <@ [1, 2]
+-- 308 list_intersect
+SELECT list_sort(list_intersect([1, 2, 3], [2, 3, 4]))
+-- 309 More aggregates of a list
+SELECT list_any_value([NULL, 2]), list_median([1, 2, 3]), list_mode([1, 1, 2]), list_stddev_samp([1, 2, 3]), list_var_pop([1, 2, 3]), list_bool_and([true, false]), list_bool_or([true, false]), list_bit_or([1, 2])
+-- 310 array_push_front, array_pop_back and array_pop_front
+SELECT array_push_front([1, 2], 0), array_push_back([1, 2], 3), array_pop_back([1, 2]), array_pop_front([1, 2])
+-- 311 repeat of a list
+SELECT repeat([1, 2], 2)
+-- 312 generate_subscripts
+SELECT generate_subscripts([4, 5, 6], 1)
+-- 313 map_from_entries and map_concat
+SELECT map_from_entries([{'k': 1, 'v': 'a'}]), map_concat(MAP {1: 'a'}, MAP {2: 'b', 1: 'c'})
+-- 314 element_at and map_extract give a list
+SELECT element_at(MAP {1: 'a'}, 1), map_extract(MAP {1: 'a'}, 2), (MAP {1: 'a'})[1]
+-- 315 struct_insert, struct_update, and names for arguments
+SELECT struct_insert({'a': 1}, b := 2), struct_pack(a := 1, b := 2), struct_update({'a': 1}, a := 5)
+-- 316 struct_concat and struct_keys
+SELECT struct_concat({'a': 1}, {'b': 2}), struct_keys({'a': 1, 'b': 2})
+-- 317 len of a text beside a list
+SELECT len([1, 2]), len('abc'), list_value(1, 2)
+-- # Functions of text
+-- 318 format
+SELECT format('{} {}', 1, 'a'), format('{:.2f}', 1.234::DOUBLE), format('{:05d}', 42), format('{1} {0}', 'a', 'b'), format('{:>5}|{:<5}|{:^5}', 'a', 'b', 'c')
+-- 319 printf
+SELECT printf('%d %s %.2f', 1, 'a', 1.5::DOUBLE), printf('%05d', 3), printf('%x %5s|%-5s|%%', 255, 'a', 'b')
+-- 320 bar
+SELECT bar(5, 0, 10, 10), bar(3, 0, 10), bar(20, 0, 10, 4)
+-- 321 from_binary, and unbin
+SELECT from_binary('0101'), unbin('0110')
+-- 322 format_bytes
+SELECT format_bytes(1024), format_bytes(16384), formatReadableSize(1000), formatReadableDecimalSize(1000000), format_bytes(5)
+-- 323 nfc_normalize and the like
+SELECT nfc_normalize('abc'), left_grapheme('abc', 2), right_grapheme('abc', 2), length_grapheme('abc')
+-- 324 parse_path
+SELECT parse_path('/a/b.txt'), parse_path('a/b/c')
+-- 325 regexp_extract with names
+SELECT regexp_extract('abc123', '([a-z]+)([0-9]+)', ['x', 'y'])
+-- 326 overlay
+SELECT overlay('abcdef' PLACING 'XX' FROM 2 FOR 3), overlay('abcdef' PLACING 'XX' FROM 2)
+-- # Functions of numbers, and facts
+-- 327 trunc to some digits
+SELECT trunc(1.987, 2), trunc(-1.9), trunc(2.567::DOUBLE, 1), trunc(1234, -2)
+-- 328 typeof
+SELECT typeof(1), typeof('a'), typeof([1]), typeof({'a': 1}), typeof(1.5), typeof(x), typeof(DATE '2024-01-01') FROM (SELECT 1::TINYINT AS x)
+-- 329 alias, constant_or_null and error
+SELECT constant_or_null(1, NULL), constant_or_null(1, 2), constant_or_null('a', 1, NULL)
+-- 330 current_schema and current_database
+SELECT current_schema(), current_database(), version() IS NOT NULL
+-- 331 Versions of UUID
+SELECT uuidv4() IS NOT NULL, uuidv7() IS NOT NULL, uuid_extract_version(uuidv7()), uuid_extract_version(uuidv4())
+-- 332 hash
+SELECT hash(1) = hash(1), hash('a') = hash('b'), hash(1, 2) = hash(1, 2), hash(NULL) IS NOT NULL
+-- 333 Functions of ENUM
+CREATE TYPE mo AS ENUM ('a', 'b', 'c'); SELECT enum_range(NULL::mo), enum_first(NULL::mo), enum_last(NULL::mo), enum_code('b'::mo), enum_range_boundary('b'::mo, NULL)
+-- # Functions of time
+-- 334 Several parts of a date at once
+SELECT date_part(['year', 'month'], DATE '2024-02-03')
+-- 335 date_trunc to ISO years
+SELECT date_trunc('isoyear', DATE '2024-05-06'), date_trunc('century', DATE '2024-05-06'), date_trunc('millennium', DATE '2024-05-06')
+-- 336 to_timestamp
+SELECT to_timestamp(0), to_timestamp(1.5)
+-- 337 All letters of strftime
+SELECT strftime(TIMESTAMP '2024-05-06 13:04:05.123456', '%a %A %b %B %d %-d %j %-j %U %W %y %-y %Y %m %-m %u %w %x %c %X %H %-H %I %-I %p %M %-M %S %-S %f %g %n %G %V')
+-- 338 strptime with several formats
+SELECT strptime('06/05/2024 13:01', ['%Y-%m-%d', '%d/%m/%Y %H:%M']), try_strptime('x', ['%Y', '%m'])
+-- 339 Parts of a second in to_seconds
+SELECT to_seconds(1.5), to_milliseconds(1), to_quarters(1), to_decades(1), to_centuries(1), to_millennia(1)
+-- 340 INTERVAL with a fraction
+SELECT INTERVAL 1.5 HOURS, INTERVAL '1.5' DAYS
+-- 341 time_bucket with an offset or an origin
+SELECT time_bucket(INTERVAL 5 DAY, DATE '2024-05-06', INTERVAL 1 DAY), time_bucket(INTERVAL 1 HOUR, TIMESTAMP '2024-05-06 10:30:00', TIMESTAMP '2024-01-01 00:15:00')
+-- 342 infinity
+SELECT 'infinity'::DATE, '-infinity'::TIMESTAMP, isfinite(DATE '2024-01-01'), isfinite('infinity'::DATE), isinf('-infinity'::DATE)
+-- 343 TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS
+SELECT TIMESTAMP_S '2024-01-01 00:00:01', TIMESTAMP_MS '2024-01-01 00:00:01.123', TIMESTAMP_NS '2024-01-01 00:00:01.123456789'
+-- # Types
+-- 344 UHUGEINT
+SELECT 340282366920938463463374607431768211455::UHUGEINT
+-- 345 BIGNUM
+SELECT 123456789012345678901234567890::BIGNUM
+-- 346 BIT
+SELECT '101'::BIT, bit_count('101'::BIT), '101'::BIT & '110'::BIT, bitstring('101', 5), get_bit('101'::BIT, 0), set_bit('101'::BIT, 1, 1)
+-- 347 UNION
+SELECT union_value(k := 1), union_tag(union_value(k := 1)), union_extract(union_value(k := 1), 'k')
+SELECT 1::UNION(num INTEGER, str VARCHAR), 'a'::UNION(num INTEGER, str VARCHAR)
+-- 348 JSON as a type, with -> and ->>
+SELECT '{"a":1}'::JSON, json_extract('{"a":{"b":2}}', '$.a.b'), '{"a":1}'::JSON->'a', '{"a":"x"}'::JSON->>'a'
+-- 349 Functions of arrays
+SELECT array_value(1, 2, 3), array_distance([1.0, 2.0]::FLOAT[2], [1.0, 3.0]::FLOAT[2]), array_inner_product([1.0, 2.0]::FLOAT[2], [1.0, 3.0]::FLOAT[2]), array_cross_product([1.0, 0, 0]::FLOAT[3], [0.0, 1, 0]::FLOAT[3])
+-- # JSON
+-- 350 to_json
+SELECT to_json({'a': 1, 'b': [1, 2]}), to_json('x'), row_to_json({'a': 1}), array_to_json([1, 2])
+-- 351 json_object and json_array
+SELECT json_object('a', 1, 'b', 'x'), json_array(1, 'a', NULL), json_quote('a')
+-- 352 json_keys, json_structure and json_exists
+SELECT json_keys('{"a":1,"b":2}'), json_structure('{"a":1,"b":[1]}'), json_exists('{"a":1}', '$.a'), json_exists('{"a":1}', '$.b')
+-- 353 json_contains and json_merge_patch
+SELECT json_contains('[1,2]', '1'), json_contains('{"a":{"b":1}}', '{"b":1}'), json_merge_patch('{"a":1}', '{"b":2}')
+-- 354 json_group_array and json_group_object
+SELECT json_group_array(x), json_group_object(x::VARCHAR, x) FROM range(3) t(x)
+-- 355 Several paths at once
+SELECT json_extract('{"a":[1,2]}', ['$.a[0]', '$.a[1]']), json_extract_string('{"a":["x"]}', ['$.a[0]'])
+-- 356 from_json
+SELECT from_json('{"a":1,"b":["x"]}', '{"a":"INTEGER","b":["VARCHAR"]}'), json_transform('{"a":1}', '{"a":"INTEGER"}')
+-- 357 json_each
+SELECT key, value FROM json_each('{"a":1,"b":2}')
+-- 358 json_tree
+SELECT key, fullkey, type FROM json_tree('{"a":[1,2]}')
+-- # Aggregates
+-- 359 The n best values
+SELECT max(x, 2), min(x, 2), arg_max(x, -x, 2), arg_min(x, -x, 2) FROM range(5) t(x)
+-- 360 Approximate aggregates
+SELECT approx_count_distinct(x) > 0, approx_quantile(x, 0.5) BETWEEN 1 AND 3 FROM range(5) t(x)
+-- 361 Several quantiles, and WITHIN GROUP
+SELECT quantile_cont(x, [0.25, 0.5]), quantile_disc(x, [0.25, 0.5]), percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM range(5) t(x)
+-- 362 histogram
+SELECT histogram(x % 2) FROM range(5) t(x)
+-- 363 weighted_avg
+SELECT weighted_avg(x, x), wavg(x, 1) FROM range(3) t(x)
+-- # Changing data
+-- 364 WITH before INSERT, UPDATE and DELETE
+CREATE TABLE k (x INTEGER); WITH d AS (SELECT 5 AS x) INSERT INTO k SELECT * FROM d; SELECT * FROM k
+CREATE TABLE k AS SELECT 1 AS x UNION ALL SELECT 2; WITH d AS (SELECT 2 AS y) DELETE FROM k WHERE x IN (SELECT y FROM d); SELECT * FROM k
+-- 365 Generated columns
+CREATE TABLE k (x INTEGER, y INTEGER GENERATED ALWAYS AS (x + 1)); INSERT INTO k (x) VALUES (1); INSERT INTO k VALUES (5); UPDATE k SET x = 7 WHERE x = 5; SELECT * FROM k ORDER BY x
+-- 366 CREATE INDEX
+CREATE TABLE k (x INTEGER); CREATE INDEX i ON k (x); INSERT INTO k VALUES (1); DROP INDEX i; SELECT * FROM k
+CREATE TABLE k (x INTEGER); CREATE UNIQUE INDEX i ON k (x); INSERT INTO k VALUES (1); INSERT OR IGNORE INTO k VALUES (1); SELECT * FROM k
+-- 367 UPDATE SET of several columns at once
+CREATE TABLE k (x INTEGER, y INTEGER); INSERT INTO k VALUES (1, 2); UPDATE k SET (x, y) = (3, 4); SELECT * FROM k
+-- 368 ALTER TABLE ADD PRIMARY KEY
+CREATE TABLE k (i INTEGER); ALTER TABLE k ADD PRIMARY KEY (i); INSERT INTO k VALUES (1); INSERT OR REPLACE INTO k VALUES (1); SELECT * FROM k
+-- # Definitions
+-- 369 Macros with several numbers of arguments
+CREATE MACRO f(a) AS a + 1, (a, b) AS a + b; SELECT f(1), f(1, 2)
+-- 370 MINVALUE, MAXVALUE and CYCLE of a sequence
+CREATE SEQUENCE q MINVALUE 1 MAXVALUE 2 CYCLE; SELECT nextval('q'); SELECT nextval('q'); SELECT nextval('q')
+-- 371 USE of a schema, and temp
+CREATE SCHEMA s1; USE s1; CREATE TABLE k AS SELECT 1 AS x; SELECT * FROM s1.k
+CREATE TEMP TABLE k (x INTEGER); INSERT INTO k VALUES (1); SELECT * FROM temp.k
+-- 372 COMMENT ON, CHECKPOINT, VACUUM, ANALYZE and CALL
+CREATE TABLE k (x INTEGER); COMMENT ON TABLE k IS 'hi'; CHECKPOINT; VACUUM; ANALYZE; SELECT comment FROM duckdb_tables() WHERE table_name = 'k'
+CALL range(3)
+-- 373 duckdb_columns, duckdb_types, duckdb_functions and duckdb_settings
+CREATE TABLE k (x INTEGER, y VARCHAR); SELECT column_name, data_type, is_nullable FROM duckdb_columns() WHERE table_name = 'k' ORDER BY column_index
+SELECT count(*) > 10 FROM duckdb_functions()
+-- # Files
+-- 374 Facts about files: read_blob, sniff_csv, file_row_number and KV_METADATA
+SELECT size, content FROM read_blob('{dir}/*.none')
+COPY (SELECT x FROM range(5) t(x)) TO '{dir}/a.parquet'; SELECT x, file_row_number FROM read_parquet('{dir}/a.parquet', file_row_number = true) ORDER BY x
+COPY (SELECT 'a,b' AS a, NULL AS b) TO '{dir}/a.csv' (FORCE_QUOTE (a), NULLSTR 'nil'); SELECT content FROM read_text('{dir}/a.csv')
