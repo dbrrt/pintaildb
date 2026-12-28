@@ -1,5 +1,5 @@
 {
-  "$schema": "https://mintlify.com/docs.json",
+  "$schema": "https://dbrrt.github.io/openmint/docs.json",
   "name": "scaupdb",
   "description": "An analytical SQL database in pure Zig.",
   "theme": "aspen",
