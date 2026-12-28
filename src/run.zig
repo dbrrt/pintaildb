@@ -121,7 +121,7 @@ pub const JoinTable = struct {
         const last = @min(to / 64, bits.len -| 1);
         if (first >= bits.len) return false;
         if (last - first > 1024) return true;
-        for (bits[@intCast(first)..@intCast(last + 1)], first..) |word, i| {
+        for (bits[@intCast(first)..@intCast(last + 1)], @intCast(first)..) |word, i| {
             var x = word;
             if (i == first) x &= @as(u64, std.math.maxInt(u64)) << @truncate(from);
             if (i == to / 64) x &= @as(u64, std.math.maxInt(u64)) >> @truncate(63 - to % 64);

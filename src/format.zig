@@ -169,7 +169,7 @@ fn scaled(x: f64, n: i64) ?u128 {
     // Exact, as long as all bits of the product fit.
     var v: f128 = x;
     var ten: f128 = 1;
-    for (0..@abs(n)) |_| ten *= 10;
+    for (0..@intCast(@abs(n))) |_| ten *= 10;
     v = if (n < 0) v / ten else v * ten;
     if (v >= 0x1p112) return null;
     const whole = @floor(v);
