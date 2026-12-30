@@ -1,0 +1,20 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import Hero from "../components/Hero.astro";
+import BentoGrid from "../components/BentoGrid.astro";
+import Quickstart from "../components/Quickstart.astro";
+import Benchmark from "../components/Benchmark.astro";
+---
+
+<BaseLayout
+  title="scaupdb — Analytical SQL in pure Zig"
+  description="An in-process analytical SQL database in pure Zig. Faster than DuckDB on every TPC-H query, with zero dependencies."
+  canonical="https://dbrrt.github.io/scaupdb/"
+  root="./"
+  current="home"
+>
+  <Hero />
+  <BentoGrid />
+  <Quickstart />
+  <Benchmark />
+</BaseLayout>

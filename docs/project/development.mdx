@@ -41,7 +41,7 @@ Features are built with [Spec Kit](https://github.com/github/spec-kit). The file
 
 ## This site
 
-The home page is `site/`, plain HTML and CSS without a build step. These pages are in `docs/`, and [OpenMint](https://github.com/dbrrt/openmint) builds them. The browser shell is on [Browser waves](/project/waves). The next engine work is on [Next waves](/project/roadmap). DuckDB may run in that shell. It stays out of the engine. `zig build wasm-probe` writes the probe that the playground loads, `zig build wasm-query` writes the query module, and `python3 test/browser.py` checks that the shell returns 42.
+The home page and playground are in `site/`, built with Astro (`npm --prefix site run dev` and `npm --prefix site run build`). These pages are in `docs/`, and [OpenMint](https://github.com/dbrrt/openmint) builds them. The browser shell is on [Browser waves](/project/waves). The next engine work is on [Next waves](/project/roadmap). DuckDB may run in that shell. It stays out of the engine. `zig build wasm-probe` writes the probe that the playground loads, `zig build wasm-query` writes the query module, and `python3 test/browser.py` checks that the shell returns 42.
 
 ```sh
 omint dev docs                           # preview on localhost:3000

@@ -1,0 +1,71 @@
+<section class="bench-sec" id="benchmark" aria-labelledby="benchmark-title">
+  <div class="wrap-narrow">
+    <div class="sec-head split">
+      <div>
+        <h2 id="benchmark-title">Benchmark</h2>
+        <p class="sub">All 22 TPC-H queries summed (scale factor 1, in memory, 8 threads) against DuckDB 2.0.1.</p>
+      </div>
+      <div class="bench-actions">
+        <button type="button" class="replay-btn" hidden>Replay</button>
+        <a class="button secondary small" href="docs/project/benchmark/">Method &amp; TPC-DS</a>
+      </div>
+    </div>
+
+    <div class="panel bench-panel">
+      <!-- race -->
+    <dl class="race">
+      <div class="us"><dt>scaupdb</dt><dd>299 ms</dd><dd class="bar" aria-hidden="true" style="--size: 47.3%; --time: 299ms"></dd></div>
+      <div class="duck"><dt>DuckDB</dt><dd>632 ms</dd><dd class="bar" aria-hidden="true" style="--size: 100.0%; --time: 632ms"></dd></div>
+    </dl>
+    <dl class="facts">
+      <div><dt>queries faster</dt><dd>22 of 22</dd></div>
+      <div><dt>faster CSV load</dt><dd>2.6×</dd></div>
+      <div><dt>less peak memory</dt><dd>26%</dd></div>
+    </dl>
+      <!-- /race -->
+
+      <details class="bench-details">
+        <summary>All 22 TPC-H queries (milliseconds, 8 threads)</summary>
+        <div class="table-scroll">
+          <table>
+            <caption>TPC-H scale factor 1 in memory, 8 threads, milliseconds</caption>
+            <thead>
+              <tr><th scope="col">Query</th><th scope="col">scaupdb</th><th scope="col">DuckDB</th><th scope="col">Speedup</th></tr>
+            </thead>
+            <tbody>
+              <!-- numbers -->
+          <tr><th scope="row">Q1</th><td>19.9</td><td>42.5</td><td>2.1×</td></tr>
+          <tr><th scope="row">Q2</th><td>5.4</td><td>11.9</td><td>2.2×</td></tr>
+          <tr><th scope="row">Q3</th><td>10.7</td><td>21.6</td><td>2.0×</td></tr>
+          <tr><th scope="row">Q4</th><td>9.3</td><td>15.3</td><td>1.6×</td></tr>
+          <tr><th scope="row">Q5</th><td>13.0</td><td>21.3</td><td>1.6×</td></tr>
+          <tr><th scope="row">Q6</th><td>1.6</td><td>6.8</td><td>4.2×</td></tr>
+          <tr><th scope="row">Q7</th><td>12.3</td><td>23.4</td><td>1.9×</td></tr>
+          <tr><th scope="row">Q8</th><td>9.1</td><td>20.0</td><td>2.2×</td></tr>
+          <tr><th scope="row">Q9</th><td>30.2</td><td>60.7</td><td>2.0×</td></tr>
+          <tr><th scope="row">Q10</th><td>13.8</td><td>51.0</td><td>3.7×</td></tr>
+          <tr><th scope="row">Q11</th><td>4.4</td><td>9.1</td><td>2.1×</td></tr>
+          <tr><th scope="row">Q12</th><td>8.8</td><td>19.1</td><td>2.2×</td></tr>
+          <tr><th scope="row">Q13</th><td>21.3</td><td>56.0</td><td>2.6×</td></tr>
+          <tr><th scope="row">Q14</th><td>5.7</td><td>18.2</td><td>3.2×</td></tr>
+          <tr><th scope="row">Q15</th><td>2.7</td><td>11.3</td><td>4.2×</td></tr>
+          <tr><th scope="row">Q16</th><td>14.2</td><td>38.0</td><td>2.7×</td></tr>
+          <tr><th scope="row">Q17</th><td>9.8</td><td>20.1</td><td>2.1×</td></tr>
+          <tr><th scope="row">Q18</th><td>39.4</td><td>48.9</td><td>1.2×</td></tr>
+          <tr><th scope="row">Q19</th><td>6.0</td><td>37.1</td><td>6.2×</td></tr>
+          <tr><th scope="row">Q20</th><td>8.5</td><td>20.9</td><td>2.5×</td></tr>
+          <tr><th scope="row">Q21</th><td>37.9</td><td>47.5</td><td>1.3×</td></tr>
+          <tr><th scope="row">Q22</th><td>15.0</td><td>31.2</td><td>2.1×</td></tr>
+          <tr><th scope="row">Load the CSV</th><td>983.8</td><td>2575.6</td><td>2.6×</td></tr>
+              <!-- /numbers -->
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+
+    <p class="note">
+      Provisional numbers (6M rows in <code>lineitem</code>, laptop in use). On TPC-DS, all 99 queries are faster as well (0.35× geometric mean). See <a href="docs/reference/limits/">limits &amp; differences</a>.
+    </p>
+  </div>
+</section>

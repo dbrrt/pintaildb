@@ -1,0 +1,61 @@
+---
+import Header from "../components/Header.astro";
+import Footer from "../components/Footer.astro";
+import "../styles/global.css";
+
+interface Props {
+  title: string;
+  description: string;
+  canonical: string;
+  root?: string;
+  current?: "home" | "play";
+  mainClass?: string;
+}
+
+const {
+  title,
+  description,
+  canonical,
+  root = "./",
+  current = "home",
+  mainClass,
+} = Astro.props;
+
+const fontCss = `@font-face{font-family:Archivo;src:url(${root}fonts/archivo.woff2) format("woff2");font-weight:100 900;font-stretch:62% 125%;font-display:swap}@font-face{font-family:"Commit Mono";src:url(${root}fonts/commit-mono.woff2) format("woff2");font-display:swap}`;
+---
+
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href={`${root}logo.svg`} type="image/svg+xml" />
+    <link rel="preload" href={`${root}fonts/archivo.woff2`} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={`${root}fonts/commit-mono.woff2`} as="font" type="font/woff2" crossorigin />
+    <style is:inline set:html={fontCss}></style>
+    <script is:inline>
+      try {
+        const t = localStorage.getItem("scaupdb.theme");
+        if (t === "dark" || t === "light") document.documentElement.dataset.theme = t;
+      } catch {}
+    </script>
+    <slot name="head" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to main content</a>
+    <Header root={root} current={current} />
+    <main id="main" tabindex="-1" class={mainClass}>
+      <slot />
+    </main>
+    <Footer root={root} current={current} />
+    <div id="sr-announce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    <script is:inline src={`${root}ui.js`}></script>
+    <slot name="scripts" />
+  </body>
+</html>

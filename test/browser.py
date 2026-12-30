@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SITE = ROOT / "site"
+SITE = ROOT / "site/dist"
 CHROME = os.environ.get(
     "CHROME",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -133,6 +133,7 @@ def main():
     if not Path(CHROME).exists():
         print("Chrome is missing", file=sys.stderr)
         return 1
+    subprocess.run(["npm", "--prefix", str(ROOT / "site"), "run", "build"], check=True, stdout=subprocess.DEVNULL)
     http_port = free_port()
     debug_port = free_port()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", http_port), Quiet)

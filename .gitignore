@@ -10,6 +10,11 @@ zig-pkg/
 /bench/data/
 __pycache__/
 
+# Site (Astro)
+site/node_modules/
+site/dist/
+site/.astro/
+
 # Local settings
 .claude/settings.local.json
 .claude/worktrees/

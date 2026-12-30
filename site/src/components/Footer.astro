@@ -1,0 +1,43 @@
+---
+interface Props {
+  root?: string;
+  current?: "home" | "play";
+}
+
+const { root = "./", current = "home" } = Astro.props;
+const isPlay = current === "play";
+---
+
+<footer>
+  <div class="wrap foot">
+    <div class="foot-brand">
+      <a class="brand" href={root}>
+        <img src={`${root}logo.svg`} alt="" width="24" height="24" />scaupdb
+      </a>
+      <p>Analytical SQL in pure Zig.</p>
+    </div>
+    <nav aria-label="Footer">
+      <div class="foot-col">
+        <h2>Start</h2>
+        <a href={`${root}docs/quickstart/`}>Quickstart</a>
+        <a href={`${root}docs/zig/`}>Use from Zig</a>
+        <a href={isPlay ? "./" : `${root}play/`}>Playground</a>
+      </div>
+      <div class="foot-col">
+        <h2>Reference</h2>
+        <a href={`${root}docs/reference/select/`}>SELECT</a>
+        <a href={`${root}docs/reference/tables/`}>Tables &amp; files</a>
+        <a href={`${root}docs/reference/types/`}>Data types</a>
+        <a href={`${root}docs/reference/cli/`}>CLI</a>
+        <a href={`${root}docs/reference/limits/`}>Limits</a>
+      </div>
+      <div class="foot-col">
+        <h2>Project</h2>
+        <a href={`${root}docs/project/benchmark/`}>Benchmark</a>
+        <a href={`${root}docs/project/internals/`}>Internals</a>
+        <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
+        <a href="https://github.com/dbrrt/scaupdb/issues">Issues</a>
+      </div>
+    </nav>
+  </div>
+</footer>

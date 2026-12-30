@@ -2,21 +2,31 @@ const reduce = matchMedia("(prefers-reduced-motion: reduce)");
 const darkMedia = matchMedia("(prefers-color-scheme: dark)");
 const headerEl = document.querySelector(".top");
 const menu = document.querySelector(".menu");
+const announceEl = document.querySelector("#sr-announce");
+
+function announce(message) {
+  if (!announceEl) return;
+  announceEl.textContent = "";
+  requestAnimationFrame(() => {
+    announceEl.textContent = message;
+  });
+}
 
 if (menu && headerEl) {
-  const close = () => {
-    headerEl.classList.remove("open");
-    menu.setAttribute("aria-expanded", "false");
-    menu.textContent = "Menu";
-  };
-  menu.onclick = () => {
-    const open = headerEl.classList.toggle("open");
+  const setOpen = (open) => {
+    headerEl.classList.toggle("open", open);
     menu.setAttribute("aria-expanded", open ? "true" : "false");
-    menu.textContent = open ? "Close" : "Menu";
+    menu.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu");
   };
-  headerEl.querySelectorAll("nav a").forEach((link) => link.addEventListener("click", close));
+  menu.onclick = () => setOpen(!headerEl.classList.contains("open"));
+  headerEl.querySelectorAll("nav a").forEach((link) => {
+    link.addEventListener("click", () => setOpen(false));
+  });
   addEventListener("keydown", (event) => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape" && headerEl.classList.contains("open")) {
+      setOpen(false);
+      menu.focus();
+    }
   });
 }
 
@@ -26,15 +36,29 @@ function currentTheme() {
   return darkMedia.matches ? "dark" : "light";
 }
 
+function syncThemeLabels() {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  const label = `Switch to ${next} theme`;
+  document.querySelectorAll(".theme-btn").forEach((btn) => {
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("title", label);
+  });
+}
+
+syncThemeLabels();
+darkMedia.addEventListener("change", syncThemeLabels);
+
 document.querySelectorAll(".theme-btn").forEach((btn) => {
   btn.onclick = () => {
     const next = currentTheme() === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem("scaupdb.theme", next); } catch {}
+    syncThemeLabels();
+    announce(`${next[0].toUpperCase()}${next.slice(1)} theme active`);
   };
 });
 
-const heroPlayLink = document.querySelector("#hero-play-link");
+const quickstartLink = document.querySelector("#quickstart-link");
 
 document.querySelectorAll("[role='tablist']").forEach((list) => {
   const tabs = [...list.querySelectorAll("[role='tab']")];
@@ -51,14 +75,14 @@ document.querySelectorAll("[role='tablist']").forEach((list) => {
     panels.forEach((panel) => {
       const on = panel.dataset.panel === name;
       panel.hidden = !on;
-      if (on && heroPlayLink && container.classList.contains("code-box")) {
+      if (on && quickstartLink && container.classList.contains("code-box")) {
         const sql = panel.dataset.play;
         if (sql) {
-          heroPlayLink.href = `play/#${encodeURIComponent(sql)}`;
-          heroPlayLink.textContent = "Run in playground →";
-        } else {
-          heroPlayLink.href = "docs/";
-          heroPlayLink.textContent = "Read documentation →";
+          quickstartLink.href = `play/#${encodeURIComponent(sql)}`;
+          quickstartLink.textContent = "Run in playground →";
+        } else if (panel.dataset.link) {
+          quickstartLink.href = panel.dataset.link;
+          quickstartLink.textContent = panel.dataset.label || "Read documentation →";
         }
       }
     });
@@ -89,6 +113,7 @@ document.querySelectorAll("[data-copy-from]").forEach((btn) => {
       await navigator.clipboard.writeText(source.textContent.trim());
       const prev = btn.textContent;
       btn.textContent = "Copied";
+      announce("Copied to clipboard");
       setTimeout(() => { btn.textContent = prev; }, 1400);
     } catch {}
   };

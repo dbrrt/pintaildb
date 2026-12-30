@@ -19,7 +19,13 @@ jobs:
         with:
           persist-credentials: false
       # The home page is https://dbrrt.github.io/scaupdb/, and the docs are in /docs/ below it.
-      - run: cp -r site public
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm --prefix site ci && npm --prefix site run build
+      - run: cp -r site/dist public
       - uses: dbrrt/openmint@v0.1.1
         with:
           directory: docs

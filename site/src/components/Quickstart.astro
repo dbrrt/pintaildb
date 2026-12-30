@@ -1,0 +1,110 @@
+<section class="start-sec" id="install" aria-labelledby="install-title">
+  <div class="wrap-narrow">
+    <div class="sec-head">
+      <h2 id="install-title">Get started</h2>
+      <p class="sub">
+        Build from source with <a href="https://ziglang.org/download/">Zig 0.16.0</a>, embed as a Zig module, or run SQL directly in your browser.
+      </p>
+    </div>
+
+    <div class="code-box">
+      <div class="tab-bar" role="tablist" aria-label="Getting started options">
+        <button type="button" role="tab" id="qs-tab-cli" aria-selected="true" aria-controls="qs-panel-cli" data-tab="cli">CLI</button>
+        <button type="button" role="tab" id="qs-tab-zig" aria-selected="false" aria-controls="qs-panel-zig" data-tab="zig" tabindex="-1">Zig module</button>
+        <button type="button" role="tab" id="qs-tab-files" aria-selected="false" aria-controls="qs-panel-files" data-tab="files" tabindex="-1">Query files</button>
+        <button type="button" role="tab" id="qs-tab-export" aria-selected="false" aria-controls="qs-panel-export" data-tab="export" tabindex="-1">Parquet &amp; Arrow</button>
+      </div>
+
+      <div
+        class="tab-panel"
+        id="qs-panel-cli"
+        role="tabpanel"
+        tabindex="0"
+        aria-labelledby="qs-tab-cli"
+        data-panel="cli"
+        data-link="docs/quickstart/"
+        data-label="Quickstart guide →"
+      >
+        <pre><code data-copy>git clone https://github.com/dbrrt/scaupdb &amp;&amp; cd scaupdb
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/scaupdb -c "SELECT 42 AS answer"</code></pre>
+      </div>
+
+      <div
+        class="tab-panel"
+        id="qs-panel-zig"
+        role="tabpanel"
+        tabindex="0"
+        aria-labelledby="qs-tab-zig"
+        data-panel="zig"
+        data-link="docs/zig/"
+        data-label="Zig embedding guide →"
+        hidden
+      >
+        <pre><code is:raw data-copy><span class="c">// zig fetch --save git+https://github.com/dbrrt/scaupdb</span>
+<span class="k">const</span> scaupdb = <span class="f">@import</span>(<span class="s">"scaupdb"</span>);
+
+<span class="k">var</span> db: scaupdb.Database = .{ .gpa = gpa, .io = io, .threads = <span class="n">4</span> };
+<span class="k">defer</span> db.deinit();
+
+<span class="k">var</span> parser = <span class="k">try</span> db.parser(arena,
+    <span class="s">"SELECT city, sum(sold * price) FROM 'sales.csv' GROUP BY city"</span>);
+<span class="k">while</span> (<span class="k">try</span> parser.next()) |stmt| {
+    <span class="k">if</span> (<span class="k">try</span> db.execute(arena, stmt)) |res| <span class="k">try</span> res.writeCsv(out);
+}</code></pre>
+      </div>
+
+      <div
+        class="tab-panel"
+        id="qs-panel-files"
+        role="tabpanel"
+        tabindex="0"
+        aria-labelledby="qs-tab-files"
+        data-panel="files"
+        data-play={"SELECT city, count(*) AS orders, sum(sold * price) AS revenue\nFROM sales\nGROUP BY city\nORDER BY revenue DESC"}
+        hidden
+      >
+        <pre><code data-copy><span class="k">SELECT</span> city, <span class="f">count</span>(*) <span class="k">AS</span> orders, <span class="f">sum</span>(sold * price) <span class="k">AS</span> revenue
+<span class="k">FROM</span> <span class="s">'sales.parquet'</span>
+<span class="k">GROUP BY</span> city
+<span class="k">ORDER BY</span> revenue <span class="k">DESC</span>;</code></pre>
+        <div class="mini-out">
+          <table>
+            <caption class="sr-only">Example query output</caption>
+            <thead>
+              <tr><th scope="col">city</th><th scope="col">orders</th><th scope="col">revenue</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Bern</td><td>2</td><td>6.10</td></tr>
+              <tr><td>Zug</td><td>1</td><td>5.60</td></tr>
+              <tr><td>Basel</td><td>1</td><td>2.25</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div
+        class="tab-panel"
+        id="qs-panel-export"
+        role="tabpanel"
+        tabindex="0"
+        aria-labelledby="qs-tab-export"
+        data-panel="export"
+        data-link="docs/reference/tables/"
+        data-label="Tables &amp; file formats →"
+        hidden
+      >
+        <pre><code data-copy><span class="k">COPY</span> (
+  <span class="k">SELECT</span> city, <span class="f">sum</span>(sold) <span class="k">AS</span> units, <span class="f">sum</span>(sold * price) <span class="k">AS</span> revenue
+  <span class="k">FROM</span> <span class="s">'sales/*.csv'</span>
+  <span class="k">GROUP BY</span> city
+) <span class="k">TO</span> <span class="s">'summary.parquet'</span> (<span class="k">COMPRESSION</span> zstd);</code></pre>
+      </div>
+
+      <div class="code-foot">
+        <a class="play-link" id="quickstart-link" href="docs/quickstart/">Quickstart guide →</a>
+        <button type="button" class="copy-btn" data-copy-from="#install .tab-panel:not([hidden]) [data-copy]">Copy</button>
+      </div>
+    </div>
+  </div>
+</section>

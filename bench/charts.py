@@ -121,8 +121,8 @@ if __name__ == "__main__":
     rows = read(page, "## All 22 TPC-H queries")
     duckdb = re.search(r"DuckDB [0-9.]+[0-9]", page)[0]
     big = metrics(rows)
-    replace(ROOT / "site/index.html", site_rows(rows))
-    replace(ROOT / "site/index.html", site_race(rows, big[1:]), "race")  # the bars stand for the first
+    replace(ROOT / "site/src/components/Benchmark.astro", site_rows(rows))
+    replace(ROOT / "site/src/components/Benchmark.astro", site_race(rows, big[1:]), "race")  # the bars stand for the first
     replace(ROOT / "README.md", readme_table(rows))
     (ROOT / "docs/benchmark.svg").write_text(svg(rows, duckdb))
     note = f"TPC-H against {duckdb}, in memory, scale factor 1, 8 threads. Provisional"

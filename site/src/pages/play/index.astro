@@ -1,0 +1,61 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import "../../styles/play.css";
+---
+
+<BaseLayout
+  title="Playground — scaupdb"
+  description="Run the same SQL on DuckDB and on scaupdb in the browser."
+  canonical="https://dbrrt.github.io/scaupdb/play/"
+  root="../"
+  current="play"
+  mainClass="wrap play"
+>
+  <div class="play-head">
+    <div class="play-title-row">
+      <h1>Browser playground</h1>
+      <p class="ready">
+        <span id="status" class="status" role="status">Loading DuckDB…</span>
+        <span id="probe" class="status" role="status">Loading scaupdb…</span>
+      </p>
+    </div>
+    <p class="lead">
+      Runs DuckDB-Wasm 1.32.0 and a single-thread scaupdb Wasm module side by side in your browser. Queries and uploaded files stay on this machine.
+    </p>
+  </div>
+
+  <section class="shell" aria-label="Query editor">
+    <div class="shell-bar">
+      <p class="samples" aria-label="Sample queries">
+        <button type="button" data-sql="SELECT 42 AS answer">Answer</button>
+        <button type="button" data-sql="SELECT city, sum(sold * price) AS revenue FROM sales GROUP BY city ORDER BY revenue DESC">Sales</button>
+        <button type="button" data-sql="SELECT * FROM missing">Bad query</button>
+        <button type="button" data-sql="SELECT NULL AS empty, '' AS blank, 7 AS n">Nulls</button>
+      </p>
+      <p class="hint">⌘/Ctrl + Enter</p>
+    </div>
+    <label class="sr-only" for="sql">SQL query</label>
+    <textarea id="sql" spellcheck="false">SELECT 42 AS answer</textarea>
+    <div class="shell-foot">
+      <p class="actions">
+        <button type="button" class="button primary small" id="run">Run</button>
+        <button type="button" id="retry" hidden>Retry</button>
+        <button type="button" id="csv" hidden>Download CSV</button>
+      </p>
+      <p class="upload">
+        <label class="file-btn">Upload CSV
+          <input id="file" type="file" accept=".csv,text/csv" />
+        </label>
+        <span id="file-note" class="note">Then query it as <code>FROM 'name.csv'</code>.</span>
+      </p>
+    </div>
+  </section>
+
+  <div id="history" class="history" hidden>
+    <p>Recent queries</p>
+    <ol id="history-list"></ol>
+  </div>
+  <div id="out" class="out" aria-live="polite"></div>
+
+  <script slot="scripts" is:inline type="module" src="./play.js"></script>
+</BaseLayout>
