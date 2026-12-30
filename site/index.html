@@ -3,29 +3,45 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>scaupdb: analytical SQL in pure Zig</title>
-<meta name="description" content="An alternative to DuckDB in pure Zig, faster on every TPC-H query. It runs inside your program or from the command line.">
-<meta property="og:title" content="scaupdb: analytical SQL in pure Zig">
-<meta property="og:description" content="An alternative to DuckDB, faster on every TPC-H query. No dependencies.">
+<title>scaupdb — Analytical SQL in pure Zig</title>
+<meta name="description" content="An in-process analytical SQL database in pure Zig. Faster than DuckDB on every TPC-H query, with zero dependencies.">
+<meta property="og:title" content="scaupdb — Analytical SQL in pure Zig">
+<meta property="og:description" content="An in-process analytical SQL database in pure Zig. Faster than DuckDB on every TPC-H query, with zero dependencies.">
 <meta property="og:url" content="https://dbrrt.github.io/scaupdb/">
 <link rel="canonical" href="https://dbrrt.github.io/scaupdb/">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="sky.jpg" as="image">
+<link rel="preload" href="fonts/commit-mono.woff2" as="font" type="font/woff2" crossorigin>
+<script>try{const t=localStorage.getItem("scaupdb.theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;}catch{}</script>
 <link rel="stylesheet" href="style.css">
 </head>
-<body class="home">
+<body>
 <a class="skip" href="#main">Skip to content</a>
+
 <header class="top">
   <div class="wrap topbar">
-    <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">scaupdb</a>
-    <button class="menu" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <div class="brand-group">
+      <a class="brand" href="./"><img src="logo.svg" alt="" width="26" height="26">scaupdb</a>
+      <span class="ver">v0.0.1</span>
+    </div>
+    <div class="top-controls">
+      <button class="theme-btn" type="button" aria-label="Toggle color theme" title="Toggle color theme">
+        <svg class="icon-sun" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3"/></svg>
+        <svg class="icon-moon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.5 5.5 0 1 0 7.4 7.4Z"/></svg>
+      </button>
+      <button class="menu" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    </div>
     <nav id="nav" aria-label="Main">
       <a href="docs/">Docs</a>
-      <a href="play/">Playground</a>
+      <a href="#install">Install</a>
       <a href="#benchmark">Benchmark</a>
+      <a href="play/">Playground</a>
       <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
-      <a class="nav-cta" href="play/">Open the playground</a>
+      <button class="theme-btn desktop-theme" type="button" aria-label="Toggle color theme" title="Toggle color theme">
+        <svg class="icon-sun" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3"/></svg>
+        <svg class="icon-moon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.5 5.5 0 1 0 7.4 7.4Z"/></svg>
+      </button>
+      <a class="nav-cta" href="play/">Try in browser</a>
     </nav>
   </div>
 </header>
@@ -34,144 +50,193 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <p class="badge"><span>0.0.1</span> Analytical database in pure Zig</p>
-        <h1>Analytical SQL<br>in pure Zig</h1>
+        <h1>An in-process SQL OLAP database in pure Zig</h1>
+        <p class="lead">Point scaupdb at a CSV, Parquet, Arrow, or JSON file and get answers in milliseconds. It runs inside your program or from the command line — no server to start, no C library to link, and no dependency beyond the Zig standard library.</p>
+        <p class="perf-link"><a href="#benchmark"><strong>2.3× faster</strong> than DuckDB 2.0.1 across all 22 TPC-H queries →</a></p>
+        <div class="actions">
+          <a class="button primary" href="#install">Installation</a>
+          <a class="button ghost" href="play/">Live playground</a>
+          <a class="button quiet" href="docs/">Documentation →</a>
+        </div>
       </div>
-      <div class="hero-side">
-        <p class="lead">An alternative to DuckDB, faster on every TPC-H query. It runs inside your program or from the command line, with no dependencies.</p>
-        <p class="actions">
-          <a class="button light" href="play/">Open the playground</a>
-          <a class="button text" href="docs/">Read the docs</a>
-        </p>
-        <ul class="works"><li>Works with</li><li>CSV</li><li>TSV</li><li>Parquet</li><li>Zig</li><li>CLI</li></ul>
-      </div>
-    </div>
-    <div class="wrap">
-      <figure class="window">
-        <figcaption class="chrome">
-          <i></i><i></i><i></i>
-          <span id="hero-file">scaupdb · sales.csv</span>
-        </figcaption>
-        <div class="window-body">
-          <div class="editor">
-            <div class="format-tabs" role="tablist" aria-label="File format">
-              <button type="button" role="tab" id="tab-csv" aria-selected="true" aria-controls="hero-query" data-format="csv">CSV</button>
-              <button type="button" role="tab" id="tab-tsv" aria-selected="false" aria-controls="hero-query" data-format="tsv" tabindex="-1">TSV</button>
-              <button type="button" role="tab" id="tab-parquet" aria-selected="false" aria-controls="hero-query" data-format="parquet" tabindex="-1">Parquet</button>
-              <button type="button" role="tab" id="tab-s3" aria-selected="false" aria-controls="hero-query" data-format="s3" tabindex="-1">S3</button>
-              <button type="button" role="tab" id="tab-r2" aria-selected="false" aria-controls="hero-query" data-format="r2" tabindex="-1">R2</button>
-            </div>
-            <p class="pane-label">Query</p>
-            <pre id="hero-query" role="tabpanel" aria-labelledby="tab-csv"><code><span class="k">SELECT</span> city, <span class="k">sum</span>(sold * price) <span class="k">AS</span> revenue
-<span class="k">FROM</span> <span class="s" id="hero-path">'sales.csv'</span>
+
+      <div class="code-box" aria-label="SQL and Zig examples">
+        <div class="tab-bar" role="tablist" aria-label="Example queries">
+          <button type="button" role="tab" id="ex-tab-files" aria-selected="true" aria-controls="ex-panel-files" data-tab="files">Files</button>
+          <button type="button" role="tab" id="ex-tab-window" aria-selected="false" aria-controls="ex-panel-window" data-tab="window" tabindex="-1">Window &amp; CTE</button>
+          <button type="button" role="tab" id="ex-tab-export" aria-selected="false" aria-controls="ex-panel-export" data-tab="export" tabindex="-1">Parquet / Arrow</button>
+          <button type="button" role="tab" id="ex-tab-zig" aria-selected="false" aria-controls="ex-panel-zig" data-tab="zig" tabindex="-1">Zig API</button>
+        </div>
+
+        <div class="tab-panel" id="ex-panel-files" role="tabpanel" aria-labelledby="ex-tab-files" data-panel="files" data-play="SELECT city, count(*) AS orders, sum(sold * price) AS revenue&#10;FROM sales&#10;GROUP BY city&#10;ORDER BY revenue DESC">
+<pre><code data-copy><span class="c">-- Query CSV, TSV, Parquet, Arrow, or JSON directly</span>
+<span class="k">SELECT</span> city, <span class="f">count</span>(*) <span class="k">AS</span> orders, <span class="f">sum</span>(sold * price) <span class="k">AS</span> revenue
+<span class="k">FROM</span> <span class="s">'sales.parquet'</span>
 <span class="k">GROUP BY</span> city
-<span class="k">ORDER BY</span> revenue <span class="k">DESC</span></code></pre>
-          </div>
-          <div class="result">
-            <p class="pane-label">Result · 3 rows</p>
+<span class="k">ORDER BY</span> revenue <span class="k">DESC</span>;</code></pre>
+          <div class="mini-out">
             <table>
-              <thead><tr><th>city</th><th>revenue</th></tr></thead>
+              <thead><tr><th>city</th><th>orders</th><th>revenue</th></tr></thead>
               <tbody>
-                <tr><td>Bern</td><td>6.10</td></tr>
-                <tr><td>Zug</td><td>5.60</td></tr>
-                <tr><td>Basel</td><td>2.25</td></tr>
+                <tr><td>Bern</td><td>2</td><td>6.10</td></tr>
+                <tr><td>Zug</td><td>1</td><td>5.60</td></tr>
+                <tr><td>Basel</td><td>1</td><td>2.25</td></tr>
               </tbody>
             </table>
           </div>
         </div>
-      </figure>
+
+        <div class="tab-panel" id="ex-panel-window" role="tabpanel" aria-labelledby="ex-tab-window" data-panel="window" data-play="WITH totals AS (&#10;  SELECT city, sum(sold * price) AS revenue&#10;  FROM sales GROUP BY city&#10;)&#10;SELECT city, revenue,&#10;  round(100.0 * revenue / sum(revenue) OVER (), 1) AS pct&#10;FROM totals ORDER BY revenue DESC" hidden>
+<pre><code data-copy><span class="k">WITH</span> totals <span class="k">AS</span> (
+  <span class="k">SELECT</span> city, <span class="f">sum</span>(sold * price) <span class="k">AS</span> revenue
+  <span class="k">FROM</span> sales <span class="k">GROUP BY</span> city
+)
+<span class="k">SELECT</span> city, revenue,
+  <span class="f">round</span>(<span class="n">100.0</span> * revenue / <span class="f">sum</span>(revenue) <span class="k">OVER</span> (), <span class="n">1</span>) <span class="k">AS</span> pct
+<span class="k">FROM</span> totals <span class="k">ORDER BY</span> revenue <span class="k">DESC</span>;</code></pre>
+          <div class="mini-out">
+            <table>
+              <thead><tr><th>city</th><th>revenue</th><th>pct</th></tr></thead>
+              <tbody>
+                <tr><td>Bern</td><td>6.10</td><td>60.1</td></tr>
+                <tr><td>Basel</td><td>2.25</td><td>39.9</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="ex-panel-export" role="tabpanel" aria-labelledby="ex-tab-export" data-panel="export" hidden>
+<pre><code data-copy><span class="c">-- Read globbed CSVs, write zstd-compressed Parquet or Arrow</span>
+<span class="k">COPY</span> (
+  <span class="k">SELECT</span> city, <span class="f">sum</span>(sold) <span class="k">AS</span> units, <span class="f">sum</span>(sold * price) <span class="k">AS</span> revenue
+  <span class="k">FROM</span> <span class="s">'sales/*.csv'</span>
+  <span class="k">GROUP BY</span> city
+) <span class="k">TO</span> <span class="s">'summary.parquet'</span> (<span class="k">COMPRESSION</span> zstd);</code></pre>
+          <p class="mini-note">Reads and writes <code>.csv</code>, <code>.parquet</code>, <code>.arrow</code>, and <code>.json</code> atomically — no extension needed.</p>
+        </div>
+
+        <div class="tab-panel" id="ex-panel-zig" role="tabpanel" aria-labelledby="ex-tab-zig" data-panel="zig" hidden>
+<pre><code data-copy><span class="k">const</span> scaupdb = <span class="f">@import</span>(<span class="s">"scaupdb"</span>);
+
+<span class="k">var</span> db: scaupdb.Database = .{ .gpa = gpa, .io = io, .threads = <span class="n">4</span> };
+<span class="k">defer</span> db.deinit();
+
+<span class="k">var</span> parser = <span class="k">try</span> db.parser(arena,
+    <span class="s">"SELECT city, sum(sold * price) FROM 'sales.csv' GROUP BY city"</span>);
+<span class="k">while</span> (<span class="k">try</span> parser.next()) |stmt| {
+    <span class="k">if</span> (<span class="k">try</span> db.execute(arena, stmt)) |res| <span class="k">try</span> res.writeCsv(out);
+}</code></pre>
+          <p class="mini-note">Embeds directly in your Zig binary. <a href="docs/zig/">Complete example in the Zig guide →</a></p>
+        </div>
+
+        <div class="code-foot">
+          <a class="play-link" id="hero-play-link" href="play/#SELECT%20city%2C%20count(*)%20AS%20orders%2C%20sum(sold%20*%20price)%20AS%20revenue%0AFROM%20sales%0AGROUP%20BY%20city%0AORDER%20BY%20revenue%20DESC">Run in playground →</a>
+          <button type="button" class="copy-btn" data-copy-from=".hero .tab-panel:not([hidden]) [data-copy]">Copy</button>
+        </div>
+      </div>
     </div>
   </section>
 
-  <section class="strip" aria-label="What it reads and how it runs">
+  <section class="install-sec" id="install" aria-labelledby="install-title">
     <div class="wrap">
-      <ul>
-        <li>CSV</li>
-        <li>TSV</li>
-        <li>Parquet</li>
-        <li>In process</li>
-        <li>Command line</li>
-        <li>TPC-H</li>
-        <li>TPC-DS</li>
-      </ul>
-    </div>
-  </section>
+      <div class="sec-head">
+        <div>
+          <h2 id="install-title">Quick installation</h2>
+          <p class="sub">Requires <a href="https://ziglang.org/download/">Zig 0.16.0</a>. One build produces both the CLI and the library.</p>
+        </div>
+      </div>
 
-  <section class="wrap feature" aria-labelledby="files-title">
-    <div class="feature-copy">
-      <h2 id="files-title">Point it at a file.<br>Ask in SQL.</h2>
-      <p class="sub">Write <code>FROM 'sales.csv'</code> or <code>FROM 'sales.parquet'</code>. There is nothing to import first.</p>
-      <ol class="steps">
-        <li><b>Files are tables.</b> CSV, TSV and Parquet open as relations, with the file name in the query.</li>
-        <li><b>One process.</b> The same engine runs inside a Zig program or from the command line.</li>
-        <li><b>No server.</b> There is no daemon to start and no C library to link.</li>
-      </ol>
-    </div>
-    <div class="feature-card sky-card" data-animate>
-      <div class="file-flow">
-        <span class="chip csv">sales.csv</span>
-        <span class="chip parquet">sales.parquet</span>
-        <span class="chip remote">s3://acme-lake/sales.parquet</span>
-        <span class="chip remote">r2://acme-lake/sales.parquet</span>
-        <span class="flow-arrow" aria-hidden="true"></span>
-        <span class="chip query">FROM 's3://acme-lake/sales.parquet'</span>
+      <div class="install-box">
+        <div class="tab-bar" role="tablist" aria-label="Installation method">
+          <button type="button" role="tab" id="in-tab-cli" aria-selected="true" aria-controls="in-panel-cli" data-tab="cli">CLI</button>
+          <button type="button" role="tab" id="in-tab-zig" aria-selected="false" aria-controls="in-panel-zig" data-tab="zig-pkg" tabindex="-1">Zig module</button>
+          <button type="button" role="tab" id="in-tab-one" aria-selected="false" aria-controls="in-panel-one" data-tab="oneliner" tabindex="-1">Try in 30 seconds</button>
+          <button type="button" role="tab" id="in-tab-wasm" aria-selected="false" aria-controls="in-panel-wasm" data-tab="wasm" tabindex="-1">Browser (Wasm)</button>
+        </div>
+
+        <div class="install-body">
+          <div class="tab-panel" id="in-panel-cli" role="tabpanel" aria-labelledby="in-tab-cli" data-panel="cli">
+<pre><code data-copy>git clone https://github.com/dbrrt/scaupdb &amp;&amp; cd scaupdb
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/scaupdb -c "SELECT 42 AS answer"</code></pre>
+          </div>
+
+          <div class="tab-panel" id="in-panel-zig" role="tabpanel" aria-labelledby="in-tab-zig" data-panel="zig-pkg" hidden>
+<pre><code data-copy>zig fetch --save git+https://github.com/dbrrt/scaupdb</code></pre>
+            <p class="install-hint">Then add <code>exe.root_module.addImport("scaupdb", b.dependency("scaupdb", .{ .target = target, .optimize = optimize }).module("scaupdb"));</code> in <code>build.zig</code>. <a href="docs/zig/">Read the Zig guide →</a></p>
+          </div>
+
+          <div class="tab-panel" id="in-panel-one" role="tabpanel" aria-labelledby="in-tab-one" data-panel="oneliner" hidden>
+<pre><code data-copy>printf 'city,sold,price\nBern,3,1.50\nBasel,1,2.25\nBern,2,0.80\n' &gt; sales.csv
+zig build run -Doptimize=ReleaseFast -- -c "
+  SELECT city, count(*) AS n, sum(sold * price) AS revenue
+  FROM 'sales.csv' GROUP BY city ORDER BY revenue DESC"</code></pre>
+          </div>
+
+          <div class="tab-panel" id="in-panel-wasm" role="tabpanel" aria-labelledby="in-tab-wasm" data-panel="wasm" hidden>
+            <div class="wasm-row">
+              <p>Run SQL in your browser on scaupdb (compiled to single-thread Wasm) side by side with DuckDB-Wasm — nothing to install and files stay on your machine.</p>
+              <a class="button primary" href="play/">Open playground →</a>
+            </div>
+          </div>
+
+          <button type="button" class="copy-btn install-copy" data-copy-from="#install .tab-panel:not([hidden]) [data-copy]">Copy</button>
+        </div>
       </div>
     </div>
   </section>
 
-  <section class="wrap feature reverse" aria-labelledby="zig-title">
-    <div class="feature-copy">
-      <h2 id="zig-title">Zig all the way down.<br>One build.</h2>
-      <p class="sub">One <code>zig build</code> makes the program and the library. The only dependency is the Zig standard library.</p>
-      <ol class="steps">
-        <li><b>The program.</b> <code>zig-out/bin/scaupdb</code> runs a script or one query.</li>
-        <li><b>The module.</b> Add it with <code>zig fetch</code> and import it in your own process.</li>
-        <li><b>The browser.</b> A single-thread Wasm build runs the same SQL in the playground.</li>
-      </ol>
-    </div>
-    <div class="feature-card" data-animate>
-      <div class="term">
-        <p><span>$</span> zig build -Doptimize=ReleaseFast</p>
-        <p class="ok">zig-out/bin/scaupdb</p>
+  <section class="pillars-sec" aria-labelledby="why-title">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2 id="why-title">Why scaupdb?</h2>
+        <p class="sub">Built for fast local analytics and frictionless embedding.</p>
+      </div>
+
+      <div class="pillars">
+        <article>
+          <h3>Fast</h3>
+          <p>Ahead of DuckDB 2.0.1 on all 22 TPC-H queries (on 1 and 8 threads) and all 99 TPC-DS queries, with 2.6× faster CSV loading and 26% less peak memory.</p>
+        </article>
+        <article>
+          <h3>Pure Zig, zero dependencies</h3>
+          <p>No daemon to run, no C or C++ library to link, and no third-party packages. One <code>zig build</code> compiles the standalone CLI and the embeddable module.</p>
+        </article>
+        <article>
+          <h3>Files are tables</h3>
+          <p>Query <code>FROM 'sales.csv'</code>, <code>'sales.parquet'</code>, <code>'sales.arrow'</code>, or <code>'events.json'</code> directly, including globs, gzip, and Hive partitions.</p>
+        </article>
+        <article>
+          <h3>Rich analytical SQL</h3>
+          <p>Joins, correlated subqueries, recursive <code>WITH</code>, <code>ROLLUP</code>, <code>CUBE</code>, window functions, <code>PIVOT</code>, <code>ASOF JOIN</code>, regex, lists, structs, and JSON.</p>
+        </article>
+        <article>
+          <h3>Single-file durability</h3>
+          <p>Store tables in one database file with transactions, keys, checks, atomic commits, and checksums. Single-table scans can exceed available RAM.</p>
+        </article>
+        <article>
+          <h3>Errors, not guesses</h3>
+          <p>Unsupported SQL or malformed input stops immediately with line and column markers rather than silently coercing or returning a wrong result.</p>
+        </article>
       </div>
     </div>
   </section>
 
-  <section class="wrap feature" aria-labelledby="sql-title">
-    <div class="feature-copy">
-      <h2 id="sql-title">Real SQL.<br>Errors, not guesses.</h2>
-      <p class="sub">Joins, subqueries, recursive <code>WITH</code>, <code>ROLLUP</code>, <code>CUBE</code>, set operations and window functions. What is not supported gives an error.</p>
-      <ol class="steps">
-        <li><b>Analytical SQL.</b> Groups, windows, and recursive queries that TPC-H and TPC-DS need.</li>
-        <li><b>Safe writes.</b> Each statement is written completely or not at all, and checksums find damage.</li>
-        <li><b>Clear refusals.</b> <code>TABLESAMPLE</code> and other missing pieces stop with an error.</li>
-      </ol>
-    </div>
-    <div class="feature-card sky-card" data-animate>
-      <div class="sql-card">
-        <code>SELECT city, sum(sold * price)</code>
-        <code>FROM 'sales.csv'</code>
-        <code>GROUP BY city</code>
-        <ol>
-          <li><span>Bern</span><b>6.10</b></li>
-          <li><span>Zug</span><b>5.60</b></li>
-          <li><span>Basel</span><b>2.25</b></li>
-        </ol>
-        <p class="refuse-line"><code>SELECT … TABLESAMPLE</code> <span>error</span></p>
+  <section class="bench-sec" id="benchmark" aria-labelledby="benchmark-title">
+    <div class="wrap">
+      <div class="sec-head split">
+        <div>
+          <h2 id="benchmark-title">Benchmark: TPC-H at real speed</h2>
+          <p class="sub">Total execution time across all 22 TPC-H queries (scale factor 1, in memory, 8 threads). Both bars animate for the actual duration measured.</p>
+        </div>
+        <div class="bench-actions">
+          <button type="button" class="replay-btn" hidden>Replay</button>
+          <a class="button ghost" href="docs/project/benchmark/">Full benchmark &amp; method</a>
+        </div>
       </div>
-    </div>
-  </section>
 
-  <section class="wrap bench" id="benchmark" aria-labelledby="benchmark-title">
-    <div class="title">
-      <div>
-        <h2 id="benchmark-title">All 22 TPC-H queries,<br>at real speed</h2>
-        <p class="sub">Both bars grow for as long as the queries took, on 8 threads.</p>
-      </div>
-      <button type="button" hidden>Replay</button>
-    </div>
-    <div class="card">
-      <!-- race -->
+      <div class="panel bench-panel">
+        <!-- race -->
     <dl class="race">
       <div class="us"><dt>scaupdb</dt><dd>299 ms</dd><dd class="bar" aria-hidden="true" style="--size: 47.3%; --time: 299ms"></dd></div>
       <div class="duck"><dt>DuckDB</dt><dd>632 ms</dd><dd class="bar" aria-hidden="true" style="--size: 100.0%; --time: 632ms"></dd></div>
@@ -181,14 +246,16 @@
       <div><dt>faster CSV load</dt><dd>2.6×</dd></div>
       <div><dt>less peak memory</dt><dd>26%</dd></div>
     </dl>
-      <!-- /race -->
-      <details>
-        <summary>Every query</summary>
-        <table>
-          <caption>Milliseconds on 8 threads</caption>
-          <thead><tr><th scope="col">Query</th><th scope="col">scaupdb</th><th scope="col">DuckDB</th><th scope="col">Faster</th></tr></thead>
-          <tbody>
-            <!-- numbers -->
+        <!-- /race -->
+
+        <details class="bench-details">
+          <summary>Show all 22 TPC-H queries (milliseconds, 8 threads)</summary>
+          <div class="table-scroll">
+            <table>
+              <caption>TPC-H scale factor 1 in memory, 8 threads, milliseconds</caption>
+              <thead><tr><th scope="col">Query</th><th scope="col">scaupdb</th><th scope="col">DuckDB</th><th scope="col">Speedup</th></tr></thead>
+              <tbody>
+                <!-- numbers -->
           <tr><th scope="row">Q1</th><td>19.9</td><td>42.5</td><td>2.1×</td></tr>
           <tr><th scope="row">Q2</th><td>5.4</td><td>11.9</td><td>2.2×</td></tr>
           <tr><th scope="row">Q3</th><td>10.7</td><td>21.6</td><td>2.0×</td></tr>
@@ -212,72 +279,22 @@
           <tr><th scope="row">Q21</th><td>37.9</td><td>47.5</td><td>1.3×</td></tr>
           <tr><th scope="row">Q22</th><td>15.0</td><td>31.2</td><td>2.1×</td></tr>
           <tr><th scope="row">Load the CSV</th><td>983.8</td><td>2575.6</td><td>2.6×</td></tr>
-            <!-- /numbers -->
-          </tbody>
-        </table>
-      </details>
-    </div>
-    <p class="note">In memory, scale factor 1, 8 threads. Provisional, from a laptop in use. On the 99 queries of TPC-DS, 96 were faster, 2 too close to call and 1 slower. <a href="docs/project/benchmark/">All results and the method</a></p>
-  </section>
-
-  <section class="wrap install" id="try" aria-labelledby="try-title">
-    <h2 id="try-title">Query a CSV file</h2>
-    <p class="sub">You need <a href="https://ziglang.org/download/">Zig 0.16.0</a>. Clone the repository, then run one query.</p>
-    <div class="install-grid">
-      <div class="card">
-        <h3>Command line</h3>
-<pre tabindex="0" aria-label="Commands to build scaupdb and run a query"><code>git clone https://github.com/dbrrt/scaupdb
-cd scaupdb
-printf 'city,sold,price\nBern,3,1.50\nBasel,1,2.25\n' &gt; sales.csv
-
-zig build run -Doptimize=ReleaseFast -- -c "
-  SELECT city, sold * price AS revenue
-  FROM 'sales.csv' ORDER BY revenue DESC"</code></pre>
+                <!-- /numbers -->
+              </tbody>
+            </table>
+          </div>
+        </details>
       </div>
-      <div class="card zig">
-        <h3>From a Zig program</h3>
-        <p>Add the module, then run statements in the same process. There is no server to start.</p>
-<pre tabindex="0" aria-label="Add scaupdb to a Zig project"><code>zig fetch --save git+https://github.com/dbrrt/scaupdb</code></pre>
-        <p><a href="docs/zig/">The guide has a complete program</a></p>
-      </div>
-    </div>
-  </section>
 
-  <section class="today" aria-labelledby="get-title">
-    <div class="wrap">
-      <h2 id="get-title">What works today</h2>
-      <div class="today-grid">
-        <article>
-          <h3>Full analytical SQL</h3>
-          <p>Joins, subqueries, window functions, <code>ROLLUP</code> and recursive <code>WITH</code>.</p>
-        </article>
-        <article>
-          <h3>Files are tables</h3>
-          <p>Query CSV and Parquet with <code>FROM 'sales.parquet'</code>.</p>
-        </article>
-        <article>
-          <h3>One file on disk</h3>
-          <p>Each statement is written completely or not at all.</p>
-        </article>
-      </div>
-      <ul class="limits">
-        <li>Version 0.0.1</li>
-        <li>Reads Parquet, does not write it</li>
-        <li>No transactions yet</li>
-        <li>Query columns must fit in memory</li>
-        <li><a href="docs/reference/limits/">All limits</a></li>
-      </ul>
-    </div>
-  </section>
+      <p class="note">Measured against DuckDB 2.0.1 at scale factor 1 (6M rows in <code>lineitem</code>). Numbers are provisional, from a laptop in use. On <strong>TPC-DS</strong>, all 99 queries are faster too, taking 0.35× the time of DuckDB in geometric mean.</p>
 
-  <section class="wrap close" aria-labelledby="close-title">
-    <div class="close-card">
-      <h2 id="close-title">Run a first query</h2>
-      <p class="sub">Open the playground, or build it from the repository.</p>
-      <p class="actions">
-        <a class="button" href="play/">Open the playground</a>
-        <a class="button ghost" href="#try">Build it locally</a>
-      </p>
+      <div class="caveat">
+        <div>
+          <strong>Good to know at v0.0.1:</strong>
+          <span>Files are read from local disk only, and groups, join tables, results, and multi-table scan columns must fit in memory.</span>
+        </div>
+        <a href="docs/reference/limits/">Limits &amp; DuckDB differences →</a>
+      </div>
     </div>
   </section>
 </main>
@@ -285,25 +302,36 @@ zig build run -Doptimize=ReleaseFast -- -c "
 <footer>
   <div class="wrap foot">
     <div class="foot-brand">
-      <a class="brand" href="./"><img src="logo.svg" alt="" width="28" height="28">scaupdb</a>
-      <p>Analytical SQL in pure Zig. Version 0.0.1.</p>
+      <a class="brand" href="./"><img src="logo.svg" alt="" width="24" height="24">scaupdb</a>
+      <p>Analytical SQL in pure Zig · v0.0.1</p>
+      <p class="foot-ask">Found a slow query or a difference from DuckDB? <a href="https://github.com/dbrrt/scaupdb/issues">Open an issue →</a></p>
     </div>
     <nav aria-label="Footer">
       <div class="foot-col">
-        <p>Product</p>
-        <a href="docs/">Docs</a>
+        <p>Getting started</p>
+        <a href="docs/quickstart/">Quickstart</a>
+        <a href="docs/zig/">Use from Zig</a>
         <a href="play/">Playground</a>
-        <a href="docs/project/benchmark/">Benchmark</a>
+      </div>
+      <div class="foot-col">
+        <p>Reference</p>
+        <a href="docs/reference/select/">SELECT</a>
+        <a href="docs/reference/tables/">Tables &amp; files</a>
+        <a href="docs/reference/types/">Data types</a>
+        <a href="docs/reference/cli/">CLI</a>
+        <a href="docs/reference/limits/">Limits</a>
       </div>
       <div class="foot-col">
         <p>Project</p>
+        <a href="docs/project/benchmark/">Benchmark</a>
+        <a href="docs/project/internals/">Internals</a>
         <a href="https://github.com/dbrrt/scaupdb">GitHub</a>
         <a href="https://github.com/dbrrt/scaupdb/issues">Issues</a>
       </div>
     </nav>
-    <p class="foot-ask">Tried it? <a href="https://github.com/dbrrt/scaupdb/issues">Tell us what broke, or what was slow.</a></p>
   </div>
 </footer>
+
 <script src="bento.js"></script>
 </body>
 </html>

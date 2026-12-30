@@ -1,12 +1,7 @@
 const reduce = matchMedia("(prefers-reduced-motion: reduce)");
+const darkMedia = matchMedia("(prefers-color-scheme: dark)");
 const headerEl = document.querySelector(".top");
 const menu = document.querySelector(".menu");
-
-if (headerEl) {
-  const sync = () => headerEl.classList.toggle("solid", window.scrollY > 18);
-  sync();
-  addEventListener("scroll", sync, { passive: true });
-}
 
 if (menu && headerEl) {
   const close = () => {
@@ -25,69 +20,88 @@ if (menu && headerEl) {
   });
 }
 
-const button = document.querySelector(".bench button");
-if (button) {
-  button.hidden = reduce.matches;
-  button.onclick = () => {
+function currentTheme() {
+  const set = document.documentElement.dataset.theme;
+  if (set === "dark" || set === "light") return set;
+  return darkMedia.matches ? "dark" : "light";
+}
+
+document.querySelectorAll(".theme-btn").forEach((btn) => {
+  btn.onclick = () => {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("scaupdb.theme", next); } catch {}
+  };
+});
+
+const heroPlayLink = document.querySelector("#hero-play-link");
+
+document.querySelectorAll("[role='tablist']").forEach((list) => {
+  const tabs = [...list.querySelectorAll("[role='tab']")];
+  const container = list.parentElement;
+  if (!container) return;
+  const panels = [...container.querySelectorAll("[role='tabpanel']")];
+
+  function select(name) {
+    tabs.forEach((tab) => {
+      const on = tab.dataset.tab === name;
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.tabIndex = on ? 0 : -1;
+    });
+    panels.forEach((panel) => {
+      const on = panel.dataset.panel === name;
+      panel.hidden = !on;
+      if (on && heroPlayLink && container.classList.contains("code-box")) {
+        const sql = panel.dataset.play;
+        if (sql) {
+          heroPlayLink.href = `play/#${encodeURIComponent(sql)}`;
+          heroPlayLink.textContent = "Run in playground →";
+        } else {
+          heroPlayLink.href = "docs/";
+          heroPlayLink.textContent = "Read documentation →";
+        }
+      }
+    });
+  }
+
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => select(tab.dataset.tab);
+    tab.onkeydown = (event) => {
+      const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
+        : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1
+        : event.key === "Home" ? -index
+        : event.key === "End" ? tabs.length - 1 - index
+        : null;
+      if (step === null) return;
+      event.preventDefault();
+      const target = tabs[(index + step + tabs.length) % tabs.length];
+      select(target.dataset.tab);
+      target.focus();
+    };
+  });
+});
+
+document.querySelectorAll("[data-copy-from]").forEach((btn) => {
+  btn.onclick = async () => {
+    const source = document.querySelector(btn.dataset.copyFrom);
+    if (!source || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(source.textContent.trim());
+      const prev = btn.textContent;
+      btn.textContent = "Copied";
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    } catch {}
+  };
+});
+
+const replay = document.querySelector(".replay-btn");
+if (replay) {
+  replay.hidden = reduce.matches;
+  replay.onclick = () => {
     const race = document.querySelector(".race");
+    if (!race) return;
     race.classList.add("still");
     void race.offsetWidth;
     race.classList.remove("still");
   };
-}
-
-const formats = {
-  csv: { file: "sales.csv", path: "sales.csv" },
-  tsv: { file: "sales.tsv", path: "sales.tsv" },
-  parquet: { file: "sales.parquet", path: "sales.parquet" },
-  s3: { file: "s3://acme-lake/sales.parquet", path: "s3://acme-lake/sales.parquet" },
-  r2: { file: "r2://acme-lake/sales.parquet", path: "r2://acme-lake/sales.parquet" },
-};
-const formatTabs = [...document.querySelectorAll(".format-tabs [role='tab']")];
-const heroFile = document.querySelector("#hero-file");
-const heroPath = document.querySelector("#hero-path");
-const heroQuery = document.querySelector("#hero-query");
-
-function showFormat(name) {
-  const format = formats[name];
-  if (!format || !heroFile || !heroPath || !heroQuery) return;
-  heroFile.textContent = `scaupdb · ${format.file}`;
-  heroPath.textContent = `'${format.path}'`;
-  formatTabs.forEach((tab) => {
-    const on = tab.dataset.format === name;
-    tab.setAttribute("aria-selected", on ? "true" : "false");
-    tab.tabIndex = on ? 0 : -1;
-    if (on) heroQuery.setAttribute("aria-labelledby", tab.id);
-  });
-}
-
-formatTabs.forEach((tab, index) => {
-  tab.onclick = () => showFormat(tab.dataset.format);
-  tab.onkeydown = (event) => {
-    const next = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
-      : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1
-      : event.key === "Home" ? -index
-      : event.key === "End" ? formatTabs.length - 1 - index
-      : 0;
-    if (!next && event.key !== "Home" && event.key !== "End") return;
-    event.preventDefault();
-    const target = formatTabs[(index + next + formatTabs.length) % formatTabs.length];
-    showFormat(target.dataset.format);
-    target.focus();
-  };
-});
-
-const cards = document.querySelectorAll("[data-animate]");
-if (reduce.matches) {
-  cards.forEach((card) => card.classList.add("in"));
-} else {
-  const watch = new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      if (entry.isIntersecting) {
-        entry.target.classList.add("in");
-        watch.unobserve(entry.target);
-      }
-    }
-  }, { threshold: 0.35 });
-  cards.forEach((card) => watch.observe(card));
 }
