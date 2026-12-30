@@ -14,7 +14,7 @@
   --brand-ink: #1b110a;
   --focus: #9a4a1f;
   --illo-line: #8c8f99;
-  --illo-fill: #ededf0;
+  --illo-fill: #cbcdd3;
   --us: #d88346;
   --duck: #cfd2da;
   --danger: #b42318;
@@ -44,8 +44,8 @@
     --brand-hover: #f0b98f;
     --brand-ink: #1b110a;
     --focus: #f0b98f;
-    --illo-line: #5e616e;
-    --illo-fill: #202128;
+    --illo-line: #7d808e;
+    --illo-fill: #363844;
     --us: #e7aa7d;
     --duck: #353742;
     --danger: #f4756c;
@@ -73,8 +73,8 @@
   --brand-hover: #f0b98f;
   --brand-ink: #1b110a;
   --focus: #f0b98f;
-  --illo-line: #5e616e;
-  --illo-fill: #202128;
+  --illo-line: #7d808e;
+  --illo-fill: #363844;
   --us: #e7aa7d;
   --duck: #353742;
   --danger: #f4756c;
@@ -281,16 +281,16 @@ button:hover { border-color: var(--line-strong); background: var(--subtle); }
   user-select: none;
 }
 .art-devices {
-  right: -8px;
-  bottom: -8px;
-  width: 234px;
-  height: 184px;
+  right: 0;
+  bottom: 0;
+  width: 250px;
+  height: 204px;
 }
 .art-formats {
-  right: 6px;
-  bottom: -10px;
+  right: 20px;
+  bottom: 0;
   width: 204px;
-  height: 173px;
+  height: 204px;
 }
 
 /* Content sections */

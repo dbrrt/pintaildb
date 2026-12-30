@@ -1,0 +1,30 @@
+---
+// An extruded rounded rectangle in isometric projection.
+// (x, y) is the back corner of the top face, w runs down-right, h runs down-left.
+interface Props {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  t: number;
+  r?: number;
+  fill?: string;
+}
+
+const { x, y, w, h, t, r = 0, fill = "var(--panel)" } = Astro.props;
+const n = (value: number) => +value.toFixed(2);
+const plane = (dy: number) => `matrix(.866 .5 -.866 .5 ${n(x)} ${n(y + dy)})`;
+// Where the vertical sides touch the rounded corners.
+const left = n(x - 0.866 * (h - 0.586 * r));
+const right = n(x + 0.866 * (w - 0.586 * r));
+const leftY = n(y + h / 2);
+const rightY = n(y + w / 2);
+const frontX = n(x + 0.866 * (w - h));
+const frontY = n(y + (w + h) / 2);
+---
+
+<rect width={w} height={h} rx={r} transform={plane(t)} fill="var(--panel)" vector-effect="non-scaling-stroke" />
+<path d={r ? `M${left} ${leftY}L${right} ${rightY}v${t}L${left} ${n(leftY + t)}Z` : `M${left} ${leftY}L${frontX} ${frontY}L${right} ${rightY}v${t}L${frontX} ${n(frontY + t)}L${left} ${n(leftY + t)}Z`} fill="var(--panel)" stroke="none" />
+<path d={`M${left} ${leftY}v${t}M${right} ${rightY}v${t}`} />
+<rect width={w} height={h} rx={r} transform={plane(0)} fill={fill} vector-effect="non-scaling-stroke" />
+{r === 0 && <path d={`M${frontX} ${frontY}v${t}`} />}

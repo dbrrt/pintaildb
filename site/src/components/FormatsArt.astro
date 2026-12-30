@@ -1,0 +1,40 @@
+---
+// Planks of the Parquet mark: x, y, length on the floor plane.
+const planks = [
+  [0, 0, 15], [17, 0, 23],
+  [0, 7, 25], [27, 7, 13],
+  [0, 14, 10], [12, 14, 28],
+  [0, 21, 21], [23, 21, 17],
+  [0, 28, 13], [15, 28, 25],
+];
+---
+
+<svg class="bento-art art-formats" viewBox="0 0 204 204" fill="none" aria-hidden="true" focusable="false">
+  <g stroke="var(--illo-line)" stroke-width="1" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Arrow -->
+    <g transform="translate(124 20)">
+      <rect width="76" height="76" rx="5" fill="var(--panel)" />
+      <path d="M14 21h9l15 17-15 17h-9l15-17ZM31 21h9l15 17-15 17h-9l15-17ZM48 21h9l15 17-15 17h-9l15-17Z" transform="translate(-4.5)" />
+    </g>
+    <!-- CSV -->
+    <g transform="translate(2 132)">
+      <rect width="76" height="76" rx="5" fill="var(--panel)" />
+      <text x="37" y="53" text-anchor="middle" font-family="Archivo, system-ui, sans-serif" font-size="62" font-weight="700">a,</text>
+    </g>
+    <!-- Parquet -->
+    <g transform="translate(118 140)">
+      <rect width="76" height="76" rx="5" fill="var(--panel)" />
+      <g transform="matrix(.866 -.5 .7 .6 9 31)">
+        {planks.map(([x, y, width]) => <rect x={x} y={y} width={width} height="5" vector-effect="non-scaling-stroke" />)}
+      </g>
+    </g>
+    <!-- JSON -->
+    <g transform="translate(60 64)">
+      <rect width="76" height="76" rx="5" fill="var(--panel)" />
+      <g transform="translate(16 16) scale(.275)" stroke-width="3.64">
+        <path d="M79.865 119.1c35.397 48.255 70.04-13.469 69.989-50.587C149.794 24.627 105.312.1 79.836.1 38.944.1 0 33.895 0 80.135 0 131.53 44.64 160 79.836 160c-7.965-1.147-34.507-6.834-34.863-67.967-.24-41.347 13.488-57.866 34.805-50.599.477.177 23.514 9.265 23.514 38.951 0 29.56-23.427 38.716-23.427 38.716Z" />
+        <path d="M79.823 41.4c-23.39-8.061-52.04 11.216-52.04 49.829 0 63.048 46.721 68.77 52.385 68.77C121.06 160 160 126.205 160 79.965 160 28.57 115.36.1 80.164.1c9.749-1.35 52.541 10.55 52.541 69.037 0 38.141-31.953 58.905-52.735 50.033-.478-.178-23.514-9.265-23.514-38.951 0-29.56 23.367-38.818 23.367-38.818Z" />
+      </g>
+    </g>
+  </g>
+</svg>
